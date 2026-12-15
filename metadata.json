@@ -1,0 +1,6 @@
+{
+  "name": "OHB Polio Campaign Management System",
+  "description": "Oromia Health Bureau (OHB) Polio Campaign Management System (OHB-PCMS) for SIA campaign reporting, vaccine accountability, AFP/AEFI surveillance, security-affected area monitoring, and Excel/CSV import-export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

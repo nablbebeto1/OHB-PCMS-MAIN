@@ -1,0 +1,372 @@
+import crypto from 'node:crypto';
+import express, { type Request, type Response } from 'express';
+import type { DbClient } from '../db/client.ts';
+import {
+  createAuthMiddleware,
+  isNationalOrSuper,
+  recordAuditLog,
+  requirePermission,
+} from '../middleware/auth.ts';
+import { hashPassword, sha256Hex } from '../utils/security.ts';
+import { sendEmailNotification } from '../services/emailService.ts';
+
+export function createUsersRouter(db: DbClient) {
+  const router = express.Router();
+  const requireAuth = createAuthMiddleware(db);
+  router.use(requireAuth);
+
+  // List roles with permission summaries
+  router.get('/roles', requirePermission('user:read'), async (_req: Request, res: Response) => {
+    const roles = await db.query(
+      `SELECT r.id, r.code, r.name, r.description, r.is_read_only,
+              COUNT(rp.permission_id) AS permission_count
+       FROM roles r
+       LEFT JOIN role_permissions rp ON rp.role_id = r.id
+       GROUP BY r.id, r.code, r.name, r.description, r.is_read_only
+       ORDER BY r.id`
+    );
+    res.json({ roles });
+  });
+
+  // List users (filtered by geographical scope if not Super Admin / National)
+  router.get('/', requirePermission('user:read'), async (req: Request, res: Response) => {
+    const user = req.authUser!;
+    const users = await db.query<{
+      id: number;
+      username: string;
+      email: string;
+      full_name: string;
+      phone_number: string | null;
+      role_id: number;
+      role_code: string;
+      role_name: string;
+      is_active: number;
+      last_login_at: string | null;
+      created_at: string;
+    }>(
+      `SELECT u.id, u.username, u.email, u.full_name, u.phone_number, u.role_id,
+              r.code AS role_code, r.name AS role_name, u.is_active, u.last_login_at, u.created_at
+       FROM users u
+       JOIN roles r ON r.id = u.role_id
+       ORDER BY u.id DESC`
+    );
+
+    const assignments = await db.query<{
+      id: number;
+      user_id: number;
+      scope_level: string;
+      region_id: number | null;
+      zone_id: number | null;
+      woreda_id: number | null;
+      settlement_id: number | null;
+      region_name: string | null;
+      zone_name: string | null;
+      woreda_name: string | null;
+      settlement_name: string | null;
+    }>(
+      `SELECT uga.id, uga.user_id, uga.scope_level, uga.region_id, uga.zone_id, uga.woreda_id, uga.settlement_id,
+              rg.name AS region_name, zn.name AS zone_name, wr.name AS woreda_name, st.name AS settlement_name
+       FROM user_geographical_assignments uga
+       LEFT JOIN regions rg ON rg.id = uga.region_id
+       LEFT JOIN zones zn ON zn.id = uga.zone_id
+       LEFT JOIN woredas wr ON wr.id = uga.woreda_id
+       LEFT JOIN settlements st ON st.id = uga.settlement_id`
+    );
+
+    const assignMap = new Map<number, typeof assignments>();
+    for (const a of assignments) {
+      const list = assignMap.get(a.user_id) ?? [];
+      list.push(a);
+      assignMap.set(a.user_id, list);
+    }
+
+    let enriched = users.map((u) => ({
+      ...u,
+      is_active: Boolean(u.is_active),
+      assignments: assignMap.get(u.id) ?? [],
+    }));
+
+    if (!isNationalOrSuper(user)) {
+      const myZones = new Set(user.assignments.map((a) => a.zone_id).filter(Boolean));
+      const myWoredas = new Set(user.assignments.map((a) => a.woreda_id).filter(Boolean));
+      const myRegions = new Set(user.assignments.map((a) => a.region_id).filter(Boolean));
+      enriched = enriched.filter((u) =>
+        u.assignments.some(
+          (a) =>
+            (a.region_id && myRegions.has(a.region_id)) ||
+            (a.zone_id && myZones.has(a.zone_id)) ||
+            (a.woreda_id && myWoredas.has(a.woreda_id))
+        )
+      );
+    }
+
+    res.json({ users: enriched });
+  });
+
+  // Create user + geographical assignment
+  router.post('/', requirePermission('user:manage'), async (req: Request, res: Response) => {
+    const actor = req.authUser!;
+    const { username, email, fullName, phoneNumber, password, roleCode, assignments } = req.body ?? {};
+    if (!username || !email || !fullName || !password || String(password).length < 8 || !roleCode) {
+      res.status(400).json({ detail: 'Username, email, fullName, roleCode, and password (min 8 chars) are required.' });
+      return;
+    }
+
+    if (roleCode === 'SUPER_ADMIN' && actor.roleCode !== 'SUPER_ADMIN') {
+      res.status(403).json({ detail: 'Only a Super Administrator can create another Super Administrator.' });
+      return;
+    }
+
+    const role = await db.queryOne<{ id: number }>(`SELECT id FROM roles WHERE code = $1`, [String(roleCode)]);
+    if (!role) {
+      res.status(400).json({ detail: `Unknown role code: ${roleCode}` });
+      return;
+    }
+
+    const existing = await db.queryOne<{ id: number }>(
+      `SELECT id FROM users WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2)`,
+      [String(username).trim(), String(email).trim()]
+    );
+    if (existing) {
+      res.status(409).json({ detail: 'Username or email already exists.' });
+      return;
+    }
+
+    const assignList = Array.isArray(assignments) ? assignments : [];
+    if (roleCode !== 'SUPER_ADMIN' && assignList.length === 0) {
+      res.status(400).json({ detail: 'At least one geographical assignment is required for this role.' });
+      return;
+    }
+
+    const newUserId = await db.transaction(async (tx) => {
+      const uid = await tx.insertReturningId(
+        `INSERT INTO users (username, email, full_name, phone_number, password_hash, role_id, is_active, must_change_password)
+         VALUES ($1, $2, $3, $4, $5, $6, 1, 1)`,
+        [
+          String(username).trim(),
+          String(email).trim().toLowerCase(),
+          String(fullName).trim(),
+          phoneNumber ? String(phoneNumber).trim() : null,
+          hashPassword(String(password)),
+          role.id,
+        ]
+      );
+
+      for (const a of assignList) {
+        await tx.execute(
+          `INSERT INTO user_geographical_assignments (user_id, scope_level, region_id, zone_id, woreda_id, settlement_id, assigned_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            uid,
+            a.scopeLevel,
+            a.regionId ?? null,
+            a.zoneId ?? null,
+            a.woredaId ?? null,
+            a.settlementId ?? null,
+            actor.id,
+          ]
+        );
+      }
+      return uid;
+    });
+
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: 'USER_CREATED',
+      entityType: 'users',
+      entityId: newUserId,
+      afterState: { username, roleCode, assignments: assignList },
+      req,
+    });
+
+    void sendEmailNotification(db, {
+      eventKey: 'NEW_USER_CREATED',
+      recipients: [{ email: String(email).trim().toLowerCase(), name: String(fullName).trim() }],
+      variables: {
+        user_name: String(fullName).trim(),
+        username: String(username).trim(),
+      },
+      dedupKey: `user_created:${newUserId}`,
+      triggeredByUserId: actor.id,
+    }).catch(() => undefined);
+
+    res.status(201).json({ id: newUserId });
+  });
+
+  // Update user role, profile, or geographical assignments
+  router.put('/:id', requirePermission('user:manage'), async (req: Request, res: Response) => {
+    const actor = req.authUser!;
+    const targetId = Number(req.params.id);
+    const target = await db.queryOne<{ id: number; username: string; role_id: number; is_active: number }>(
+      `SELECT id, username, role_id, is_active FROM users WHERE id = $1`,
+      [targetId]
+    );
+    if (!target) {
+      res.status(404).json({ detail: 'User not found.' });
+      return;
+    }
+
+    const { fullName, phoneNumber, roleCode, assignments } = req.body ?? {};
+    let nextRoleId = target.role_id;
+    if (roleCode) {
+      if (roleCode === 'SUPER_ADMIN' && actor.roleCode !== 'SUPER_ADMIN') {
+        res.status(403).json({ detail: 'Only Super Administrator can assign SUPER_ADMIN role.' });
+        return;
+      }
+      const role = await db.queryOne<{ id: number }>(`SELECT id FROM roles WHERE code = $1`, [String(roleCode)]);
+      if (!role) {
+        res.status(400).json({ detail: 'Invalid role code.' });
+        return;
+      }
+      nextRoleId = role.id;
+    }
+
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE users SET full_name = COALESCE($1, full_name), phone_number = $2, role_id = $3, updated_at = $4 WHERE id = $5`,
+        [fullName ? String(fullName).trim() : null, phoneNumber ? String(phoneNumber).trim() : null, nextRoleId, new Date().toISOString(), targetId]
+      );
+
+      if (Array.isArray(assignments)) {
+        await tx.execute(`DELETE FROM user_geographical_assignments WHERE user_id = $1`, [targetId]);
+        for (const a of assignments) {
+          await tx.execute(
+            `INSERT INTO user_geographical_assignments (user_id, scope_level, region_id, zone_id, woreda_id, settlement_id, assigned_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            [
+              targetId,
+              a.scopeLevel,
+              a.regionId ?? null,
+              a.zoneId ?? null,
+              a.woredaId ?? null,
+              a.settlementId ?? null,
+              actor.id,
+            ]
+          );
+        }
+      }
+    });
+
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: 'USER_UPDATED',
+      entityType: 'users',
+      entityId: targetId,
+      beforeState: target,
+      afterState: { fullName, phoneNumber, roleCode, assignments },
+      req,
+    });
+    res.json({ ok: true });
+  });
+
+  // Activate / deactivate user
+  router.patch('/:id/status', requirePermission('user:manage'), async (req: Request, res: Response) => {
+    const actor = req.authUser!;
+    const targetId = Number(req.params.id);
+    if (targetId === actor.id) {
+      res.status(400).json({ detail: 'You cannot deactivate your own account.' });
+      return;
+    }
+
+    const { isActive } = req.body ?? {};
+    const activeInt = isActive ? 1 : 0;
+    const now = new Date().toISOString();
+
+    await db.transaction(async (tx) => {
+      await tx.execute(`UPDATE users SET is_active = $1, updated_at = $2 WHERE id = $3`, [activeInt, now, targetId]);
+      if (!activeInt) {
+        await tx.execute(`UPDATE user_sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`, [now, targetId]);
+      }
+    });
+
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: activeInt ? 'USER_ACTIVATED' : 'USER_DEACTIVATED',
+      entityType: 'users',
+      entityId: targetId,
+      afterState: { isActive: Boolean(activeInt) },
+      req,
+    });
+    res.json({ ok: true });
+  });
+
+  // Admin-initiated password reset token generation
+  router.post('/:id/password-reset-token', requirePermission('user:manage'), async (req: Request, res: Response) => {
+    const actor = req.authUser!;
+    const targetId = Number(req.params.id);
+    const target = await db.queryOne<{ id: number; username: string; email: string; full_name: string }>(
+      `SELECT id, username, email, full_name FROM users WHERE id = $1`,
+      [targetId]
+    );
+    if (!target) {
+      res.status(404).json({ detail: 'User not found.' });
+      return;
+    }
+
+    const rawToken = crypto.randomBytes(24).toString('base64url');
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    await db.execute(
+      `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at, created_by)
+       VALUES ($1, $2, $3, $4)`,
+      [targetId, sha256Hex(rawToken), expiresAt, actor.id]
+    );
+
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: 'PASSWORD_RESET_TOKEN_ISSUED',
+      entityType: 'users',
+      entityId: targetId,
+      req,
+    });
+
+    const baseAppUrl = (process.env.APP_URL || `${req.protocol}://${req.get('host') || 'localhost:3000'}`).replace(/\/$/, '');
+    void sendEmailNotification(db, {
+      eventKey: 'ADMIN_PASSWORD_RESET',
+      recipients: [{ email: target.email, name: target.full_name }],
+      variables: {
+        user_name: target.full_name,
+        username: target.username,
+        reset_link: `${baseAppUrl}/?resetToken=${encodeURIComponent(rawToken)}`,
+      },
+      secretsToRedact: [rawToken],
+      triggeredByUserId: actor.id,
+    }).catch(() => undefined);
+
+    res.json({ resetToken: rawToken, expiresAt, username: target.username });
+  });
+
+  // View & revoke user sessions (Admin)
+  router.get('/:id/sessions', requirePermission('user:read'), async (req: Request, res: Response) => {
+    const targetId = Number(req.params.id);
+    const sessions = await db.query(
+      `SELECT id, ip_address, user_agent, created_at, expires_at, revoked_at
+       FROM user_sessions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`,
+      [targetId]
+    );
+    res.json({ sessions });
+  });
+
+  router.post('/:id/sessions/revoke-all', requirePermission('user:manage'), async (req: Request, res: Response) => {
+    const actor = req.authUser!;
+    const targetId = Number(req.params.id);
+    await db.execute(`UPDATE user_sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`, [
+      new Date().toISOString(),
+      targetId,
+    ]);
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: 'USER_SESSIONS_REVOKED_ALL',
+      entityType: 'users',
+      entityId: targetId,
+      req,
+    });
+    res.json({ ok: true });
+  });
+
+  return router;
+}

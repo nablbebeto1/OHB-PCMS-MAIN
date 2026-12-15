@@ -1,0 +1,41 @@
+@import "tailwindcss";
+
+:root {
+  --ohb-blue: #3A99CF;
+  --ohb-deep-blue: #485EA9;
+  --ohb-orange: #D29441;
+  --ohb-white: #FFFFFF;
+  --ohb-gray: #F5F7FA;
+}
+
+@theme {
+  --font-display: Arial, "Helvetica Neue", Helvetica, sans-serif;
+  --font-sans: Arial, "Helvetica Neue", Helvetica, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --color-ohb-blue: #3A99CF;
+  --color-ohb-deep: #485EA9;
+  --color-ohb-orange: #D29441;
+  --color-ohb-surface: #F5F7FA;
+}
+
+@layer base {
+  body {
+    font-family: Arial, "Helvetica Neue", Helvetica, sans-serif;
+    font-weight: 400;
+    background-color: #F5F7FA;
+    color: #0f172a;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: Arial, "Helvetica Neue", Helvetica, sans-serif;
+    font-weight: 700;
+  }
+
+  input:focus, select:focus, textarea:focus, button:focus-visible {
+    outline-color: #485EA9;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

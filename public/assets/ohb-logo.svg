@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="Oromia Health Bureau Official Logo">
+  <defs>
+    <clipPath id="ohb-inner-clip">
+      <circle cx="60" cy="60" r="44" />
+    </clipPath>
+  </defs>
+  <!-- Outer Deep Blue Institutional Ring -->
+  <circle cx="60" cy="60" r="56" fill="#FFFFFF" stroke="#485EA9" stroke-width="4" />
+  <circle cx="60" cy="60" r="50" fill="none" stroke="#3A99CF" stroke-width="1.5" />
+  <!-- Deep Orange Accent Arcs -->
+  <path d="M 16 60 A 44 44 0 0 1 104 60" fill="none" stroke="#D29441" stroke-width="3" stroke-linecap="round" />
+  <!-- Inner Field -->
+  <circle cx="60" cy="60" r="44" fill="#F5F7FA" />
+  <g clip-path="url(#ohb-inner-clip)">
+    <!-- Lower Deep Blue Foundation -->
+    <path d="M 14 78 Q 60 66 106 78 L 106 106 L 14 106 Z" fill="#485EA9" />
+    <!-- Mid OHB Blue Horizon Wave -->
+    <path d="M 14 72 Q 60 58 106 72 L 106 82 Q 60 68 14 82 Z" fill="#3A99CF" />
+  </g>
+  <!-- Central Public Health Shield -->
+  <path d="M 60 22 L 84 31 V 55 C 84 71 73 83 60 89 C 47 83 36 71 36 55 V 31 Z" fill="#FFFFFF" stroke="#485EA9" stroke-width="3" stroke-linejoin="round" />
+  <!-- Medical Cross in OHB Blue -->
+  <rect x="55" y="34" width="10" height="36" rx="1.5" fill="#3A99CF" />
+  <rect x="42" y="47" width="36" height="10" rx="1.5" fill="#3A99CF" />
+  <!-- Immunization / Oda Sun Drop Core in Deep Orange -->
+  <circle cx="60" cy="52" r="7" fill="#D29441" stroke="#FFFFFF" stroke-width="2" />
+  <!-- Base Institutional Chevron -->
+  <path d="M 42 94 L 60 100 L 78 94" fill="none" stroke="#D29441" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

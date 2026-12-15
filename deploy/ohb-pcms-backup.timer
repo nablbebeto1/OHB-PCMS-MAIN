@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily 02:00 EAT PostgreSQL Backup Timer for OHB-PCMS
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+/opt/ohb-pcms/logs/*.log /var/log/apache2/ohb-pcms-*.log {
+    daily
+    rotate 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 ohbpcms adm
+    sharedscripts
+    postrotate
+        systemctl reload apache2 > /dev/null 2>&1 || true
+    endscript
+}
