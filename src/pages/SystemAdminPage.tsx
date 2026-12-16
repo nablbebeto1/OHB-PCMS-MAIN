@@ -1,0 +1,654 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Archive, Database, EyeOff, RotateCcw, Save, ShieldAlert, Trash2, Upload } from 'lucide-react';
+import { useAuth } from '../context/AuthContext.tsx';
+import { apiRequest, ApiError, downloadProtectedFile, getAccessToken } from '../lib/api.ts';
+import type { Campaign } from '../types/pcms.ts';
+
+interface RoleInfo {
+  id: number;
+  code: string;
+  name: string;
+  description: string;
+}
+
+interface SectionInfo {
+  key: string;
+  label: string;
+  category: string;
+  description: string;
+}
+
+interface BackupRow {
+  id: number;
+  backup_type: string;
+  file_name: string;
+  checksum_sha256: string;
+  size_bytes: number;
+  status: string;
+  triggered_by_name: string | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export function SystemAdminPage({
+  campaigns,
+  onDataChanged,
+}: {
+  campaigns: Campaign[];
+  onDataChanged?: () => Promise<void> | void;
+}) {
+  const { user, refreshProfile } = useAuth();
+  const [tab, setTab] = useState<'visibility' | 'backups' | 'reset'>('visibility');
+
+  // Visibility Matrix State
+  const [roles, setRoles] = useState<RoleInfo[]>([]);
+  const [sections, setSections] = useState<SectionInfo[]>([]);
+  const [matrix, setMatrix] = useState<Record<string, Record<string, boolean>>>({});
+  const [selectedRoleCode, setSelectedRoleCode] = useState<string>('REGIONAL_ADMIN');
+  const [savingVisibility, setSavingVisibility] = useState(false);
+
+  // Backups & Restore State
+  const [backups, setBackups] = useState<BackupRow[]>([]);
+  const [dialect, setDialect] = useState<string>('sqlite');
+  const [creatingBackup, setCreatingBackup] = useState(false);
+  const [restoreTargetId, setRestoreTargetId] = useState<number | null>(null);
+  const [restoreConfirmText, setRestoreConfirmText] = useState('');
+  const [restoring, setRestoring] = useState(false);
+  const [uploadBackupFile, setUploadBackupFile] = useState<File | null>(null);
+  const [uploadConfirmText, setUploadConfirmText] = useState('');
+
+  // Reset Submitted Data State
+  const [resetCampaignId, setResetCampaignId] = useState<string>('ALL');
+  const [resetConfirmText, setResetConfirmText] = useState('');
+  const [resetting, setResetting] = useState(false);
+
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const loadVisibility = useCallback(async () => {
+    if (user?.roleCode !== 'SUPER_ADMIN') return;
+    try {
+      const res = await apiRequest<{
+        roles: RoleInfo[];
+        sections: SectionInfo[];
+        matrix: Record<string, Record<string, boolean>>;
+      }>('/admin/settings-visibility');
+      setRoles(res.roles);
+      setSections(res.sections);
+      setMatrix(res.matrix);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to load settings visibility matrix.');
+    }
+  }, [user?.roleCode]);
+
+  const loadBackups = useCallback(async () => {
+    if (user?.roleCode !== 'SUPER_ADMIN') return;
+    try {
+      const res = await apiRequest<{ backups: BackupRow[]; dialect: string }>('/admin/backups');
+      setBackups(res.backups);
+      setDialect(res.dialect || 'sqlite');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to load backup history.');
+    }
+  }, [user?.roleCode]);
+
+  useEffect(() => {
+    loadVisibility();
+    loadBackups();
+  }, [loadVisibility, loadBackups]);
+
+  if (user?.roleCode !== 'SUPER_ADMIN') {
+    return (
+      <div className="bg-white border border-slate-200 rounded-lg p-6 flex items-center gap-3 text-sm text-slate-700">
+        <ShieldAlert className="h-5 w-5 text-[#D29441]" />
+        <span>403 Restricted: Settings Visibility, Full Backups, and Campaign Data Reset are restricted strictly to Super Administrators.</span>
+      </div>
+    );
+  }
+
+  const configurableRoles = roles.filter((r) => r.code !== 'SUPER_ADMIN');
+
+  function toggleVisibilityCell(roleCode: string, sectionKey: string) {
+    setMatrix((prev) => ({
+      ...prev,
+      [roleCode]: {
+        ...(prev[roleCode] || {}),
+        [sectionKey]: !(prev[roleCode]?.[sectionKey] ?? true),
+      },
+    }));
+  }
+
+  async function saveVisibility() {
+    setSavingVisibility(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const updates: Array<{ roleCode: string; sectionKey: string; isVisible: boolean }> = [];
+      for (const r of configurableRoles) {
+        for (const s of sections) {
+          updates.push({
+            roleCode: r.code,
+            sectionKey: s.key,
+            isVisible: matrix[r.code]?.[s.key] ?? true,
+          });
+        }
+      }
+      await apiRequest('/admin/settings-visibility', {
+        method: 'PUT',
+        body: JSON.stringify({ updates }),
+      });
+      await refreshProfile();
+      setMessage('Role-based settings visibility saved and enforced across UI routes and backend APIs.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to save visibility configuration.');
+    } finally {
+      setSavingVisibility(false);
+    }
+  }
+
+  async function handleCreateBackup() {
+    setCreatingBackup(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiRequest<{ fileName: string; checksum: string; sizeBytes: number }>('/admin/backups/snapshot', {
+        method: 'POST',
+        body: JSON.stringify({ notes: 'Complete Super Administrator full system & campaign backup' }),
+      });
+      setMessage(`Complete backup snapshot created: ${res.fileName} (${(res.sizeBytes / 1024).toFixed(1)} KB, SHA-256 ${res.checksum.slice(0, 12)}...)`);
+      await loadBackups();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to create backup.');
+    } finally {
+      setCreatingBackup(false);
+    }
+  }
+
+  async function handleRestoreSnapshot(e: React.FormEvent) {
+    e.preventDefault();
+    if (!restoreTargetId) return;
+    setRestoring(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiRequest<{ tablesRestored: number; rowsRestored: number; preRestoreBackupFile: string }>(
+        `/admin/backups/${restoreTargetId}/restore`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ confirmationText: restoreConfirmText.trim() }),
+        }
+      );
+      setRestoreTargetId(null);
+      setRestoreConfirmText('');
+      await loadBackups();
+      if (onDataChanged) await onDataChanged();
+      setMessage(
+        `Backup restored (${res.rowsRestored} rows across ${res.tablesRestored} tables). Automatic safety backup saved: ${res.preRestoreBackupFile}`
+      );
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Restore failed.');
+    } finally {
+      setRestoring(false);
+    }
+  }
+
+  async function handleRestoreUpload(e: React.FormEvent) {
+    e.preventDefault();
+    if (!uploadBackupFile) return;
+    setRestoring(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const fd = new FormData();
+      fd.append('file', uploadBackupFile);
+      fd.append('confirmationText', uploadConfirmText.trim());
+      const token = getAccessToken();
+      const res = await fetch('/api/v1/admin/backups/restore-upload', {
+        method: 'POST',
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          'X-Requested-With': 'OHB-PCMS',
+        },
+        credentials: 'include',
+        body: fd,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Upload restore failed.');
+      setUploadBackupFile(null);
+      setUploadConfirmText('');
+      await loadBackups();
+      if (onDataChanged) await onDataChanged();
+      setMessage(`Uploaded backup restored cleanly (${data.rowsRestored} rows). Safety snapshot: ${data.preRestoreBackupFile}`);
+    } catch (err) {
+      setError((err as Error).message || 'Upload restore failed.');
+    } finally {
+      setRestoring(false);
+    }
+  }
+
+  async function handleResetSubmittedData(e: React.FormEvent) {
+    e.preventDefault();
+    setResetting(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiRequest<{ safetyBackupFile: string; deletedCounts: Record<string, number> }>('/admin/data-reset', {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmationText: resetConfirmText.trim(),
+          campaignId: resetCampaignId === 'ALL' ? null : Number(resetCampaignId),
+        }),
+      });
+      setResetConfirmText('');
+      await loadBackups();
+      if (onDataChanged) await onDataChanged();
+      const totalDeleted = Object.values(res.deletedCounts).reduce((a, b) => a + Number(b || 0), 0);
+      setMessage(
+        `Submitted campaign data reset completed (${totalDeleted} operational records cleared). Pre-reset safety backup saved: ${res.safetyBackupFile}`
+      );
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Data reset failed.');
+    } finally {
+      setResetting(false);
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900">Super Administrator · Settings Visibility, Backup &amp; Data Reset</h2>
+          <p className="text-xs text-slate-600 mt-0.5">
+            Manage role-based settings access, create &amp; restore complete system archives, and safely reset submitted operational records
+          </p>
+        </div>
+      </div>
+
+      {error && <div className="p-3 bg-[#D29441]/10 border border-[#D29441] rounded text-xs text-slate-900">{error}</div>}
+      {message && <div className="p-3 bg-[#3A99CF]/10 border border-[#3A99CF] rounded text-xs text-[#485EA9] font-medium">{message}</div>}
+
+      {/* Tabs */}
+      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2 text-xs">
+        <button
+          type="button"
+          onClick={() => setTab('visibility')}
+          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded font-bold transition-colors ${
+            tab === 'visibility' ? 'bg-[#485EA9] text-white' : 'bg-white border border-slate-200 text-slate-700 hover:border-[#3A99CF]'
+          }`}
+        >
+          <EyeOff className="h-3.5 w-3.5" />
+          <span>Manage Settings Visibility</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('backups')}
+          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded font-bold transition-colors ${
+            tab === 'backups' ? 'bg-[#485EA9] text-white' : 'bg-white border border-slate-200 text-slate-700 hover:border-[#3A99CF]'
+          }`}
+        >
+          <Database className="h-3.5 w-3.5" />
+          <span>Complete Backup &amp; Restore</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('reset')}
+          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded font-bold transition-colors ${
+            tab === 'reset' ? 'bg-[#D29441] text-white' : 'bg-white border border-slate-200 text-slate-700 hover:border-[#D29441]'
+          }`}
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          <span>Reset Submitted Campaign Data</span>
+        </button>
+      </div>
+
+      {/* Tab 1: Manage Settings Visibility */}
+      {tab === 'visibility' && (
+        <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">Manage Settings Visibility by Role</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Hide or expose settings and operational modules per role. Hidden modules are blocked in both navigation menus and direct backend API requests (HTTP 403). Super Administrator always retains unrestricted access.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={savingVisibility}
+              onClick={saveVisibility}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-[#485EA9] hover:bg-[#3A99CF] text-white rounded disabled:opacity-50 transition-colors"
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>{savingVisibility ? 'Saving...' : 'Save Visibility Rules'}</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <label className="font-bold text-slate-700">Focus Role:</label>
+            <select
+              value={selectedRoleCode}
+              onChange={(e) => setSelectedRoleCode(e.target.value)}
+              className="px-2.5 py-1.5 border border-slate-300 rounded bg-white font-medium"
+            >
+              {configurableRoles.map((r) => (
+                <option key={r.code} value={r.code}>
+                  {r.name} ({r.code})
+                </option>
+              ))}
+            </select>
+            <span className="text-slate-500">
+              Note: Super Administrator is permanently locked to Full Unrestricted Access.
+            </span>
+          </div>
+
+          <div className="overflow-x-auto border border-slate-200 rounded">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <th className="py-2.5 px-3">Settings / Module Section</th>
+                  <th className="py-2.5 px-3">Category</th>
+                  <th className="py-2.5 px-3 text-center">Super Admin</th>
+                  <th className="py-2.5 px-3 text-center">
+                    {configurableRoles.find((r) => r.code === selectedRoleCode)?.name || selectedRoleCode}
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {sections.map((s) => {
+                  const isVis = matrix[selectedRoleCode]?.[s.key] ?? true;
+                  return (
+                    <tr key={s.key} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-3">
+                        <div className="font-bold text-slate-900">{s.label}</div>
+                        <div className="text-[11px] text-slate-500">{s.description}</div>
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-600">{s.category}</td>
+                      <td className="py-2.5 px-3 text-center font-mono text-[11px] text-[#485EA9] font-bold">
+                        ALWAYS VISIBLE
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        <label className="inline-flex items-center gap-2 cursor-pointer font-bold">
+                          <input
+                            type="checkbox"
+                            checked={isVis}
+                            onChange={() => toggleVisibilityCell(selectedRoleCode, s.key)}
+                          />
+                          <span className={isVis ? 'text-[#3A99CF]' : 'text-[#D29441]'}>
+                            {isVis ? 'Visible' : 'Hidden'}
+                          </span>
+                        </label>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Tab 2: Complete Backup & Restore */}
+      {tab === 'backups' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Create Complete System &amp; Campaign Backup</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Captures administrative reports, vaccination records, vaccine ledgers, surveillance, security-affected settlements, teams, geography, campaigns, roles, user accounts, branding, and system configurations. Exportable as JSON, multi-CSV ZIP archive, or SQLite `.db`.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={creatingBackup}
+                onClick={handleCreateBackup}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-[#485EA9] hover:bg-[#3A99CF] text-white rounded disabled:opacity-50 transition-colors"
+              >
+                <Database className="h-3.5 w-3.5" />
+                <span>{creatingBackup ? 'Generating Complete Backup...' : 'Create Complete Backup Snapshot'}</span>
+              </button>
+            </div>
+
+            <div className="overflow-x-auto border border-slate-200 rounded">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <th className="py-2 px-3">Snapshot File</th>
+                    <th className="py-2 px-3">Type</th>
+                    <th className="py-2 px-3">SHA-256 Checksum</th>
+                    <th className="py-2 px-3 text-right">Size</th>
+                    <th className="py-2 px-3">Created</th>
+                    <th className="py-2 px-3 text-right">Download &amp; Restore</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {backups.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-4 px-3 text-slate-500">No backup snapshots recorded yet.</td>
+                    </tr>
+                  ) : (
+                    backups.map((b) => (
+                      <tr key={b.id} className="hover:bg-slate-50">
+                        <td className="py-2 px-3 font-mono text-slate-900">{b.file_name}</td>
+                        <td className="py-2 px-3 font-medium text-slate-700">{b.backup_type}</td>
+                        <td className="py-2 px-3 font-mono text-[11px] text-slate-500">{b.checksum_sha256.slice(0, 16)}…</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">{(b.size_bytes / 1024).toFixed(1)} KB</td>
+                        <td className="py-2 px-3 text-slate-600">{new Date(b.created_at).toLocaleString()}</td>
+                        <td className="py-2 px-3 text-right whitespace-nowrap space-x-1.5">
+                          <button
+                            type="button"
+                            onClick={() => downloadProtectedFile(`/admin/backups/${b.id}/download?format=json`, b.file_name)}
+                            className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
+                          >
+                            JSON
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              downloadProtectedFile(
+                                `/admin/backups/${b.id}/download?format=zip`,
+                                b.file_name.replace(/\.json$/i, '.zip')
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 border border-[#3A99CF] text-[#485EA9] rounded hover:bg-[#3A99CF]/10"
+                          >
+                            <Archive className="h-3 w-3" />
+                            <span>ZIP</span>
+                          </button>
+                          {dialect === 'sqlite' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                downloadProtectedFile(
+                                  `/admin/backups/${b.id}/download?format=db`,
+                                  b.file_name.replace(/\.json$/i, '.db')
+                                )
+                              }
+                              className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
+                            >
+                              .DB
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRestoreTargetId(b.id);
+                              setRestoreConfirmText('');
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 border border-[#D29441] text-[#D29441] rounded hover:bg-[#D29441]/10 font-bold"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>Restore</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <form onSubmit={handleRestoreUpload} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3 text-xs">
+            <h3 className="text-sm font-bold text-slate-900">Restore From External Backup Archive (.json)</h3>
+            <p className="text-slate-600">
+              An automatic pre-restore safety snapshot is always created before restoring uploaded campaign &amp; system datasets.
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Backup Archive File (.json)</label>
+                <input
+                  type="file"
+                  accept=".json"
+                  required
+                  onChange={(e) => setUploadBackupFile(e.target.files?.[0] || null)}
+                  className="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded file:border file:border-slate-300 file:bg-slate-50"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">
+                  Type <code className="font-mono font-bold">RESTORE_CONFIRMED</code> to proceed
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={uploadConfirmText}
+                  onChange={(e) => setUploadConfirmText(e.target.value)}
+                  placeholder="RESTORE_CONFIRMED"
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+                />
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={restoring || !uploadBackupFile || uploadConfirmText.trim() !== 'RESTORE_CONFIRMED'}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#D29441] text-white font-bold rounded disabled:opacity-40"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>{restoring ? 'Restoring...' : 'Validate & Restore Uploaded Backup'}</span>
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Tab 3: Reset Submitted Campaign Data */}
+      {tab === 'reset' && (
+        <form onSubmit={handleResetSubmittedData} className="bg-white border border-[#D29441] rounded-lg p-5 space-y-4 text-xs">
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="h-5 w-5 text-[#D29441] shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">Reset Submitted Campaign Data (Super Administrator Only)</h3>
+              <p className="text-slate-600 mt-1">
+                Safely clears submitted operational reports so campaigns can restart cleanly after pilot/testing. An automatic full safety backup is created immediately before executing the transactional reset.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-[#F5F7FA] p-4 rounded border border-slate-200">
+            <div>
+              <div className="font-bold text-[#D29441] mb-1.5">Data That WILL Be Cleared:</div>
+              <ul className="space-y-1 text-slate-700 list-disc pl-4">
+                <li>Submitted daily reports, draft/correction/approval records</li>
+                <li>Vaccination performance entries &amp; vaccine inventory/ledgers</li>
+                <li>AFP / AEFI surveillance alerts &amp; early warning operational alerts</li>
+                <li>Zero-dose, under-vaccinated, team deployment &amp; social mobilization logs</li>
+                <li>Operational Excel/CSV import batches (excluding Baseline Master Seed)</li>
+              </ul>
+            </div>
+            <div>
+              <div className="font-bold text-[#485EA9] mb-1.5">Core System Data RETAINED Intact:</div>
+              <ul className="space-y-1 text-slate-700 list-disc pl-4">
+                <li>All user accounts, roles, permissions &amp; geographical assignments</li>
+                <li>Regions, zones, woredas &amp; settlement coordinate structures</li>
+                <li>Campaign years, rounds, reporting day definitions &amp; planned targets</li>
+                <li>Branding &amp; logo assets, SMTP settings, visibility rules &amp; audit trail</li>
+              </ul>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">Reset Scope</label>
+              <select
+                value={resetCampaignId}
+                onChange={(e) => setResetCampaignId(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 rounded bg-white"
+              >
+                <option value="ALL">All Campaign Years &amp; Rounds (All Submitted Data)</option>
+                {campaigns.map((c) => (
+                  <option key={c.id} value={String(c.id)}>
+                    Only {c.campaign_year} · {c.round_label || `Round ${c.round_number}`} ({c.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">
+                Type <code className="font-mono text-[#D29441]">RESET SUBMITTED DATA</code> to authorize
+              </label>
+              <input
+                type="text"
+                required
+                value={resetConfirmText}
+                onChange={(e) => setResetConfirmText(e.target.value)}
+                placeholder="RESET SUBMITTED DATA"
+                className="w-full px-3 py-2 border border-slate-300 rounded font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={resetting || resetConfirmText.trim() !== 'RESET SUBMITTED DATA'}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#D29441] text-white font-bold rounded disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>{resetting ? 'Resetting Operational Data...' : 'Create Safety Backup & Reset Submitted Data'}</span>
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Restore Confirmation Modal */}
+      {restoreTargetId !== null && (
+        <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center p-4 z-50">
+          <form onSubmit={handleRestoreSnapshot} className="bg-white border border-slate-200 rounded-lg max-w-md w-full p-5 space-y-4 text-xs">
+            <h3 className="text-sm font-bold text-slate-900">Confirm Full Backup Restoration</h3>
+            <p className="text-slate-600">
+              Restoring snapshot #{restoreTargetId} will replace operational and campaign datasets with the archived state. An automatic pre-restore safety snapshot will be created first.
+            </p>
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">
+                Type <code className="font-mono text-[#D29441]">RESTORE_CONFIRMED</code> to continue
+              </label>
+              <input
+                type="text"
+                required
+                value={restoreConfirmText}
+                onChange={(e) => setRestoreConfirmText(e.target.value)}
+                placeholder="RESTORE_CONFIRMED"
+                className="w-full px-3 py-2 border border-slate-300 rounded font-mono"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRestoreTargetId(null)}
+                className="px-3 py-1.5 border border-slate-300 rounded"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={restoring || restoreConfirmText.trim() !== 'RESTORE_CONFIRMED'}
+                className="px-3.5 py-1.5 bg-[#D29441] text-white font-bold rounded disabled:opacity-40"
+              >
+                {restoring ? 'Restoring...' : 'Confirm & Restore'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

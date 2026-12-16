@@ -9,6 +9,7 @@ import {
 import { hashPassword, sha256Hex } from '../utils/security.ts';
 import { syncExistingCampaignYearsAndRounds } from './campaignSetup.ts';
 import { seedEmailSettingsAndTemplates } from '../services/emailService.ts';
+import { seedBrandingAndVisibilityDefaults } from '../services/brandingService.ts';
 
 export const ROLES_SEED = [
   { code: 'SUPER_ADMIN', name: 'Super Administrator', description: 'Global system governance, security, roles, settings, and full administrative authority.', isReadOnly: 0 },
@@ -62,6 +63,9 @@ export const PERMISSIONS_SEED = [
   ['alert:read', 'alert', 'read'],
   ['alert:manage', 'alert', 'manage'],
   ['backup:manage', 'backup', 'manage'],
+  ['branding:manage', 'branding', 'manage'],
+  ['settings:visibility', 'settings', 'visibility'],
+  ['data:reset', 'data', 'reset'],
 ] as const;
 
 const ROLE_PERMISSION_MAP: Record<string, string[]> = {
@@ -74,14 +78,15 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'campaign:read', 'campaign:manage', 'target:manage',
     'import_export:read', 'import_export:import', 'import_export:rollback', 'import_export:export',
     'user:read', 'user:manage', 'audit:read', 'settings:manage',
-    'alert:read', 'alert:manage', 'backup:manage',
+    'alert:read', 'alert:manage',
   ],
   REGIONAL_COORDINATOR: [
     'daily_report:read', 'daily_report:review', 'daily_report:approve',
     'daily_report:correction_request', 'daily_report:correction_approve',
     'vaccine:read', 'surveillance:read', 'surveillance:manage', 'surveillance:sensitive_read',
     'security_area:read', 'security_area:manage', 'zero_dose:read', 'teams:read', 'socmob:read',
-    'campaign:read', 'target:manage', 'import_export:read', 'import_export:export', 'user:read',
+    'campaign:read', 'target:manage', 'import_export:read', 'import_export:export',
+    'user:read', 'user:manage',
     'alert:read', 'alert:manage',
   ],
   ZONE_COORDINATOR: [
@@ -200,6 +205,13 @@ export async function seedDatabase(db: DbClient): Promise<void> {
     }
   }
 
+  // Tighten existing databases: ensure backup:manage is strictly SUPER_ADMIN only
+  await db.execute(
+    `DELETE FROM role_permissions
+     WHERE role_id IN (SELECT id FROM roles WHERE code <> 'SUPER_ADMIN')
+       AND permission_id IN (SELECT id FROM permissions WHERE code IN ('backup:manage','branding:manage','settings:visibility','data:reset'))`
+  );
+
   // 2. Seed System Settings
   const defaultSettings: Array<[string, unknown, string]> = [
     ['wastage_alert_threshold_pct', 15, 'Flag vaccine inventory entries exceeding this wastage rate (%)'],
@@ -238,6 +250,7 @@ export async function seedDatabase(db: DbClient): Promise<void> {
   }
 
   await seedEmailSettingsAndTemplates(db);
+  await seedBrandingAndVisibilityDefaults(db);
 
   // 4. Seed Regions, Zones, Woredas, 621 Security-Affected Settlements & Campaign 1 from CSV if not already seeded
   const regionCount = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM regions');

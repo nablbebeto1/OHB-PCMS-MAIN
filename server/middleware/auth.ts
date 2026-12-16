@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { DbClient } from '../db/client.ts';
+import { getVisibleSettingsForRole } from '../services/brandingService.ts';
 import { verifyJwtToken, type AccessTokenPayload } from '../utils/security.ts';
 
 export interface GeoAssignment {
@@ -22,6 +23,7 @@ export interface AuthUser {
   roleName: string;
   isReadOnly: boolean;
   permissions: string[];
+  visibleSettings: string[];
   assignments: GeoAssignment[];
   jti: string;
 }
@@ -106,6 +108,8 @@ export function createAuthMiddleware(db: DbClient) {
         [userRow.id]
       );
 
+      const visibleSettings = await getVisibleSettingsForRole(db, userRow.role_code);
+
       req.authUser = {
         id: userRow.id,
         username: userRow.username,
@@ -116,6 +120,7 @@ export function createAuthMiddleware(db: DbClient) {
         roleName: userRow.role_name,
         isReadOnly: Boolean(userRow.is_read_only),
         permissions: permRows.map((p) => p.code),
+        visibleSettings,
         assignments,
         jti: payload.jti,
       };
@@ -139,6 +144,38 @@ export function requirePermission(permissionCode: string) {
     }
     if (!user.permissions.includes(permissionCode)) {
       res.status(403).json({ detail: `Missing required permission: ${permissionCode}` });
+      return;
+    }
+    next();
+  };
+}
+
+export function requireSuperAdmin(req: Request, res: Response, next: NextFunction): void {
+  const user = req.authUser;
+  if (!user) {
+    res.status(401).json({ detail: 'Authentication required.' });
+    return;
+  }
+  if (user.roleCode !== 'SUPER_ADMIN') {
+    res.status(403).json({ detail: 'Super Administrator privileges are required for this action.' });
+    return;
+  }
+  next();
+}
+
+export function requireSettingVisible(sectionKey: string) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const user = req.authUser;
+    if (!user) {
+      res.status(401).json({ detail: 'Authentication required.' });
+      return;
+    }
+    if (user.roleCode === 'SUPER_ADMIN') {
+      next();
+      return;
+    }
+    if (!user.visibleSettings.includes(sectionKey)) {
+      res.status(403).json({ detail: `Access to section "${sectionKey}" is restricted for your role.` });
       return;
     }
     next();

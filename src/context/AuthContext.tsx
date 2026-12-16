@@ -26,6 +26,7 @@ export interface AuthUser {
   isReadOnly: boolean;
   mustChangePassword?: boolean;
   permissions: string[];
+  visibleSettings?: string[];
   assignments: GeoAssignment[];
 }
 
@@ -37,6 +38,7 @@ interface AuthContextValue {
   setLanguage: (lang: LanguageCode) => void;
   t: (key: string) => string;
   hasPermission: (perm: string) => boolean;
+  canViewSetting: (sectionKey: string) => boolean;
   login: (identifier: string, password: string) => Promise<void>;
   bootstrapAdmin: (payload: { username: string; email: string; fullName: string; password: string }) => Promise<void>;
   logout: () => Promise<void>;
@@ -129,6 +131,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [user]
   );
 
+  const canViewSetting = useCallback(
+    (sectionKey: string) => {
+      if (!user) return false;
+      if (user.roleCode === 'SUPER_ADMIN') return true;
+      if (!user.visibleSettings) return true;
+      return user.visibleSettings.includes(sectionKey);
+    },
+    [user]
+  );
+
   return (
     <AuthContext.Provider
       value={{
@@ -139,6 +151,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setLanguage,
         t,
         hasPermission,
+        canViewSetting,
         login,
         bootstrapAdmin,
         logout,

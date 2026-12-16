@@ -47,7 +47,8 @@ export function ImportExportPage({
   zones?: ZoneItem[];
   woredas?: WoredaItem[];
 }) {
-  const { hasPermission } = useAuth();
+  const { user, hasPermission } = useAuth();
+  const isSuperAdmin = user?.roleCode === 'SUPER_ADMIN';
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [history, setHistory] = useState<Array<Record<string, unknown>>>([]);
   const [error, setError] = useState<string | null>(null);
@@ -94,7 +95,7 @@ export function ImportExportPage({
         // Ignore if disabled
       }
     }
-    if (hasPermission('backup:manage')) {
+    if (isSuperAdmin) {
       try {
         const bRes = await apiRequest<{ backups: BackupItem[] }>('/admin/backups');
         setBackups(bRes.backups);
@@ -102,7 +103,7 @@ export function ImportExportPage({
         // Ignore
       }
     }
-  }, [hasPermission]);
+  }, [hasPermission, isSuperAdmin]);
 
   useEffect(() => {
     loadHistory();
@@ -362,14 +363,14 @@ export function ImportExportPage({
         </div>
       )}
 
-      {/* Database Backup Snapshot Console (Authorized Admins Only) */}
-      {hasPermission('backup:manage') && (
+      {/* Database Backup Snapshot Console (Super Administrator Only) */}
+      {isSuperAdmin && (
         <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="text-sm font-semibold text-slate-900">Database Backup Snapshots &amp; Verification</h3>
+              <h3 className="text-sm font-semibold text-slate-900">Quick Backup Snapshots (Super Administrator Only)</h3>
               <p className="text-xs text-slate-500">
-                Creates SHA-256 verified logical snapshots (excluding credential hashes). For full PostgreSQL physical backups on Ubuntu 24.04, use the automated systemd backup timer.
+                Creates SHA-256 verified logical snapshots. For full ZIP/SQLite downloads, backup restoration, and campaign data reset, open Settings Visibility, Backup &amp; Reset.
               </p>
             </div>
             <button

@@ -10,6 +10,7 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
+import { useBranding } from '../context/BrandingContext.tsx';
 import { apiRequest, ApiError } from '../lib/api.ts';
 import type { Campaign } from '../types/pcms.ts';
 
@@ -158,6 +159,7 @@ export function CommandRoomPage({
   campaign: Campaign | null;
   onExit: () => void;
 }) {
+  const { branding, getLogoUrl } = useBranding();
   const containerRef = useRef<HTMLDivElement>(null);
   const [data, setData] = useState<CommandRoomData | null>(null);
   const [screenIndex, setScreenIndex] = useState(0);
@@ -233,13 +235,13 @@ export function CommandRoomPage({
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#485EA9]/40 pb-4">
         <div className="flex items-center gap-4">
           <img
-            src="/assets/ohb-logo.svg"
-            alt="Oromia Health Bureau Logo"
+            src={getLogoUrl('primary_logo')}
+            alt={`${branding.organizationName} Logo`}
             className="h-12 w-12 object-contain shrink-0 bg-white rounded-md p-1"
           />
           <div>
             <div className="text-xs font-bold uppercase tracking-widest text-[#3A99CF]">
-              OROMIA HEALTH BUREAU · EXECUTIVE POLIO COMMAND ROOM · {campaign.campaign_year} · {campaign.round_label || `ROUND ${campaign.round_number}`}
+              {branding.organizationName.toUpperCase()} · EXECUTIVE POLIO COMMAND ROOM · {campaign.campaign_year} · {campaign.round_label || `ROUND ${campaign.round_number}`}
             </div>
             <h1 className="text-2xl lg:text-3xl font-bold text-white mt-0.5">
               {data?.meta.campaignName || campaign.name}
@@ -637,8 +639,8 @@ export function CommandRoomPage({
       )}
 
       <footer className="border-t border-[#485EA9]/40 pt-3 flex items-center justify-between text-xs text-slate-400">
-        <span>Oromia Health Bureau · Polio Eradication &amp; SIA Operations</span>
-        <span className="tabular-nums">{campaign.campaign_year} · {campaign.round_label || `Round ${campaign.round_number}`}</span>
+        <span>{branding.footerText}</span>
+        {branding.copyrightText && <span>{branding.copyrightText}</span>}
       </footer>
     </div>
   );

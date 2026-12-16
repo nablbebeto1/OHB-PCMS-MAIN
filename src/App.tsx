@@ -6,6 +6,7 @@ import {
   Bell,
   CalendarDays,
   ClipboardList,
+  Database,
   FileSpreadsheet,
   Lock,
   LogOut,
@@ -13,7 +14,9 @@ import {
   MapPin,
   Menu,
   Monitor,
+  Palette,
   Settings,
+  Shield,
   ShieldAlert,
   Syringe,
   TrendingUp,
@@ -22,21 +25,26 @@ import {
   X,
 } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
+import { BrandingProvider, useBranding } from './context/BrandingContext.tsx';
+import { PolioPreloader } from './components/PolioPreloader.tsx';
 import { LANGUAGE_LABELS, type LanguageCode } from './i18n/translations.ts';
 import { apiRequest } from './lib/api.ts';
 import { AnalyticsPage } from './pages/AnalyticsPage.tsx';
 import { AuditAndNotificationsPage } from './pages/AuditAndNotificationsPage.tsx';
+import { BrandingSettingsPage } from './pages/BrandingSettingsPage.tsx';
 import { CampaignSettingsPage } from './pages/CampaignSettingsPage.tsx';
 import { CommandRoomPage } from './pages/CommandRoomPage.tsx';
 import { DailyReportsPage } from './pages/DailyReportsPage.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
 import { EarlyWarningsPage } from './pages/EarlyWarningsPage.tsx';
+import { ExcelSyncPage } from './pages/ExcelSyncPage.tsx';
 import { GisMapPage } from './pages/GisMapPage.tsx';
 import { ImportExportPage } from './pages/ImportExportPage.tsx';
 import { LoginPage } from './pages/LoginPage.tsx';
 import { SecurityAreasPage } from './pages/SecurityAreasPage.tsx';
 import { SmtpSettingsPage } from './pages/SmtpSettingsPage.tsx';
 import { SurveillancePage } from './pages/SurveillancePage.tsx';
+import { SystemAdminPage } from './pages/SystemAdminPage.tsx';
 import { TeamsAndSocMobPage } from './pages/TeamsAndSocMobPage.tsx';
 import { UsersPage } from './pages/UsersPage.tsx';
 import { VaccinesPage } from './pages/VaccinesPage.tsx';
@@ -44,9 +52,30 @@ import { ZeroDosePage } from './pages/ZeroDosePage.tsx';
 import type { AppSection, Campaign, CampaignYear, RegionItem, WoredaItem, ZoneItem } from './types/pcms.ts';
 
 function WorkspaceShell() {
-  const { user, loading, logout, language, setLanguage, t, hasPermission } = useAuth();
+  const { user, loading, logout, language, setLanguage, t, hasPermission, canViewSetting } = useAuth();
+  const {
+    branding,
+    preloader,
+    loading: brandingLoading,
+    assets,
+    refreshBranding,
+    getLogoUrl,
+  } = useBranding();
+  const [preloaderCompleted, setPreloaderCompleted] = useState(false);
+  const [brandingReadyTimeout, setBrandingReadyTimeout] = useState(false);
   const [section, setSection] = useState<AppSection>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setBrandingReadyTimeout(true), 1000);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!loading && user) {
+      setPreloaderCompleted(true);
+    }
+  }, [loading, user]);
 
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [campaignYears, setCampaignYears] = useState<CampaignYear[]>([]);
@@ -75,10 +104,10 @@ function WorkspaceShell() {
     }
     if (cRes.campaigns.length > 0) {
       setSelectedCampaignId((prev) => {
-        if (cRes.campaigns.some((c) => c.id === prev)) return prev;
         if (cRes.defaultCampaignId && cRes.campaigns.some((c) => c.id === cRes.defaultCampaignId)) {
           return cRes.defaultCampaignId;
         }
+        if (cRes.campaigns.some((c) => c.id === prev)) return prev;
         return cRes.campaigns[0].id;
       });
     }
@@ -92,16 +121,49 @@ function WorkspaceShell() {
     loadMasterContext();
   }, [loadMasterContext]);
 
-  if (loading) {
+  const persistActiveCampaign = useCallback(
+    async (campaignId: number) => {
+      setSelectedCampaignId(campaignId);
+      if (hasPermission('campaign:manage') || user?.roleCode === 'SUPER_ADMIN') {
+        try {
+          await apiRequest('/campaigns/active-selection', {
+            method: 'PUT',
+            body: JSON.stringify({ campaignId }),
+          });
+          await refreshBranding();
+        } catch {
+          // Non-blocking if user lacks global persistence rights
+        }
+      }
+    },
+    [hasPermission, refreshBranding, user?.roleCode]
+  );
+
+  const brandingReady = !brandingLoading || brandingReadyTimeout;
+
+  if (loading || (!user && !brandingReady && !preloaderCompleted)) {
     return (
-      <div className="min-h-screen bg-[#F5F7FA] flex items-center justify-center text-sm text-slate-600">
+      <div
+        className="min-h-screen flex items-center justify-center text-sm"
+        style={{ backgroundColor: branding.dashboardBg, color: branding.textSecondary }}
+      >
         {t('loading')}
       </div>
     );
   }
 
   if (!user) {
-    return <LoginPage />;
+    const shouldShowPreloader = !preloaderCompleted && preloader.enabled;
+    return (
+      <>
+        <div aria-hidden={shouldShowPreloader}>
+          <LoginPage />
+        </div>
+        {shouldShowPreloader && (
+          <PolioPreloader onComplete={() => setPreloaderCompleted(true)} />
+        )}
+      </>
+    );
   }
 
   const activeCampaign = campaigns.find((c) => c.id === selectedCampaignId) || campaigns[0] || null;
@@ -133,39 +195,46 @@ function WorkspaceShell() {
       ? yearCampaigns.find((c) => c.round_number === activeCampaign.round_number)
       : undefined;
     const firstActive = yearCampaigns.find((c) => c.status === 'ACTIVE') || yearCampaigns[0];
-    setSelectedCampaignId((sameRound || firstActive).id);
+    void persistActiveCampaign((sameRound || firstActive).id);
   }
 
   function handleRoundChange(campaignId: number) {
-    setSelectedCampaignId(campaignId);
+    void persistActiveCampaign(campaignId);
   }
+
+  const isSuperAdmin = user.roleCode === 'SUPER_ADMIN';
 
   const allNavItems: Array<{
     id: AppSection;
     label: string;
-    icon: React.ComponentType<{ className?: string }>;
+    icon: React.ComponentType<{ className?: string; style?: React.CSSProperties }>;
     visible: boolean;
   }> = [
     { id: 'dashboard', label: t('dashboard'), icon: BarChart3, visible: true },
     { id: 'analytics', label: t('analytics'), icon: TrendingUp, visible: true },
     { id: 'commandRoom', label: t('commandRoom'), icon: Monitor, visible: true },
-    { id: 'earlyWarnings', label: t('earlyWarnings'), icon: AlertTriangle, visible: hasPermission('alert:read') },
+    { id: 'earlyWarnings', label: t('earlyWarnings'), icon: AlertTriangle, visible: hasPermission('alert:read') && canViewSetting('earlyWarnings') },
     { id: 'gisMap', label: t('gisMap'), icon: MapPin, visible: true },
-    { id: 'dailyReports', label: t('dailyReports'), icon: ClipboardList, visible: hasPermission('daily_report:read') },
-    { id: 'vaccines', label: t('vaccines'), icon: Syringe, visible: hasPermission('vaccine:read') },
-    { id: 'securityAreas', label: t('securityAreas'), icon: ShieldAlert, visible: hasPermission('security_area:read') },
-    { id: 'surveillance', label: t('surveillance'), icon: Activity, visible: hasPermission('surveillance:read') },
-    { id: 'zeroDose', label: t('zeroDose'), icon: UserCheck, visible: hasPermission('zero_dose:read') },
-    { id: 'teamsAndSocMob', label: t('teamsAndSocMob'), icon: Users, visible: hasPermission('teams:read') || hasPermission('socmob:read') },
-    { id: 'importExport', label: t('importExport'), icon: FileSpreadsheet, visible: hasPermission('import_export:read') },
-    { id: 'users', label: t('users'), icon: Users, visible: hasPermission('user:read') },
-    { id: 'campaignSettings', label: t('campaignSettings'), icon: Settings, visible: hasPermission('campaign:read') },
-    { id: 'emailSettings', label: t('emailSettings'), icon: Mail, visible: user.roleCode === 'SUPER_ADMIN' },
-    { id: 'auditNotifications', label: t('auditNotifications'), icon: Bell, visible: true },
+    { id: 'dailyReports', label: t('dailyReports'), icon: ClipboardList, visible: hasPermission('daily_report:read') && canViewSetting('dailyReports') },
+    { id: 'vaccines', label: t('vaccines'), icon: Syringe, visible: hasPermission('vaccine:read') && canViewSetting('vaccines') },
+    { id: 'securityAreas', label: t('securityAreas'), icon: ShieldAlert, visible: hasPermission('security_area:read') && canViewSetting('securityAreas') },
+    { id: 'surveillance', label: t('surveillance'), icon: Activity, visible: hasPermission('surveillance:read') && canViewSetting('surveillance') },
+    { id: 'zeroDose', label: t('zeroDose'), icon: UserCheck, visible: hasPermission('zero_dose:read') && canViewSetting('zeroDose') },
+    { id: 'teamsAndSocMob', label: t('teamsAndSocMob'), icon: Users, visible: (hasPermission('teams:read') || hasPermission('socmob:read')) && canViewSetting('teamsAndSocMob') },
+    { id: 'importExport', label: t('importExport'), icon: FileSpreadsheet, visible: hasPermission('import_export:read') && canViewSetting('importExport') },
+    { id: 'excelSync', label: t('excelSync'), icon: Database, visible: isSuperAdmin },
+    { id: 'users', label: t('users'), icon: Users, visible: hasPermission('user:read') && canViewSetting('users') },
+    { id: 'campaignSettings', label: t('campaignSettings'), icon: Settings, visible: hasPermission('campaign:read') && canViewSetting('campaignSettings') },
+    { id: 'emailSettings', label: t('emailSettings'), icon: Mail, visible: isSuperAdmin },
+    { id: 'brandingSettings', label: t('brandingSettings'), icon: Palette, visible: isSuperAdmin },
+    { id: 'systemAdmin', label: t('systemAdmin'), icon: Shield, visible: isSuperAdmin },
+    { id: 'auditNotifications', label: t('auditNotifications'), icon: Bell, visible: canViewSetting('auditNotifications') },
   ];
   const navItems = allNavItems.filter((item) => item.visible);
 
-  const activeLabel = navItems.find((n) => n.id === section)?.label || t('dashboard');
+  const activeNavMeta = allNavItems.find((n) => n.id === section);
+  const sectionAllowed = activeNavMeta ? activeNavMeta.visible : false;
+  const activeLabel = activeNavMeta?.label || t('dashboard');
 
   if (section === 'commandRoom') {
     return (
@@ -178,25 +247,38 @@ function WorkspaceShell() {
   const isRoundDeactivated = activeCampaign && activeCampaign.round_is_active === false;
 
   return (
-    <div className="min-h-screen bg-[#F5F7FA] flex flex-col lg:flex-row">
+    <div
+      className="min-h-screen flex flex-col lg:flex-row"
+      style={{ backgroundColor: branding.dashboardBg, color: branding.textPrimary }}
+    >
       {/* Sidebar (Desktop fixed 256px, Mobile drawer) */}
       <aside
         className={`${
           mobileMenuOpen ? 'fixed inset-y-0 left-0 z-40 flex' : 'hidden'
-        } lg:flex lg:w-64 lg:shrink-0 flex-col bg-white border-r border-slate-200`}
+        } lg:flex lg:w-64 lg:shrink-0 flex-col border-r`}
+        style={{ backgroundColor: branding.sidebarBg, borderColor: branding.cardBorderColor }}
       >
-        <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200 bg-white">
+        <div
+          className="h-16 px-4 flex items-center justify-between border-b"
+          style={{ backgroundColor: branding.sidebarBg, borderColor: branding.cardBorderColor }}
+        >
           <div className="flex items-center gap-2.5 min-w-0">
             <img
-              src="/assets/ohb-logo.svg"
-              alt="Oromia Health Bureau Logo"
-              className="h-9 w-9 object-contain shrink-0"
+              src={getLogoUrl('sidebar_logo')}
+              alt={`${branding.organizationName} Logo`}
+              style={{ maxHeight: `${Math.min(44, branding.logoMaxHeightPx)}px` }}
+              className="w-auto max-w-[44px] object-contain shrink-0"
             />
             <div className="min-w-0">
-              <div className="font-display font-bold text-sm text-[#485EA9] tracking-tight truncate">
-                {t('appName')}
+              <div
+                className="font-display font-bold text-sm tracking-tight truncate"
+                style={{ color: branding.secondaryColor }}
+              >
+                {branding.systemName || t('appName')}
               </div>
-              <div className="text-[11px] text-slate-500 truncate">Oromia Health Bureau</div>
+              <div className="text-[11px] truncate" style={{ color: branding.textSecondary }}>
+                {branding.organizationName}
+              </div>
             </div>
           </div>
           <button
@@ -222,20 +304,29 @@ function WorkspaceShell() {
                   setMobileMenuOpen(false);
                 }}
                 className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 text-xs rounded-md transition-colors text-left ${
-                  active
-                    ? 'bg-[#485EA9] text-white font-bold shadow-xs'
-                    : 'text-slate-700 hover:bg-[#F5F7FA] hover:text-[#485EA9] font-medium'
+                  active ? 'font-bold shadow-xs' : 'hover:bg-[#F5F7FA] font-medium'
                 }`}
+                style={
+                  active
+                    ? { backgroundColor: branding.secondaryColor, color: branding.buttonTextColor }
+                    : { color: branding.textPrimary }
+                }
               >
                 <span className="flex items-center gap-2.5 truncate">
-                  <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-white' : 'text-[#3A99CF]'}`} />
+                  <Icon
+                    className="h-4 w-4 shrink-0"
+                    style={{ color: active ? branding.buttonTextColor : branding.primaryColor }}
+                  />
                   <span className="truncate">{item.label}</span>
                 </span>
                 {item.id === 'auditNotifications' && unreadCount > 0 && (
                   <span
-                    className={`font-mono text-[11px] tabular-nums px-1.5 py-0.5 rounded ${
-                      active ? 'bg-white/20 text-white' : 'bg-[#D29441]/15 text-[#D29441] font-bold'
-                    }`}
+                    className="font-mono text-[11px] tabular-nums px-1.5 py-0.5 rounded font-bold"
+                    style={
+                      active
+                        ? { backgroundColor: 'rgba(255,255,255,0.2)', color: branding.buttonTextColor }
+                        : { backgroundColor: `${branding.accentColor}24`, color: branding.accentColor }
+                    }
                   >
                     {unreadCount}
                   </span>
@@ -245,11 +336,14 @@ function WorkspaceShell() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 text-xs space-y-2 bg-[#F5F7FA]/60">
-          <div className="font-bold text-slate-900 truncate">{user.fullName}</div>
-          <div className="text-slate-600 truncate">{user.roleName}</div>
+        <div
+          className="p-4 border-t text-xs space-y-2"
+          style={{ borderColor: branding.cardBorderColor, backgroundColor: `${branding.dashboardBg}99` }}
+        >
+          <div className="font-bold truncate" style={{ color: branding.textPrimary }}>{user.fullName}</div>
+          <div className="truncate" style={{ color: branding.textSecondary }}>{user.roleName}</div>
           {user.isReadOnly && (
-            <div className="inline-flex items-center gap-1 text-[#D29441] font-medium">
+            <div className="inline-flex items-center gap-1 font-medium" style={{ color: branding.accentColor }}>
               <Lock className="h-3 w-3" />
               <span>{t('readOnlyBanner')}</span>
             </div>
@@ -267,7 +361,10 @@ function WorkspaceShell() {
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="bg-white border-b border-slate-200 px-4 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <header
+          className="border-b px-4 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0"
+          style={{ backgroundColor: branding.headerBg, borderColor: branding.cardBorderColor }}
+        >
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -278,19 +375,19 @@ function WorkspaceShell() {
               <Menu className="h-4 w-4" />
             </button>
             <img
-              src="/assets/ohb-logo.svg"
-              alt="Oromia Health Bureau Logo"
+              src={getLogoUrl('mobile_logo')}
+              alt={`${branding.organizationName} Logo`}
               className="lg:hidden h-8 w-8 object-contain shrink-0"
             />
             <div className="min-w-0">
-              <div className="text-xs text-slate-500 truncate">
-                <span>Oromia Health Bureau</span>
+              <div className="text-xs truncate" style={{ color: branding.textSecondary }}>
+                <span>{branding.organizationName}</span>
                 <span className="mx-1.5">/</span>
-                <span className="font-bold text-[#485EA9]">{activeLabel}</span>
+                <span className="font-bold" style={{ color: branding.secondaryColor }}>{activeLabel}</span>
               </div>
               {activeCampaign && (
                 <div className="text-[11px] text-slate-600 flex items-center gap-2 mt-0.5 truncate tabular-nums">
-                  <CalendarDays className="h-3 w-3 text-[#3A99CF] shrink-0" />
+                  <CalendarDays className="h-3 w-3 shrink-0" style={{ color: branding.primaryColor }} />
                   <span className="font-bold text-slate-800">
                     {activeCampaign.campaign_year} · {activeCampaign.round_label || `Round ${activeCampaign.round_number}`}
                   </span>
@@ -300,9 +397,8 @@ function WorkspaceShell() {
                   </span>
                   <span className="text-slate-400">·</span>
                   <span
-                    className={`font-bold ${
-                      isRoundDeactivated ? 'text-[#D29441]' : 'text-[#3A99CF]'
-                    }`}
+                    className="font-bold"
+                    style={{ color: isRoundDeactivated ? branding.accentColor : branding.primaryColor }}
                   >
                     {isRoundDeactivated ? 'INACTIVE' : activeCampaign.status}
                   </span>
@@ -319,7 +415,8 @@ function WorkspaceShell() {
                   value={selectedYear}
                   onChange={(e) => handleYearChange(Number(e.target.value))}
                   aria-label="Select campaign year"
-                  className="px-2.5 py-1.5 text-xs font-bold text-[#485EA9] border border-slate-300 rounded bg-white hover:border-[#3A99CF] focus:outline-none focus:border-[#485EA9] tabular-nums"
+                  className="px-2.5 py-1.5 text-xs font-bold border border-slate-300 rounded bg-white hover:border-[#3A99CF] focus:outline-none tabular-nums"
+                  style={{ color: branding.secondaryColor }}
                 >
                   {availableYears.map((y) => (
                     <option key={y.year} value={y.year}>
@@ -338,7 +435,8 @@ function WorkspaceShell() {
                   value={activeCampaign?.id ?? roundsForSelectedYear[0].id}
                   onChange={(e) => handleRoundChange(Number(e.target.value))}
                   aria-label="Select campaign round"
-                  className="px-2.5 py-1.5 text-xs font-bold text-[#485EA9] border border-slate-300 rounded bg-white hover:border-[#3A99CF] focus:outline-none focus:border-[#485EA9]"
+                  className="px-2.5 py-1.5 text-xs font-bold border border-slate-300 rounded bg-white hover:border-[#3A99CF] focus:outline-none"
+                  style={{ color: branding.secondaryColor }}
                 >
                   {roundsForSelectedYear.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -353,7 +451,7 @@ function WorkspaceShell() {
               value={language}
               onChange={(e) => setLanguage(e.target.value as LanguageCode)}
               aria-label="Select language"
-              className="px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white text-slate-700 hover:border-[#3A99CF] focus:outline-none focus:border-[#485EA9]"
+              className="px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white text-slate-700 hover:border-[#3A99CF] focus:outline-none"
             >
               {(['en', 'om', 'am'] as LanguageCode[]).map((code) => (
                 <option key={code} value={code}>
@@ -374,47 +472,91 @@ function WorkspaceShell() {
         )}
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
-          {section === 'dashboard' && (
-            <DashboardPage
-              campaign={activeCampaign}
-              regions={regions}
-              zones={zones}
-              woredas={woredas}
-              onOpenCommandRoom={() => setSection('commandRoom')}
-            />
+          {!sectionAllowed ? (
+            <div className="bg-white border border-slate-200 rounded-lg p-6 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-3 text-sm text-slate-700">
+                <ShieldAlert className="h-5 w-5 text-[#D29441]" />
+                <span>403 Restricted: This section is disabled or hidden for your current role.</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSection('dashboard')}
+                className="px-3 py-1.5 text-xs font-bold bg-[#485EA9] text-white rounded"
+              >
+                Return to Dashboard
+              </button>
+            </div>
+          ) : (
+            <>
+              {section === 'dashboard' && (
+                <DashboardPage
+                  campaign={activeCampaign}
+                  regions={regions}
+                  zones={zones}
+                  woredas={woredas}
+                  onOpenCommandRoom={() => setSection('commandRoom')}
+                />
+              )}
+              {section === 'analytics' && <AnalyticsPage campaign={activeCampaign} regions={regions} zones={zones} />}
+              {section === 'earlyWarnings' && <EarlyWarningsPage campaign={activeCampaign} />}
+              {section === 'gisMap' && <GisMapPage campaign={activeCampaign} zones={zones} />}
+              {section === 'dailyReports' && <DailyReportsPage campaign={activeCampaign} zones={zones} woredas={woredas} />}
+              {section === 'vaccines' && <VaccinesPage campaign={activeCampaign} woredas={woredas} />}
+              {section === 'securityAreas' && <SecurityAreasPage campaign={activeCampaign} zones={zones} woredas={woredas} />}
+              {section === 'surveillance' && <SurveillancePage campaign={activeCampaign} woredas={woredas} />}
+              {section === 'zeroDose' && <ZeroDosePage campaign={activeCampaign} woredas={woredas} />}
+              {section === 'teamsAndSocMob' && <TeamsAndSocMobPage campaign={activeCampaign} woredas={woredas} />}
+              {section === 'importExport' && <ImportExportPage campaign={activeCampaign} zones={zones} woredas={woredas} />}
+              {section === 'excelSync' && (
+                <ExcelSyncPage campaign={activeCampaign} campaigns={campaigns} onDataSynced={loadMasterContext} />
+              )}
+              {section === 'users' && <UsersPage zones={zones} woredas={woredas} />}
+              {section === 'campaignSettings' && (
+                <CampaignSettingsPage
+                  campaign={activeCampaign}
+                  campaigns={campaigns}
+                  campaignYears={campaignYears}
+                  onCampaignsChanged={loadMasterContext}
+                  onSelectCampaign={(cid) => void persistActiveCampaign(cid)}
+                />
+              )}
+              {section === 'emailSettings' && <SmtpSettingsPage campaign={activeCampaign} />}
+              {section === 'brandingSettings' && <BrandingSettingsPage />}
+              {section === 'systemAdmin' && (
+                <SystemAdminPage campaigns={campaigns} onDataChanged={loadMasterContext} />
+              )}
+              {section === 'auditNotifications' && <AuditAndNotificationsPage />}
+            </>
           )}
-          {section === 'analytics' && <AnalyticsPage campaign={activeCampaign} regions={regions} zones={zones} />}
-          {section === 'earlyWarnings' && <EarlyWarningsPage campaign={activeCampaign} />}
-          {section === 'gisMap' && <GisMapPage campaign={activeCampaign} zones={zones} />}
-          {section === 'dailyReports' && <DailyReportsPage campaign={activeCampaign} zones={zones} woredas={woredas} />}
-          {section === 'vaccines' && <VaccinesPage campaign={activeCampaign} woredas={woredas} />}
-          {section === 'securityAreas' && <SecurityAreasPage campaign={activeCampaign} zones={zones} woredas={woredas} />}
-          {section === 'surveillance' && <SurveillancePage campaign={activeCampaign} woredas={woredas} />}
-          {section === 'zeroDose' && <ZeroDosePage campaign={activeCampaign} woredas={woredas} />}
-          {section === 'teamsAndSocMob' && <TeamsAndSocMobPage campaign={activeCampaign} woredas={woredas} />}
-          {section === 'importExport' && <ImportExportPage campaign={activeCampaign} zones={zones} woredas={woredas} />}
-          {section === 'users' && <UsersPage zones={zones} woredas={woredas} />}
-          {section === 'campaignSettings' && (
-            <CampaignSettingsPage
-              campaign={activeCampaign}
-              campaigns={campaigns}
-              campaignYears={campaignYears}
-              onCampaignsChanged={loadMasterContext}
-              onSelectCampaign={(cid) => setSelectedCampaignId(cid)}
-            />
-          )}
-          {section === 'emailSettings' && <SmtpSettingsPage campaign={activeCampaign} />}
-          {section === 'auditNotifications' && <AuditAndNotificationsPage />}
         </main>
 
-        <footer className="bg-white border-t border-slate-200 px-4 lg:px-6 py-3 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <span>{t('ohbFooter')}</span>
-          {activeCampaign && (
-            <span className="tabular-nums text-slate-500">
-              {activeCampaign.campaign_year} · {activeCampaign.round_label || `Round ${activeCampaign.round_number}`} ({activeCampaign.code})
-            </span>
-          )}
-        </footer>
+        {branding.showFooterBranding && (
+          <footer
+            className="border-t px-4 lg:px-6 py-3 text-xs flex flex-wrap items-center justify-between gap-2 shrink-0"
+            style={{
+              backgroundColor: branding.footerBg,
+              borderColor: branding.cardBorderColor,
+              color: branding.footerTextColor,
+            }}
+          >
+            <div className="flex items-center gap-2">
+              {assets.footer_logo?.url && (
+                <img
+                  src={assets.footer_logo.url}
+                  alt={`${branding.organizationName} Footer Emblem`}
+                  className="h-5 w-auto object-contain"
+                />
+              )}
+              <span>{branding.footerText || t('ohbFooter')}</span>
+            </div>
+            {(branding.contactInfo || branding.copyrightText) && (
+              <div className="flex items-center gap-3 text-[11px]">
+                {branding.contactInfo && <span>{branding.contactInfo}</span>}
+                {branding.copyrightText && <span>{branding.copyrightText}</span>}
+              </div>
+            )}
+          </footer>
+        )}
       </div>
     </div>
   );
@@ -423,7 +565,9 @@ function WorkspaceShell() {
 export default function App() {
   return (
     <AuthProvider>
-      <WorkspaceShell />
+      <BrandingProvider>
+        <WorkspaceShell />
+      </BrandingProvider>
     </AuthProvider>
   );
 }

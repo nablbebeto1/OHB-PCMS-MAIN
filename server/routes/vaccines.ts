@@ -7,12 +7,14 @@ import {
   notifyScopedReviewers,
   recordAuditLog,
   requirePermission,
+  requireSettingVisible,
 } from '../middleware/auth.ts';
 
 export function createVaccinesRouter(db: DbClient) {
   const router = express.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible('vaccines'));
 
   // Daily vaccine inventory accountability across nOPV2 and bOPV
   router.get('/inventory', requirePermission('vaccine:read'), async (req: Request, res: Response) => {

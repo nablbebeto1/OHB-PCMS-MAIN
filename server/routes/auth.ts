@@ -12,6 +12,7 @@ import {
   type RefreshTokenPayload,
 } from '../utils/security.ts';
 import { sendEmailNotification } from '../services/emailService.ts';
+import { getVisibleSettingsForRole } from '../services/brandingService.ts';
 
 function parseCookies(cookieHeader?: string): Record<string, string> {
   const result: Record<string, string> = {};
@@ -147,6 +148,8 @@ export function createAuthRouter(db: DbClient) {
     await db.execute(`UPDATE users SET last_login_at = $1 WHERE id = $2`, [new Date().toISOString(), user.id]);
     setRefreshCookie(req, res, refreshToken);
 
+    const visibleSettings = await getVisibleSettingsForRole(db, user.role_code);
+
     return {
       accessToken,
       tokenType: 'Bearer',
@@ -161,6 +164,7 @@ export function createAuthRouter(db: DbClient) {
         isReadOnly: Boolean(user.is_read_only),
         mustChangePassword: Boolean(user.must_change_password),
         permissions: perms.map((p) => p.code),
+        visibleSettings,
         assignments,
       },
     };
@@ -364,6 +368,7 @@ export function createAuthRouter(db: DbClient) {
       [user.id]
     );
 
+    const visibleSettings = await getVisibleSettingsForRole(db, user.role_code);
     const newAccessToken = signAccessToken(user.id, user.username, user.role_code, payload.jti);
     res.json({
       accessToken: newAccessToken,
@@ -379,6 +384,7 @@ export function createAuthRouter(db: DbClient) {
         isReadOnly: Boolean(user.is_read_only),
         mustChangePassword: Boolean(user.must_change_password),
         permissions: perms.map((p) => p.code),
+        visibleSettings,
         assignments,
       },
     });

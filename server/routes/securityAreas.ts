@@ -7,12 +7,14 @@ import {
   notifyScopedReviewers,
   recordAuditLog,
   requirePermission,
+  requireSettingVisible,
 } from '../middleware/auth.ts';
 
 export function createSecurityAreasRouter(db: DbClient) {
   const router = express.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible('securityAreas'));
 
   // List all security-affected settlements with daily/cumulative vaccination progress
   router.get('/', requirePermission('security_area:read'), async (req: Request, res: Response) => {

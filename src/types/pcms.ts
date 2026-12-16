@@ -111,7 +111,10 @@ export type AppSection =
   | 'zeroDose'
   | 'teamsAndSocMob'
   | 'importExport'
+  | 'excelSync'
   | 'users'
   | 'campaignSettings'
   | 'emailSettings'
+  | 'brandingSettings'
+  | 'systemAdmin'
   | 'auditNotifications';

@@ -10,6 +10,8 @@ import { createCampaignsRouter } from './server/routes/campaigns.ts';
 import { createGeographyRouter } from './server/routes/geography.ts';
 import { createImportsRouter } from './server/routes/imports.ts';
 import { createAdminRouter, createTeamsAndSocMobRouter, createZeroDoseRouter } from './server/routes/modules.ts';
+import { createBrandingRouter } from './server/routes/branding.ts';
+import { createExcelSyncRouter } from './server/routes/excelSync.ts';
 import { createReportsRouter } from './server/routes/reports.ts';
 import { createSecurityAreasRouter } from './server/routes/securityAreas.ts';
 import { createSmtpRouter } from './server/routes/smtp.ts';
@@ -81,8 +83,10 @@ async function startServer() {
     app.use(`${prefix}/zero-dose`, createZeroDoseRouter(db));
     app.use(`${prefix}/operations`, createTeamsAndSocMobRouter(db));
     app.use(`${prefix}/imports`, createImportsRouter(db));
+    app.use(`${prefix}/excel-sync`, createExcelSyncRouter(db));
     app.use(`${prefix}/admin`, createAdminRouter(db));
     app.use(`${prefix}/smtp`, createSmtpRouter(db));
+    app.use(`${prefix}/branding`, createBrandingRouter(db));
   };
 
   // Mount both /api/v1 (canonical) and /api (matching VITE_API_BASE_URL=http://127.0.0.1:4949/api)

@@ -2,18 +2,254 @@ import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
 import type { DbClient } from '../db/client.ts';
 import {
+  type AuthUser,
+  canAccessSettlement,
+  canAccessWoreda,
   createAuthMiddleware,
   isNationalOrSuper,
   recordAuditLog,
   requirePermission,
+  requireSettingVisible,
 } from '../middleware/auth.ts';
 import { hashPassword, sha256Hex } from '../utils/security.ts';
 import { sendEmailNotification } from '../services/emailService.ts';
+
+interface NormalizedGeoAssignment {
+  scopeLevel: 'NATIONAL' | 'REGION' | 'ZONE' | 'WOREDA' | 'SETTLEMENT';
+  regionId: number | null;
+  zoneId: number | null;
+  woredaId: number | null;
+  settlementId: number | null;
+}
+
+const VALID_SCOPES = new Set(['NATIONAL', 'REGION', 'ZONE', 'WOREDA', 'SETTLEMENT']);
+
+async function normalizeAndValidateAssignments(
+  db: DbClient,
+  actor: AuthUser,
+  roleCode: string,
+  rawAssignments: unknown
+): Promise<{ ok: true; assignments: NormalizedGeoAssignment[] } | { ok: false; status: number; detail: string }> {
+  const list = Array.isArray(rawAssignments) ? rawAssignments : [];
+  if (roleCode !== 'SUPER_ADMIN' && list.length === 0) {
+    return { ok: false, status: 400, detail: 'At least one geographical assignment is required for this role.' };
+  }
+
+  const normalized: NormalizedGeoAssignment[] = [];
+  const actorIsNationalOrSuper = isNationalOrSuper(actor);
+
+  for (const raw of list) {
+    const scope = String((raw as { scopeLevel?: string })?.scopeLevel || '').toUpperCase();
+    if (!VALID_SCOPES.has(scope)) {
+      return { ok: false, status: 400, detail: `Invalid geographical scope_level: ${scope}` };
+    }
+    const scopeLevel = scope as NormalizedGeoAssignment['scopeLevel'];
+
+    if (scopeLevel === 'NATIONAL') {
+      if (!actorIsNationalOrSuper) {
+        return { ok: false, status: 403, detail: 'You cannot assign NATIONAL scope outside your regional/zone jurisdiction.' };
+      }
+      normalized.push({ scopeLevel: 'NATIONAL', regionId: null, zoneId: null, woredaId: null, settlementId: null });
+      continue;
+    }
+
+    if (scopeLevel === 'REGION') {
+      const regionId = Number((raw as { regionId?: number }).regionId);
+      if (!regionId) return { ok: false, status: 400, detail: 'regionId is required for REGION scope.' };
+      const reg = await db.queryOne<{ id: number }>(`SELECT id FROM regions WHERE id = $1`, [regionId]);
+      if (!reg) return { ok: false, status: 400, detail: `Region id=${regionId} not found.` };
+      if (!actorIsNationalOrSuper && !actor.assignments.some((a) => a.scope_level === 'REGION' && a.region_id === regionId)) {
+        return { ok: false, status: 403, detail: 'Access denied: cannot assign a Region outside your assigned scope.' };
+      }
+      normalized.push({ scopeLevel: 'REGION', regionId, zoneId: null, woredaId: null, settlementId: null });
+      continue;
+    }
+
+    if (scopeLevel === 'ZONE') {
+      const zoneId = Number((raw as { zoneId?: number }).zoneId);
+      if (!zoneId) return { ok: false, status: 400, detail: 'zoneId is required for ZONE scope.' };
+      const zRow = await db.queryOne<{ id: number; region_id: number }>(`SELECT id, region_id FROM zones WHERE id = $1`, [zoneId]);
+      if (!zRow) return { ok: false, status: 400, detail: `Zone id=${zoneId} not found.` };
+      if (!actorIsNationalOrSuper) {
+        const hasZoneAccess = actor.assignments.some(
+          (a) =>
+            (a.scope_level === 'REGION' && a.region_id === zRow.region_id) ||
+            (a.scope_level === 'ZONE' && a.zone_id === zRow.id)
+        );
+        if (!hasZoneAccess) {
+          return { ok: false, status: 403, detail: 'Access denied: cannot assign a Zone outside your jurisdiction.' };
+        }
+      }
+      normalized.push({ scopeLevel: 'ZONE', regionId: zRow.region_id, zoneId: zRow.id, woredaId: null, settlementId: null });
+      continue;
+    }
+
+    if (scopeLevel === 'WOREDA') {
+      const woredaId = Number((raw as { woredaId?: number }).woredaId);
+      if (!woredaId) return { ok: false, status: 400, detail: 'woredaId is required for WOREDA scope.' };
+      const wRow = await db.queryOne<{ id: number; zone_id: number; region_id: number }>(
+        `SELECT w.id, w.zone_id, z.region_id FROM woredas w JOIN zones z ON z.id = w.zone_id WHERE w.id = $1`,
+        [woredaId]
+      );
+      if (!wRow) return { ok: false, status: 400, detail: `Woreda id=${woredaId} not found.` };
+      if (!(await canAccessWoreda(db, actor, wRow.id))) {
+        return { ok: false, status: 403, detail: 'Access denied: cannot assign a Woreda outside your jurisdiction.' };
+      }
+      normalized.push({ scopeLevel: 'WOREDA', regionId: wRow.region_id, zoneId: wRow.zone_id, woredaId: wRow.id, settlementId: null });
+      continue;
+    }
+
+    // SETTLEMENT (Kebele / Settlement)
+    const settlementId = Number((raw as { settlementId?: number }).settlementId);
+    if (!settlementId) return { ok: false, status: 400, detail: 'settlementId is required for SETTLEMENT scope.' };
+    const sRow = await db.queryOne<{ id: number; woreda_id: number; zone_id: number; region_id: number }>(
+      `SELECT s.id, s.woreda_id, w.zone_id, z.region_id
+       FROM settlements s
+       JOIN woredas w ON w.id = s.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE s.id = $1`,
+      [settlementId]
+    );
+    if (!sRow) return { ok: false, status: 400, detail: `Settlement id=${settlementId} not found.` };
+    if (!(await canAccessSettlement(db, actor, sRow.id))) {
+      return { ok: false, status: 403, detail: 'Access denied: cannot assign a Settlement outside your jurisdiction.' };
+    }
+    normalized.push({
+      scopeLevel: 'SETTLEMENT',
+      regionId: sRow.region_id,
+      zoneId: sRow.zone_id,
+      woredaId: sRow.woreda_id,
+      settlementId: sRow.id,
+    });
+  }
+
+  return { ok: true, assignments: normalized };
+}
+
+function validateActorRoleGovernance(actor: AuthUser, requestedRoleCode: string): string | null {
+  if (requestedRoleCode === 'SUPER_ADMIN' && actor.roleCode !== 'SUPER_ADMIN') {
+    return 'Only a Super Administrator can create or assign the SUPER_ADMIN role.';
+  }
+  if (actor.roleCode === 'REGIONAL_COORDINATOR' && ['SUPER_ADMIN', 'REGIONAL_ADMIN'].includes(requestedRoleCode)) {
+    return 'Regional Coordinators cannot assign SUPER_ADMIN or REGIONAL_ADMIN roles.';
+  }
+  if (
+    actor.roleCode === 'WOREDA_ADMIN' &&
+    ['SUPER_ADMIN', 'REGIONAL_ADMIN', 'REGIONAL_COORDINATOR', 'ZONE_COORDINATOR'].includes(requestedRoleCode)
+  ) {
+    return 'Woreda Administrators cannot assign higher administrative or coordinator roles.';
+  }
+  return null;
+}
+
+async function getTargetUserSnapshot(db: DbClient, targetId: number) {
+  const user = await db.queryOne<{
+    id: number;
+    username: string;
+    email: string;
+    full_name: string;
+    phone_number: string | null;
+    role_id: number;
+    role_code: string;
+    role_name: string;
+    is_active: number;
+  }>(
+    `SELECT u.id, u.username, u.email, u.full_name, u.phone_number, u.role_id,
+            r.code AS role_code, r.name AS role_name, u.is_active
+     FROM users u
+     JOIN roles r ON r.id = u.role_id
+     WHERE u.id = $1`,
+    [targetId]
+  );
+  if (!user) return null;
+
+  const assignments = await db.query<{
+    id: number;
+    scope_level: string;
+    region_id: number | null;
+    zone_id: number | null;
+    woreda_id: number | null;
+    settlement_id: number | null;
+    region_name: string | null;
+    zone_name: string | null;
+    woreda_name: string | null;
+    settlement_name: string | null;
+  }>(
+    `SELECT uga.id, uga.scope_level, uga.region_id, uga.zone_id, uga.woreda_id, uga.settlement_id,
+            rg.name AS region_name, zn.name AS zone_name, wr.name AS woreda_name, st.name AS settlement_name
+     FROM user_geographical_assignments uga
+     LEFT JOIN regions rg ON rg.id = uga.region_id
+     LEFT JOIN zones zn ON zn.id = uga.zone_id
+     LEFT JOIN woredas wr ON wr.id = uga.woreda_id
+     LEFT JOIN settlements st ON st.id = uga.settlement_id
+     WHERE uga.user_id = $1`,
+    [targetId]
+  );
+
+  return { ...user, assignments };
+}
+
+async function actorCanManageTargetUser(
+  db: DbClient,
+  actor: AuthUser,
+  target: NonNullable<Awaited<ReturnType<typeof getTargetUserSnapshot>>>
+): Promise<{ ok: true } | { ok: false; status: number; detail: string }> {
+  if (actor.roleCode === 'SUPER_ADMIN') return { ok: true };
+
+  // Strictly block any non-SUPER_ADMIN from deleting, deactivating, resetting, or modifying SUPER_ADMIN accounts
+  if (target.role_code === 'SUPER_ADMIN') {
+    return {
+      ok: false,
+      status: 403,
+      detail: 'Protected account: Regional Administrators and Coordinators cannot modify, deactivate, or reset Super Administrator accounts.',
+    };
+  }
+
+  if (actor.roleCode === 'REGIONAL_COORDINATOR' && target.role_code === 'REGIONAL_ADMIN') {
+    return {
+      ok: false,
+      status: 403,
+      detail: 'Regional Coordinators cannot modify Regional Administrator accounts.',
+    };
+  }
+
+  if (isNationalOrSuper(actor)) return { ok: true };
+
+  // Scoped actor must overlap target's geography and target cannot have NATIONAL scope
+  if (target.assignments.some((a) => a.scope_level === 'NATIONAL')) {
+    return { ok: false, status: 403, detail: 'Cannot manage a user with National/Global assignment.' };
+  }
+
+  for (const ta of target.assignments) {
+    if (ta.scope_level === 'REGION' && ta.region_id) {
+      if (actor.assignments.some((aa) => aa.scope_level === 'REGION' && aa.region_id === ta.region_id)) {
+        return { ok: true };
+      }
+    } else if (ta.scope_level === 'ZONE' && ta.zone_id) {
+      if (
+        actor.assignments.some(
+          (aa) =>
+            (aa.scope_level === 'REGION' && aa.region_id === ta.region_id) ||
+            (aa.scope_level === 'ZONE' && aa.zone_id === ta.zone_id)
+        )
+      ) {
+        return { ok: true };
+      }
+    } else if (ta.scope_level === 'WOREDA' && ta.woreda_id) {
+      if (await canAccessWoreda(db, actor, ta.woreda_id)) return { ok: true };
+    } else if (ta.scope_level === 'SETTLEMENT' && ta.settlement_id) {
+      if (await canAccessSettlement(db, actor, ta.settlement_id)) return { ok: true };
+    }
+  }
+
+  return { ok: false, status: 403, detail: 'Access denied: target user is outside your assigned geographical jurisdiction.' };
+}
 
 export function createUsersRouter(db: DbClient) {
   const router = express.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible('users'));
 
   // List roles with permission summaries
   router.get('/roles', requirePermission('user:read'), async (_req: Request, res: Response) => {
@@ -90,14 +326,15 @@ export function createUsersRouter(db: DbClient) {
       const myZones = new Set(user.assignments.map((a) => a.zone_id).filter(Boolean));
       const myWoredas = new Set(user.assignments.map((a) => a.woreda_id).filter(Boolean));
       const myRegions = new Set(user.assignments.map((a) => a.region_id).filter(Boolean));
-      enriched = enriched.filter((u) =>
-        u.assignments.some(
+      enriched = enriched.filter((u) => {
+        if (u.role_code === 'SUPER_ADMIN') return false;
+        return u.assignments.some(
           (a) =>
             (a.region_id && myRegions.has(a.region_id)) ||
             (a.zone_id && myZones.has(a.zone_id)) ||
             (a.woreda_id && myWoredas.has(a.woreda_id))
-        )
-      );
+        );
+      });
     }
 
     res.json({ users: enriched });
@@ -112,8 +349,9 @@ export function createUsersRouter(db: DbClient) {
       return;
     }
 
-    if (roleCode === 'SUPER_ADMIN' && actor.roleCode !== 'SUPER_ADMIN') {
-      res.status(403).json({ detail: 'Only a Super Administrator can create another Super Administrator.' });
+    const govError = validateActorRoleGovernance(actor, String(roleCode));
+    if (govError) {
+      res.status(403).json({ detail: govError });
       return;
     }
 
@@ -132,9 +370,9 @@ export function createUsersRouter(db: DbClient) {
       return;
     }
 
-    const assignList = Array.isArray(assignments) ? assignments : [];
-    if (roleCode !== 'SUPER_ADMIN' && assignList.length === 0) {
-      res.status(400).json({ detail: 'At least one geographical assignment is required for this role.' });
+    const geoCheck = await normalizeAndValidateAssignments(db, actor, String(roleCode), assignments);
+    if (!geoCheck.ok) {
+      res.status(geoCheck.status).json({ detail: geoCheck.detail });
       return;
     }
 
@@ -152,19 +390,11 @@ export function createUsersRouter(db: DbClient) {
         ]
       );
 
-      for (const a of assignList) {
+      for (const a of geoCheck.assignments) {
         await tx.execute(
           `INSERT INTO user_geographical_assignments (user_id, scope_level, region_id, zone_id, woreda_id, settlement_id, assigned_by)
            VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [
-            uid,
-            a.scopeLevel,
-            a.regionId ?? null,
-            a.zoneId ?? null,
-            a.woredaId ?? null,
-            a.settlementId ?? null,
-            actor.id,
-          ]
+          [uid, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, actor.id]
         );
       }
       return uid;
@@ -176,7 +406,7 @@ export function createUsersRouter(db: DbClient) {
       action: 'USER_CREATED',
       entityType: 'users',
       entityId: newUserId,
-      afterState: { username, roleCode, assignments: assignList },
+      afterState: { username, roleCode, assignments: geoCheck.assignments },
       req,
     });
 
@@ -194,27 +424,33 @@ export function createUsersRouter(db: DbClient) {
     res.status(201).json({ id: newUserId });
   });
 
-  // Update user role, profile, or geographical assignments
+  // Update user role, profile, or geographical assignments (Change Role & Geographical Assignment)
   router.put('/:id', requirePermission('user:manage'), async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const targetId = Number(req.params.id);
-    const target = await db.queryOne<{ id: number; username: string; role_id: number; is_active: number }>(
-      `SELECT id, username, role_id, is_active FROM users WHERE id = $1`,
-      [targetId]
-    );
+    const target = await getTargetUserSnapshot(db, targetId);
     if (!target) {
       res.status(404).json({ detail: 'User not found.' });
       return;
     }
 
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
+
     const { fullName, phoneNumber, roleCode, assignments } = req.body ?? {};
     let nextRoleId = target.role_id;
+    const nextRoleCode = roleCode ? String(roleCode) : target.role_code;
+
     if (roleCode) {
-      if (roleCode === 'SUPER_ADMIN' && actor.roleCode !== 'SUPER_ADMIN') {
-        res.status(403).json({ detail: 'Only Super Administrator can assign SUPER_ADMIN role.' });
+      const govError = validateActorRoleGovernance(actor, nextRoleCode);
+      if (govError) {
+        res.status(403).json({ detail: govError });
         return;
       }
-      const role = await db.queryOne<{ id: number }>(`SELECT id FROM roles WHERE code = $1`, [String(roleCode)]);
+      const role = await db.queryOne<{ id: number }>(`SELECT id FROM roles WHERE code = $1`, [nextRoleCode]);
       if (!role) {
         res.status(400).json({ detail: 'Invalid role code.' });
         return;
@@ -222,43 +458,57 @@ export function createUsersRouter(db: DbClient) {
       nextRoleId = role.id;
     }
 
+    let normalizedAssignments: NormalizedGeoAssignment[] | null = null;
+    if (Array.isArray(assignments)) {
+      const geoCheck = await normalizeAndValidateAssignments(db, actor, nextRoleCode, assignments);
+      if (!geoCheck.ok) {
+        res.status(geoCheck.status).json({ detail: geoCheck.detail });
+        return;
+      }
+      normalizedAssignments = geoCheck.assignments;
+    }
+
     await db.transaction(async (tx) => {
       await tx.execute(
-        `UPDATE users SET full_name = COALESCE($1, full_name), phone_number = $2, role_id = $3, updated_at = $4 WHERE id = $5`,
-        [fullName ? String(fullName).trim() : null, phoneNumber ? String(phoneNumber).trim() : null, nextRoleId, new Date().toISOString(), targetId]
+        `UPDATE users SET full_name = COALESCE($1, full_name), phone_number = COALESCE($2, phone_number), role_id = $3, updated_at = $4 WHERE id = $5`,
+        [fullName ? String(fullName).trim() : null, phoneNumber !== undefined ? (phoneNumber ? String(phoneNumber).trim() : null) : null, nextRoleId, new Date().toISOString(), targetId]
       );
 
-      if (Array.isArray(assignments)) {
+      if (normalizedAssignments !== null) {
         await tx.execute(`DELETE FROM user_geographical_assignments WHERE user_id = $1`, [targetId]);
-        for (const a of assignments) {
+        for (const a of normalizedAssignments) {
           await tx.execute(
             `INSERT INTO user_geographical_assignments (user_id, scope_level, region_id, zone_id, woreda_id, settlement_id, assigned_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-            [
-              targetId,
-              a.scopeLevel,
-              a.regionId ?? null,
-              a.zoneId ?? null,
-              a.woredaId ?? null,
-              a.settlementId ?? null,
-              actor.id,
-            ]
+            [targetId, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, actor.id]
           );
         }
       }
     });
 
+    const updatedTarget = await getTargetUserSnapshot(db, targetId);
+    const roleOrGeoChanged = Boolean(roleCode && roleCode !== target.role_code) || normalizedAssignments !== null;
+
     await recordAuditLog(db, {
       actorUserId: actor.id,
       actorUsername: actor.username,
-      action: 'USER_UPDATED',
+      action: roleOrGeoChanged ? 'USER_ROLE_GEO_UPDATED' : 'USER_UPDATED',
       entityType: 'users',
       entityId: targetId,
-      beforeState: target,
-      afterState: { fullName, phoneNumber, roleCode, assignments },
+      beforeState: {
+        username: target.username,
+        previousRole: target.role_code,
+        previousAssignments: target.assignments,
+      },
+      afterState: {
+        username: target.username,
+        newRole: updatedTarget?.role_code ?? nextRoleCode,
+        newAssignments: updatedTarget?.assignments ?? target.assignments,
+        fullName: updatedTarget?.full_name,
+      },
       req,
     });
-    res.json({ ok: true });
+    res.json({ ok: true, user: updatedTarget });
   });
 
   // Activate / deactivate user
@@ -267,6 +517,17 @@ export function createUsersRouter(db: DbClient) {
     const targetId = Number(req.params.id);
     if (targetId === actor.id) {
       res.status(400).json({ detail: 'You cannot deactivate your own account.' });
+      return;
+    }
+
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: 'User not found.' });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
       return;
     }
 
@@ -287,7 +548,8 @@ export function createUsersRouter(db: DbClient) {
       action: activeInt ? 'USER_ACTIVATED' : 'USER_DEACTIVATED',
       entityType: 'users',
       entityId: targetId,
-      afterState: { isActive: Boolean(activeInt) },
+      beforeState: { username: target.username, roleCode: target.role_code, isActive: Boolean(target.is_active) },
+      afterState: { username: target.username, roleCode: target.role_code, isActive: Boolean(activeInt) },
       req,
     });
     res.json({ ok: true });
@@ -297,12 +559,15 @@ export function createUsersRouter(db: DbClient) {
   router.post('/:id/password-reset-token', requirePermission('user:manage'), async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const targetId = Number(req.params.id);
-    const target = await db.queryOne<{ id: number; username: string; email: string; full_name: string }>(
-      `SELECT id, username, email, full_name FROM users WHERE id = $1`,
-      [targetId]
-    );
+    const target = await getTargetUserSnapshot(db, targetId);
     if (!target) {
       res.status(404).json({ detail: 'User not found.' });
+      return;
+    }
+
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
       return;
     }
 
@@ -320,6 +585,7 @@ export function createUsersRouter(db: DbClient) {
       action: 'PASSWORD_RESET_TOKEN_ISSUED',
       entityType: 'users',
       entityId: targetId,
+      afterState: { targetUsername: target.username, targetRole: target.role_code },
       req,
     });
 
@@ -341,7 +607,18 @@ export function createUsersRouter(db: DbClient) {
 
   // View & revoke user sessions (Admin)
   router.get('/:id/sessions', requirePermission('user:read'), async (req: Request, res: Response) => {
+    const actor = req.authUser!;
     const targetId = Number(req.params.id);
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: 'User not found.' });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
     const sessions = await db.query(
       `SELECT id, ip_address, user_agent, created_at, expires_at, revoked_at
        FROM user_sessions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`,
@@ -353,6 +630,17 @@ export function createUsersRouter(db: DbClient) {
   router.post('/:id/sessions/revoke-all', requirePermission('user:manage'), async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const targetId = Number(req.params.id);
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: 'User not found.' });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
+
     await db.execute(`UPDATE user_sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`, [
       new Date().toISOString(),
       targetId,
@@ -363,6 +651,7 @@ export function createUsersRouter(db: DbClient) {
       action: 'USER_SESSIONS_REVOKED_ALL',
       entityType: 'users',
       entityId: targetId,
+      afterState: { targetUsername: target.username },
       req,
     });
     res.json({ ok: true });

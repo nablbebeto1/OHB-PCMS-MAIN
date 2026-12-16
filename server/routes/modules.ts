@@ -6,12 +6,14 @@ import {
   createAuthMiddleware,
   recordAuditLog,
   requirePermission,
+  requireSettingVisible,
 } from '../middleware/auth.ts';
 
 export function createZeroDoseRouter(db: DbClient) {
   const router = express.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible('zeroDose'));
 
   // List zero-dose & under-vaccinated records + deduplicated follow-up balance
   router.get('/', requirePermission('zero_dose:read'), async (req: Request, res: Response) => {
@@ -126,6 +128,7 @@ export function createTeamsAndSocMobRouter(db: DbClient) {
   const router = express.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible('teamsAndSocMob'));
 
   // Vaccination Team Management
   router.get('/teams', requirePermission('teams:read'), async (req: Request, res: Response) => {
@@ -343,14 +346,17 @@ export function createTeamsAndSocMobRouter(db: DbClient) {
 }
 
 import { registerCommandCenterRoutes } from './commandCenter.ts';
+import { registerSystemAdminRoutes } from './systemAdmin.ts';
 
 export function createAdminRouter(db: DbClient) {
   const router = express.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
 
-  // Executive Dashboard, Analytics, 5-Screen Command Room, Early Warnings, GIS & Backups
+  // Executive Dashboard, Analytics, 5-Screen Command Room, Early Warnings & GIS
   registerCommandCenterRoutes(router, db);
+  // Super-Admin-only Settings Visibility, Complete Backups & Restore, and Submitted Data Reset
+  registerSystemAdminRoutes(router, db);
 
   // Notification Center
   router.get('/notifications', async (req: Request, res: Response) => {
@@ -372,7 +378,7 @@ export function createAdminRouter(db: DbClient) {
   });
 
   // Audit Log
-  router.get('/audit-logs', requirePermission('audit:read'), async (req: Request, res: Response) => {
+  router.get('/audit-logs', requireSettingVisible('auditNotifications'), requirePermission('audit:read'), async (req: Request, res: Response) => {
     const actionFilter = req.query.action ? String(req.query.action) : null;
     const logs = actionFilter
       ? await db.query(`SELECT * FROM audit_logs WHERE action = $1 ORDER BY created_at DESC LIMIT 200`, [actionFilter])
@@ -381,12 +387,12 @@ export function createAdminRouter(db: DbClient) {
   });
 
   // System Settings
-  router.get('/settings', requirePermission('campaign:read'), async (_req: Request, res: Response) => {
+  router.get('/settings', requireSettingVisible('campaignSettings'), requirePermission('campaign:read'), async (_req: Request, res: Response) => {
     const settings = await db.query(`SELECT * FROM system_settings ORDER BY key`);
     res.json({ settings });
   });
 
-  router.put('/settings', requirePermission('settings:manage'), async (req: Request, res: Response) => {
+  router.put('/settings', requireSettingVisible('campaignSettings'), requirePermission('settings:manage'), async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const { updates } = req.body ?? {};
     if (!Array.isArray(updates)) {

@@ -10,6 +10,7 @@ import {
   createAuthMiddleware,
   recordAuditLog,
   requirePermission,
+  requireSettingVisible,
 } from '../middleware/auth.ts';
 import {
   parseCsvRecords,
@@ -75,6 +76,7 @@ export function createImportsRouter(db: DbClient) {
   const router = express.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible('importExport'));
 
   // Step 9: Import History
   router.get('/history', requirePermission('import_export:read'), async (_req: Request, res: Response) => {

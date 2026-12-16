@@ -8,6 +8,7 @@ import {
   notifyScopedReviewers,
   recordAuditLog,
   requirePermission,
+  requireSettingVisible,
 } from '../middleware/auth.ts';
 import { sendEmailNotification } from '../services/emailService.ts';
 
@@ -98,6 +99,7 @@ export function createReportsRouter(db: DbClient) {
   const router = express.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible('dailyReports'));
 
   async function hydrateFullReport(reportId: number) {
     const header = await db.queryOne<Record<string, unknown>>(

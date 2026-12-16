@@ -7,12 +7,14 @@ import {
   notifyScopedReviewers,
   recordAuditLog,
   requirePermission,
+  requireSettingVisible,
 } from '../middleware/auth.ts';
 
 export function createSurveillanceRouter(db: DbClient) {
   const router = express.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible('surveillance'));
 
   // List AFP & AEFI alerts; strips sensitive individual case metadata unless role holds surveillance:sensitive_read
   router.get('/', requirePermission('surveillance:read'), async (req: Request, res: Response) => {

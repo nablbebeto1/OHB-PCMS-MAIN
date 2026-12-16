@@ -597,8 +597,167 @@ CREATE INDEX IF NOT EXISTS ix_email_logs_created
   ON email_delivery_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS ix_email_logs_status_type
   ON email_delivery_logs (delivery_status, notification_type);
+CREATE TABLE IF NOT EXISTS branding_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  system_name TEXT NOT NULL DEFAULT 'OHB-PCMS',
+  full_name TEXT NOT NULL DEFAULT 'Oromia Health Bureau · Polio Campaign Management System',
+  short_name TEXT NOT NULL DEFAULT 'OHB-PCMS',
+  organization_name TEXT NOT NULL DEFAULT 'Oromia Health Bureau',
+  tagline TEXT NOT NULL DEFAULT 'Polio Eradication & SIA Operations',
+  footer_text TEXT NOT NULL DEFAULT 'Oromia Health Bureau · Polio Eradication & SIA Operations',
+  contact_info TEXT DEFAULT '',
+  copyright_text TEXT DEFAULT '© Oromia Health Bureau',
+  login_welcome_heading TEXT NOT NULL DEFAULT 'Sign In to OHB-PCMS',
+  login_subtitle TEXT NOT NULL DEFAULT 'Oromia Health Bureau · Polio Campaign Management System',
+  login_description TEXT NOT NULL DEFAULT 'Real-time SIA vaccination monitoring, nOPV2/bOPV cold-chain accountability, AFP/AEFI surveillance, and security-affected settlement tracking.',
+  login_footer_text TEXT NOT NULL DEFAULT 'Oromia Health Bureau · Polio Eradication & SIA Operations',
+  login_announcement TEXT DEFAULT '',
+  primary_color TEXT NOT NULL DEFAULT '#3A99CF',
+  secondary_color TEXT NOT NULL DEFAULT '#485EA9',
+  accent_color TEXT NOT NULL DEFAULT '#D29441',
+  sidebar_bg TEXT NOT NULL DEFAULT '#FFFFFF',
+  header_bg TEXT NOT NULL DEFAULT '#FFFFFF',
+  button_bg TEXT NOT NULL DEFAULT '#485EA9',
+  button_text_color TEXT NOT NULL DEFAULT '#FFFFFF',
+  dashboard_bg TEXT NOT NULL DEFAULT '#F5F7FA',
+  card_bg TEXT NOT NULL DEFAULT '#FFFFFF',
+  card_border_color TEXT NOT NULL DEFAULT '#E2E8F0',
+  text_primary TEXT NOT NULL DEFAULT '#0F172A',
+  text_secondary TEXT NOT NULL DEFAULT '#475569',
+  footer_bg TEXT NOT NULL DEFAULT '#FFFFFF',
+  footer_text_color TEXT NOT NULL DEFAULT '#475569',
+  border_radius_px INTEGER NOT NULL DEFAULT 8,
+  heading_font TEXT NOT NULL DEFAULT 'Arial Bold',
+  body_font TEXT NOT NULL DEFAULT 'Arial Regular',
+  logo_max_height_px INTEGER NOT NULL DEFAULT 40,
+  show_footer_branding INTEGER NOT NULL DEFAULT 1,
+  header_style TEXT NOT NULL DEFAULT 'light',
+  sidebar_style TEXT NOT NULL DEFAULT 'light',
+  button_style TEXT NOT NULL DEFAULT 'solid',
+  card_style TEXT NOT NULL DEFAULT 'bordered',
+  updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  published_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS branding_assets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  asset_slot TEXT NOT NULL UNIQUE CHECK (asset_slot IN (
+    'primary_logo','secondary_logo','login_logo','sidebar_logo','footer_logo','mobile_logo',
+    'login_background','favicon_ico','favicon_png','favicon_svg','apple_touch_icon'
+  )),
+  original_filename TEXT NOT NULL,
+  stored_filename TEXT NOT NULL,
+  relative_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  file_size_bytes INTEGER NOT NULL DEFAULT 0,
+  width_px INTEGER,
+  height_px INTEGER,
+  checksum_sha256 TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS branding_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  action TEXT NOT NULL,
+  previous_state_json TEXT,
+  new_state_json TEXT,
+  actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  actor_username TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS role_settings_visibility (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  role_code TEXT NOT NULL,
+  section_key TEXT NOT NULL,
+  is_visible INTEGER NOT NULL DEFAULT 1,
+  updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (role_code, section_key)
+);
+
+CREATE TABLE IF NOT EXISTS excel_sync_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
+  campaign_year INTEGER NOT NULL,
+  round_number INTEGER NOT NULL,
+  dataset_type TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  file_ext TEXT NOT NULL,
+  file_size_bytes INTEGER NOT NULL DEFAULT 0,
+  file_checksum_sha256 TEXT NOT NULL,
+  stored_file_path TEXT NOT NULL,
+  sync_status TEXT NOT NULL DEFAULT 'PENDING_VALIDATION' CHECK (
+    sync_status IN (
+      'PENDING_VALIDATION',
+      'VALIDATION_COMPLETED',
+      'READY_TO_IMPORT',
+      'IMPORTING',
+      'SUCCESSFULLY_SYNCHRONIZED',
+      'PARTIALLY_SYNCHRONIZED',
+      'FAILED',
+      'ROLLED_BACK'
+    )
+  ),
+  conflict_mode TEXT NOT NULL DEFAULT 'UPSERT' CHECK (conflict_mode IN ('INSERT_NEW','UPDATE_EXISTING','UPSERT')),
+  target_report_status TEXT NOT NULL DEFAULT 'APPROVED' CHECK (target_report_status IN ('DRAFT','SUBMITTED','APPROVED')),
+  selected_worksheets_json TEXT NOT NULL DEFAULT '[]',
+  mapping_json TEXT NOT NULL DEFAULT '{}',
+  validation_summary_json TEXT NOT NULL DEFAULT '{}',
+  validation_errors_json TEXT NOT NULL DEFAULT '[]',
+  failed_records_json TEXT NOT NULL DEFAULT '[]',
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  valid_rows INTEGER NOT NULL DEFAULT 0,
+  invalid_rows INTEGER NOT NULL DEFAULT 0,
+  duplicate_rows INTEGER NOT NULL DEFAULT 0,
+  ambiguous_rows INTEGER NOT NULL DEFAULT 0,
+  new_rows_planned INTEGER NOT NULL DEFAULT 0,
+  update_rows_planned INTEGER NOT NULL DEFAULT 0,
+  inserted_rows INTEGER NOT NULL DEFAULT 0,
+  updated_rows INTEGER NOT NULL DEFAULT 0,
+  skipped_rows INTEGER NOT NULL DEFAULT 0,
+  failed_rows INTEGER NOT NULL DEFAULT 0,
+  pre_import_backup_id INTEGER REFERENCES backup_records(id) ON DELETE SET NULL,
+  pre_import_backup_file TEXT,
+  error_message TEXT,
+  uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  confirmed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  rolled_back_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  validated_at TEXT,
+  confirmed_at TEXT,
+  completed_at TEXT,
+  rolled_back_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS excel_sync_changes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sync_job_id INTEGER NOT NULL REFERENCES excel_sync_jobs(id) ON DELETE CASCADE,
+  seq_order INTEGER NOT NULL,
+  target_table TEXT NOT NULL,
+  record_id INTEGER NOT NULL,
+  operation TEXT NOT NULL CHECK (operation IN ('INSERT','UPDATE')),
+  before_row_json TEXT,
+  after_row_json TEXT,
+  rolled_back INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS ix_email_logs_dedup
   ON email_delivery_logs (dedup_key);
+CREATE INDEX IF NOT EXISTS ix_branding_history_created
+  ON branding_history (created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_role_visibility_role
+  ON role_settings_visibility (role_code);
+CREATE INDEX IF NOT EXISTS ix_excel_sync_jobs_campaign
+  ON excel_sync_jobs (campaign_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_excel_sync_changes_job
+  ON excel_sync_changes (sync_job_id, seq_order DESC);
 `;
 
 const POSTGRES_SCHEMA_SQL = SQLITE_SCHEMA_SQL

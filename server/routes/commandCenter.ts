@@ -1,6 +1,3 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import type { Request, Response, Router } from 'express';
 import type { DbClient } from '../db/client.ts';
 import {
@@ -9,6 +6,7 @@ import {
   notifyScopedReviewers,
   recordAuditLog,
   requirePermission,
+  requireSettingVisible,
   type AuthUser,
 } from '../middleware/auth.ts';
 import { sendEmailNotification } from '../services/emailService.ts';
@@ -1408,7 +1406,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     res.json(result);
   });
 
-  router.get('/early-warnings', requirePermission('alert:read'), async (req: Request, res: Response) => {
+  router.get('/early-warnings', requireSettingVisible('earlyWarnings'), requirePermission('alert:read'), async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = Number(req.query.campaignId || 1);
     const runScan = req.query.scan !== 'false';
@@ -1469,7 +1467,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     res.json({ alerts, counts });
   });
 
-  router.post('/early-warnings/:id/acknowledge', requirePermission('alert:manage'), async (req: Request, res: Response) => {
+  router.post('/early-warnings/:id/acknowledge', requireSettingVisible('earlyWarnings'), requirePermission('alert:manage'), async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const alertId = Number(req.params.id);
     const note = String(req.body?.note || '').trim();
@@ -1502,7 +1500,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     res.json({ ok: true });
   });
 
-  router.post('/early-warnings/:id/resolve', requirePermission('alert:manage'), async (req: Request, res: Response) => {
+  router.post('/early-warnings/:id/resolve', requireSettingVisible('earlyWarnings'), requirePermission('alert:manage'), async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const alertId = Number(req.params.id);
     const note = String(req.body?.note || '').trim();
@@ -1624,109 +1622,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     });
   });
 
-  // 6. Database Backup Snapshots & Recovery Verification
-  router.get('/backups', requirePermission('backup:manage'), async (_req: Request, res: Response) => {
-    const backups = await db.query(
-      `SELECT br.*, u.full_name AS triggered_by_name
-       FROM backup_records br
-       LEFT JOIN users u ON u.id = br.triggered_by
-       ORDER BY br.created_at DESC LIMIT 50`
-    );
-    res.json({
-      backups,
-      backupEnabled: process.env.ENABLE_BACKUP?.toLowerCase() !== 'false',
-      dialect: db.dialect,
-    });
-  });
-
-  router.post('/backups/snapshot', requirePermission('backup:manage'), async (req: Request, res: Response) => {
-    const actor = req.authUser!;
-    if (process.env.ENABLE_BACKUP?.toLowerCase() === 'false') {
-      res.status(400).json({ detail: 'Automated/manual backups are disabled via ENABLE_BACKUP=false.' });
-      return;
-    }
-
-    const backupDir = path.resolve(process.cwd(), 'backups');
-    fs.mkdirSync(backupDir, { recursive: true });
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const fileName = `ohb_pcms_logical_snapshot_${stamp}.json`;
-    const filePath = path.join(backupDir, fileName);
-
-    // Export non-secret campaign operational tables cleanly (never dumps password_hash or session secrets)
-    const snapshot = {
-      metadata: {
-        app: 'OHB-PCMS',
-        dialect: db.dialect,
-        createdAt: new Date().toISOString(),
-        createdBy: actor.username,
-        note: 'Logical application backup excluding password hashes and active session tokens. Use deploy/backup-postgres.sh for physical pg_dump backups.',
-      },
-      regions: await db.query(`SELECT * FROM regions`),
-      zones: await db.query(`SELECT * FROM zones`),
-      woredas: await db.query(`SELECT * FROM woredas`),
-      settlements: await db.query(`SELECT * FROM settlements`),
-      campaigns: await db.query(`SELECT * FROM campaigns`),
-      campaign_years: await db.query(`SELECT * FROM campaign_years`),
-      campaign_rounds: await db.query(`SELECT * FROM campaign_rounds`),
-      campaign_days: await db.query(`SELECT * FROM campaign_days`),
-      campaign_targets: await db.query(`SELECT * FROM campaign_targets`),
-      daily_reports: await db.query(`SELECT * FROM daily_reports`),
-      vaccination_records: await db.query(`SELECT * FROM vaccination_records`),
-      vaccine_inventory: await db.query(`SELECT * FROM vaccine_inventory`),
-      vaccine_transactions: await db.query(`SELECT * FROM vaccine_transactions`),
-      surveillance_alerts: await db.query(`SELECT * FROM surveillance_alerts`),
-      security_affected_areas: await db.query(`SELECT * FROM security_affected_areas`),
-      zero_dose_records: await db.query(`SELECT * FROM zero_dose_records`),
-      under_vaccinated_records: await db.query(`SELECT * FROM under_vaccinated_records`),
-      vaccination_teams: await db.query(`SELECT * FROM vaccination_teams`),
-      social_mobilization_records: await db.query(`SELECT * FROM social_mobilization_records`),
-      operational_alerts: await db.query(`SELECT * FROM operational_alerts`),
-      system_settings: await db.query(`SELECT * FROM system_settings`),
-    };
-
-    const payloadText = JSON.stringify(snapshot, null, 2);
-    fs.writeFileSync(filePath, payloadText, 'utf8');
-    const checksum = crypto.createHash('sha256').update(payloadText).digest('hex');
-    const sizeBytes = Buffer.byteLength(payloadText, 'utf8');
-
-    const id = await db.insertReturningId(
-      `INSERT INTO backup_records (backup_type, file_name, checksum_sha256, size_bytes, status, triggered_by, notes)
-       VALUES ('LOGICAL_JSON_SNAPSHOT', $1, $2, $3, 'COMPLETED', $4, $5)`,
-      [fileName, checksum, sizeBytes, actor.id, String(req.body?.notes || 'Authorized administrator logical snapshot')]
-    );
-
-    await recordAuditLog(db, {
-      actorUserId: actor.id,
-      actorUsername: actor.username,
-      action: 'DATABASE_BACKUP_CREATED',
-      entityType: 'backup_records',
-      entityId: id,
-      afterState: { fileName, checksum, sizeBytes },
-      req,
-    });
-
-    res.status(201).json({ id, fileName, checksum, sizeBytes });
-  });
-
-  router.get('/backups/:id/download', requirePermission('backup:manage'), async (req: Request, res: Response) => {
-    const backup = await db.queryOne<{ id: number; file_name: string }>(
-      `SELECT id, file_name FROM backup_records WHERE id = $1`,
-      [Number(req.params.id)]
-    );
-    if (!backup) {
-      res.status(404).json({ detail: 'Backup record not found.' });
-      return;
-    }
-    const safeName = path.basename(backup.file_name);
-    const fullPath = path.resolve(process.cwd(), 'backups', safeName);
-    if (!fs.existsSync(fullPath)) {
-      res.status(404).json({ detail: 'Backup file no longer exists on disk.' });
-      return;
-    }
-    res.setHeader('Content-Type', 'application/json');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-    res.sendFile(fullPath);
-  });
+  // (Backup, Restore, Settings Visibility & Data Reset are registered via registerSystemAdminRoutes in modules.ts)
 
   // Combined Annual Overview aggregating Round 1 and Round 2 for a selected Campaign Year
   router.get('/annual-overview', async (req: Request, res: Response) => {
