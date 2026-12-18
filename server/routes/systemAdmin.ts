@@ -10,6 +10,7 @@ import { CONFIGURABLE_SETTINGS_SECTIONS } from '../services/brandingService.ts';
 import {
   createSnapshotFile,
   getBackupHealth,
+  normalizeSnapshotPayload,
   restoreSnapshotSafely,
   runScheduledBackupIfDue,
   saveBackupScheduleConfig,
@@ -262,30 +263,34 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     }
 
     const notes = String(req.body?.notes || 'Complete Super Administrator system & campaign backup');
-    const created = await createSnapshotFile(db, actor.id, actor.username, 'COMPLETE_FULL_BACKUP', notes, false);
+    try {
+      const created = await createSnapshotFile(db, actor.id, actor.username, 'COMPLETE_FULL_BACKUP', notes, false);
 
-    await recordAuditLog(db, {
-      actorUserId: actor.id,
-      actorUsername: actor.username,
-      action: 'DATABASE_BACKUP_CREATED',
-      entityType: 'backup_records',
-      entityId: created.id,
-      afterState: {
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: 'DATABASE_BACKUP_CREATED',
+        entityType: 'backup_records',
+        entityId: created.id,
+        afterState: {
+          fileName: created.fileName,
+          checksum: created.checksum,
+          sizeBytes: created.sizeBytes,
+          totalRows: created.validation.totalRows,
+        },
+        req,
+      });
+
+      res.status(201).json({
+        id: created.id,
         fileName: created.fileName,
         checksum: created.checksum,
         sizeBytes: created.sizeBytes,
-        totalRows: created.validation.totalRows,
-      },
-      req,
-    });
-
-    res.status(201).json({
-      id: created.id,
-      fileName: created.fileName,
-      checksum: created.checksum,
-      sizeBytes: created.sizeBytes,
-      validation: created.validation,
-    });
+        validation: created.validation,
+      });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : 'Failed to create verified backup snapshot.' });
+    }
   });
 
   router.put('/backups/schedule', requireSuperAdmin, async (req: Request, res: Response) => {
@@ -456,6 +461,8 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     if (format === 'zip') {
       const jsonRaw = fs.readFileSync(fullPath, 'utf8');
       const parsed = JSON.parse(jsonRaw) as Record<string, unknown>;
+      const normalized = normalizeSnapshotPayload(parsed);
+      const tableSource = normalized ? normalized.tables : parsed;
       const zipEntries: Array<{ name: string; data: Buffer }> = [
         { name: safeName, data: Buffer.from(jsonRaw, 'utf8') },
       ];
@@ -472,10 +479,13 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
         'campaigns',
         'administrative_structure_units',
         'administrative_unit_mappings',
+        'roles',
+        'permissions',
+        'users',
       ];
       for (const t of csvTables) {
-        if (Array.isArray(parsed[t])) {
-          const csvText = rowsToCsv(parsed[t] as Array<Record<string, unknown>>);
+        if (Array.isArray(tableSource[t])) {
+          const csvText = rowsToCsv(tableSource[t] as Array<Record<string, unknown>>);
           zipEntries.push({ name: `csv/${t}.csv`, data: Buffer.from(csvText, 'utf8') });
         }
       }

@@ -554,6 +554,8 @@ CREATE TABLE IF NOT EXISTS administrative_structures (
   code TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   description TEXT,
+  version TEXT NOT NULL DEFAULT '1.0',
+  source_checksum TEXT,
   is_system_preserved INTEGER NOT NULL DEFAULT 0,
   is_active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -892,7 +894,9 @@ export async function ensureSchema(db: DbClient): Promise<void> {
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_status TEXT NOT NULL DEFAULT 'VALIDATED';
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS last_validated_at TEXT;
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_summary_json TEXT NOT NULL DEFAULT '{}';
-       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS is_automatic INTEGER NOT NULL DEFAULT 0;`
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS is_automatic INTEGER NOT NULL DEFAULT 0;
+       ALTER TABLE administrative_structures ADD COLUMN IF NOT EXISTS version TEXT NOT NULL DEFAULT '1.0';
+       ALTER TABLE administrative_structures ADD COLUMN IF NOT EXISTS source_checksum TEXT;`
     );
   } else {
     const ensureSqliteCol = async (table: string, col: string, ddlDef: string) => {
@@ -912,6 +916,8 @@ export async function ensureSchema(db: DbClient): Promise<void> {
     await ensureSqliteCol('backup_records', 'last_validated_at', 'last_validated_at TEXT');
     await ensureSqliteCol('backup_records', 'validation_summary_json', "validation_summary_json TEXT NOT NULL DEFAULT '{}'");
     await ensureSqliteCol('backup_records', 'is_automatic', 'is_automatic INTEGER NOT NULL DEFAULT 0');
+    await ensureSqliteCol('administrative_structures', 'version', "version TEXT NOT NULL DEFAULT '1.0'");
+    await ensureSqliteCol('administrative_structures', 'source_checksum', 'source_checksum TEXT');
   }
 
   for (const mig of SCHEMA_MIGRATIONS_LIST) {

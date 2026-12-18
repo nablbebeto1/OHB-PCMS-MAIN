@@ -69,6 +69,9 @@ async function resolveStructureSelection(
   const up = String(rawStructure || 'OLD').trim().toUpperCase();
   const isNew = up === 'NEW' || up === 'NEW_OROMIA';
   if (!isNew) {
+    const oldStruct = await db.queryOne<{ version?: string | null; source_checksum?: string | null }>(
+      `SELECT version, source_checksum FROM administrative_structures WHERE code = 'OLD_OROMIA'`
+    );
     const oldCounts = await db.queryOne<{ total_units: number; zones_count: number }>(
       `SELECT COUNT(*) AS total_units, COUNT(DISTINCT zone_id) AS zones_count FROM woredas WHERE is_active = 1`
     );
@@ -80,6 +83,8 @@ async function resolveStructureSelection(
         code: 'OLD' as const,
         structureCode: 'OLD_OROMIA' as const,
         name: 'Old Oromia Administrative Structure',
+        version: oldStruct?.version || `OLD-${Number(oldCounts?.total_units || 0)}`,
+        sourceChecksum: oldStruct?.source_checksum || null,
         totalUnits: Number(oldCounts?.total_units || 0),
         zonesCount: Number(oldCounts?.zones_count || 0),
         administrationsCount: Number(oldCounts?.zones_count || 0),
@@ -89,8 +94,8 @@ async function resolveStructureSelection(
     };
   }
 
-  const newStruct = await db.queryOne<{ id: number }>(
-    `SELECT id FROM administrative_structures WHERE code = 'NEW_OROMIA'`
+  const newStruct = await db.queryOne<{ id: number; version?: string | null; source_checksum?: string | null }>(
+    `SELECT id, version, source_checksum FROM administrative_structures WHERE code = 'NEW_OROMIA'`
   );
   if (!newStruct) {
     return {
@@ -101,6 +106,8 @@ async function resolveStructureSelection(
         code: 'NEW' as const,
         structureCode: 'NEW_OROMIA' as const,
         name: 'New Oromia Administrative Structure',
+        version: '2026.1',
+        sourceChecksum: null,
         totalUnits: 0,
         zonesCount: 0,
         administrationsCount: 0,
@@ -163,6 +170,8 @@ async function resolveStructureSelection(
       code: 'NEW' as const,
       structureCode: 'NEW_OROMIA' as const,
       name: 'New Oromia Administrative Structure',
+      version: newStruct.version || '2026.1',
+      sourceChecksum: newStruct.source_checksum || null,
       totalUnits: units.length,
       zonesCount: new Set(units.map((u) => u.zone_town_city)).size,
       administrationsCount: new Set(units.map((u) => u.administration)).size,
@@ -460,7 +469,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     let newStructurePerformance: Array<Record<string, unknown>> = [];
 
     if (!structureCtx.isNew) {
-      zonePerformance = await db.query<Record<string, unknown>>(
+      const rawZones = await db.query<Record<string, unknown>>(
         `SELECT z.id AS zone_id, z.name AS zone_name, COUNT(DISTINCT w.id) AS woredas_count,
                 COALESCE(SUM(ct.total_planned_target), 0) AS planned_target,
                 COUNT(DISTINCT dr.id) AS reports_submitted,
@@ -480,6 +489,16 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
          ORDER BY z.name`,
         [campaignId, ...filter.params]
       );
+      zonePerformance = rawZones.map((zr) => ({
+        zone_id: Number(zr.zone_id),
+        zone_name: String(zr.zone_name),
+        woredas_count: Number(zr.woredas_count || 0),
+        planned_target: Number(zr.planned_target || 0),
+        reports_submitted: Number(zr.reports_submitted || 0),
+        approved_reports: Number(zr.approved_reports || 0),
+        vaccinated_0_59m: Number(zr.vaccinated_0_59m || 0),
+        vaccinated_60_120m: Number(zr.vaccinated_60_120m || 0),
+      }));
     } else {
       // Aggregate strictly per New Structure Administration using ONLY confirmed mapped old_woreda_ids (never fuzzy matching)
       const adminGroups = new Map<

@@ -58,7 +58,58 @@ function splitCsvLine(line: string): string[] {
 }
 
 export function resolveBundledNewStructureCsvPath(): string {
-  return path.resolve(process.cwd(), 'public', 'assets', 'aistudio', NEW_OROMIA_CSV_FILENAME);
+  const candidates = [
+    path.resolve(process.cwd(), 'public', 'assets', 'aistudio', NEW_OROMIA_CSV_FILENAME),
+    path.resolve(process.cwd(), 'dist', 'assets', 'aistudio', NEW_OROMIA_CSV_FILENAME),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
+
+export async function getAdminStructurePerspective(
+  db: DbClient
+): Promise<{ perspective: 'OLD' | 'NEW'; updatedAt: string | null }> {
+  const row = await db.queryOne<{ value_json: string; updated_at: string | null }>(
+    `SELECT value_json, updated_at FROM system_settings WHERE key = 'admin_structure_perspective'`
+  );
+  if (!row) return { perspective: 'OLD', updatedAt: null };
+  try {
+    const parsed = JSON.parse(row.value_json) as { perspective?: string };
+    return {
+      perspective: String(parsed?.perspective || '').toUpperCase() === 'NEW' ? 'NEW' : 'OLD',
+      updatedAt: row.updated_at || null,
+    };
+  } catch {
+    return { perspective: 'OLD', updatedAt: row.updated_at || null };
+  }
+}
+
+export async function setAdminStructurePerspective(
+  db: DbClient,
+  perspective: 'OLD' | 'NEW',
+  actorId: number | null
+): Promise<{ perspective: 'OLD' | 'NEW'; updatedAt: string }> {
+  const normalized: 'OLD' | 'NEW' = perspective === 'NEW' ? 'NEW' : 'OLD';
+  const now = new Date().toISOString();
+  const payload = JSON.stringify({ perspective: normalized });
+  const existing = await db.queryOne<{ key: string }>(
+    `SELECT key FROM system_settings WHERE key = 'admin_structure_perspective'`
+  );
+  if (existing) {
+    await db.execute(
+      `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = 'admin_structure_perspective'`,
+      [payload, actorId, now]
+    );
+  } else {
+    await db.execute(
+      `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
+       VALUES ('admin_structure_perspective', $1, 'Active administrative structure perspective (OLD or NEW)', $2, $3)`,
+      [payload, actorId, now]
+    );
+  }
+  return { perspective: normalized, updatedAt: now };
 }
 
 export function parseAndValidateAdminStructureCsv(rawText: string, fileName = NEW_OROMIA_CSV_FILENAME): AdminCsvValidationReport {
@@ -207,87 +258,137 @@ export function parseAndValidateAdminStructureCsv(rawText: string, fileName = NE
 export async function ensureAdministrativeStructuresSeeded(db: DbClient): Promise<void> {
   const now = new Date().toISOString();
 
+  // Ensure persisted administrative perspective setting exists
+  const perspectiveRow = await db.queryOne<{ key: string }>(
+    `SELECT key FROM system_settings WHERE key = 'admin_structure_perspective'`
+  );
+  if (!perspectiveRow) {
+    await db.execute(
+      `INSERT INTO system_settings (key, value_json, description, updated_at)
+       VALUES ('admin_structure_perspective', $1, 'Active administrative structure perspective (OLD or NEW)', $2)`,
+      [JSON.stringify({ perspective: 'OLD' }), now]
+    );
+  }
+
   // 1. Ensure OLD_OROMIA structure exists and mirrors existing zones/woredas without modifying them
-  let oldStruct = await db.queryOne<{ id: number }>(
-    `SELECT id FROM administrative_structures WHERE code = 'OLD_OROMIA'`
+  const oldRows = await db.query<{
+    zone_id: number;
+    zone_name: string;
+    woreda_id: number;
+    woreda_name: string;
+    display_order: number | null;
+  }>(
+    `SELECT z.id AS zone_id, z.name AS zone_name, w.id AS woreda_id, w.name AS woreda_name, w.display_order
+     FROM woredas w
+     JOIN zones z ON z.id = w.zone_id
+     WHERE w.is_active = 1 AND z.is_active = 1
+     ORDER BY z.name, COALESCE(w.display_order, 9999), w.name`
+  );
+  const oldChecksum = crypto
+    .createHash('sha256')
+    .update(oldRows.map((r) => `${r.zone_id}|${r.zone_name}|${r.woreda_id}|${r.woreda_name}`).join('\n'), 'utf8')
+    .digest('hex');
+  const oldVersion = `OLD-${oldRows.length}`;
+
+  let oldStruct = await db.queryOne<{ id: number; version: string | null; source_checksum: string | null }>(
+    `SELECT id, version, source_checksum FROM administrative_structures WHERE code = 'OLD_OROMIA'`
   );
   if (!oldStruct) {
     const id = await db.insertReturningId(
-      `INSERT INTO administrative_structures (code, name, description, is_system_preserved, is_active, created_at, updated_at)
-       VALUES ('OLD_OROMIA', 'Old Oromia Administrative Structure', 'Preserved historical Oromia Zones, Town/City Administrations, and Woredas linked to existing campaign records.', 1, 1, $1, $1)`,
-      [now]
+      `INSERT INTO administrative_structures (code, name, description, version, source_checksum, is_system_preserved, is_active, created_at, updated_at)
+       VALUES ('OLD_OROMIA', 'Old Oromia Administrative Structure', 'Preserved historical Oromia Zones, Town/City Administrations, and Woredas linked to existing campaign records.', $1, $2, 1, 1, $3, $3)`,
+      [oldVersion, oldChecksum, now]
     );
-    oldStruct = { id };
+    oldStruct = { id, version: oldVersion, source_checksum: oldChecksum };
+  } else if (oldStruct.version !== oldVersion || oldStruct.source_checksum !== oldChecksum) {
+    await db.execute(
+      `UPDATE administrative_structures SET version = $1, source_checksum = $2, updated_at = $3 WHERE id = $4`,
+      [oldVersion, oldChecksum, now, oldStruct.id]
+    );
   }
 
   const oldUnitCount = await db.queryOne<{ cnt: number }>(
     `SELECT COUNT(*) AS cnt FROM administrative_structure_units WHERE structure_id = $1`,
     [oldStruct.id]
   );
-  if (Number(oldUnitCount?.cnt || 0) === 0) {
-    const oldRows = await db.query<{
-      zone_id: number;
-      zone_name: string;
-      woreda_id: number;
-      woreda_name: string;
-      display_order: number | null;
-    }>(
-      `SELECT z.id AS zone_id, z.name AS zone_name, w.id AS woreda_id, w.name AS woreda_name, w.display_order
-       FROM woredas w
-       JOIN zones z ON z.id = w.zone_id
-       WHERE w.is_active = 1 AND z.is_active = 1
-       ORDER BY z.name, COALESCE(w.display_order, 9999), w.name`
-    );
-
-    if (oldRows.length > 0) {
-      await db.transaction(async (tx) => {
-        let order = 1;
-        for (const row of oldRows) {
-          await tx.execute(
-            `INSERT INTO administrative_structure_units (
-              structure_id, zone_town_city, administration, administration_full_name, woreda_name,
-              old_zone_id, old_woreda_id, display_order, is_active, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $9)`,
-            [
-              oldStruct!.id,
-              row.zone_name,
-              row.zone_name,
-              row.zone_name,
-              row.woreda_name,
-              row.zone_id,
-              row.woreda_id,
-              row.display_order ?? order,
-              now,
-            ]
-          );
-          order++;
-        }
-      });
-    }
+  if (Number(oldUnitCount?.cnt || 0) === 0 && oldRows.length > 0) {
+    await db.transaction(async (tx) => {
+      let order = 1;
+      for (const row of oldRows) {
+        await tx.execute(
+          `INSERT INTO administrative_structure_units (
+            structure_id, zone_town_city, administration, administration_full_name, woreda_name,
+            old_zone_id, old_woreda_id, display_order, is_active, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $9)`,
+          [
+            oldStruct!.id,
+            row.zone_name,
+            row.zone_name,
+            row.zone_name,
+            row.woreda_name,
+            row.zone_id,
+            row.woreda_id,
+            row.display_order ?? order,
+            now,
+          ]
+        );
+        order++;
+      }
+    });
   }
 
-  // 2. Ensure NEW_OROMIA structure exists and is seeded from bundled authoritative CSV if empty
-  let newStruct = await db.queryOne<{ id: number }>(
-    `SELECT id FROM administrative_structures WHERE code = 'NEW_OROMIA'`
+  // 2. Ensure NEW_OROMIA structure exists and stays synchronized with bundled authoritative 2026 CSV
+  let newStruct = await db.queryOne<{ id: number; version: string | null; source_checksum: string | null }>(
+    `SELECT id, version, source_checksum FROM administrative_structures WHERE code = 'NEW_OROMIA'`
   );
   if (!newStruct) {
     const id = await db.insertReturningId(
-      `INSERT INTO administrative_structures (code, name, description, is_system_preserved, is_active, created_at, updated_at)
-       VALUES ('NEW_OROMIA', 'New Oromia Administrative Structure', 'Aligned 2026 Oromia administrative hierarchy (Zone / Town / City, Administration, Administration Full Name, and 276 Woreda records).', 0, 1, $1, $1)`,
+      `INSERT INTO administrative_structures (code, name, description, version, is_system_preserved, is_active, created_at, updated_at)
+       VALUES ('NEW_OROMIA', 'New Oromia Administrative Structure', 'Aligned 2026 Oromia administrative hierarchy (Zone / Town / City, Administration, Administration Full Name, and 276 Woreda records).', '2026.1', 0, 1, $1, $1)`,
       [now]
     );
-    newStruct = { id };
+    newStruct = { id, version: '2026.1', source_checksum: null };
   }
 
   const newUnitCount = await db.queryOne<{ cnt: number }>(
     `SELECT COUNT(*) AS cnt FROM administrative_structure_units WHERE structure_id = $1`,
     [newStruct.id]
   );
-  if (Number(newUnitCount?.cnt || 0) === 0) {
-    const csvPath = resolveBundledNewStructureCsvPath();
-    if (fs.existsSync(csvPath)) {
-      const rawCsv = fs.readFileSync(csvPath, 'utf8');
-      await importNewStructureFromCsv(db, rawCsv, NEW_OROMIA_CSV_FILENAME, null);
+  const csvPath = resolveBundledNewStructureCsvPath();
+  if (fs.existsSync(csvPath)) {
+    const rawCsv = fs.readFileSync(csvPath, 'utf8');
+    const report = parseAndValidateAdminStructureCsv(rawCsv, NEW_OROMIA_CSV_FILENAME);
+    if (report.ok) {
+      const latestCompletedImport = await db.queryOne<{
+        file_name: string;
+        file_checksum_sha256: string;
+        imported_rows: number;
+      }>(
+        `SELECT file_name, file_checksum_sha256, imported_rows
+         FROM administrative_import_history
+         WHERE structure_id = $1 AND status = 'COMPLETED'
+         ORDER BY created_at DESC, id DESC LIMIT 1`,
+        [newStruct.id]
+      );
+
+      const currentCount = Number(newUnitCount?.cnt || 0);
+      const isCustomImport =
+        latestCompletedImport != null && latestCompletedImport.file_name !== NEW_OROMIA_CSV_FILENAME;
+      const needsBundledSync =
+        currentCount === 0 ||
+        !latestCompletedImport ||
+        (!isCustomImport &&
+          (latestCompletedImport.file_checksum_sha256 !== report.checksumSha256 ||
+            currentCount !== report.validRows));
+
+      if (needsBundledSync) {
+        await importNewStructureFromCsv(db, rawCsv, NEW_OROMIA_CSV_FILENAME, null);
+      } else if (!newStruct.source_checksum || !newStruct.version) {
+        await db.execute(
+          `UPDATE administrative_structures SET version = COALESCE(NULLIF(version, ''), '2026.1'), source_checksum = COALESCE(source_checksum, $1), updated_at = $2 WHERE id = $3`,
+          [latestCompletedImport.file_checksum_sha256, now, newStruct.id]
+        );
+      }
     }
   }
 }
@@ -409,9 +510,10 @@ export async function importNewStructureFromCsv(
       }
     }
 
+    const versionLabel = fileName === NEW_OROMIA_CSV_FILENAME ? `2026.${rows.length}` : `CUSTOM-${rows.length}`;
     await tx.execute(
-      `UPDATE administrative_structures SET updated_at = $1 WHERE id = $2`,
-      [now, newStruct!.id]
+      `UPDATE administrative_structures SET version = $1, source_checksum = $2, updated_at = $3 WHERE id = $4`,
+      [versionLabel, report.checksumSha256, now, newStruct!.id]
     );
 
     importHistoryId = await tx.insertReturningId(

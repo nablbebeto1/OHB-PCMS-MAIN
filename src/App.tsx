@@ -94,7 +94,7 @@ function WorkspaceShell() {
   }, [user?.id]);
 
   const loadMasterContext = useCallback(async () => {
-    if (!user) return;
+    if (!user?.id) return;
     const [cRes, rRes, zRes, wRes, nRes] = await Promise.all([
       apiRequest<{
         campaigns: Campaign[];
@@ -106,11 +106,28 @@ function WorkspaceShell() {
       apiRequest<{ woredas: WoredaItem[] }>('/geography/woredas'),
       apiRequest<{ notifications: Array<{ is_read: number }> }>('/admin/notifications'),
     ]);
-    setCampaigns(cRes.campaigns);
+    const normalizedCampaigns = (cRes.campaigns || []).map((c) => ({
+      ...c,
+      id: Number(c.id),
+      campaign_year: Number(c.campaign_year),
+      round_number: Number(c.round_number),
+    }));
+    setCampaigns(normalizedCampaigns);
     if (cRes.years) {
-      setCampaignYears(cRes.years);
+      setCampaignYears(
+        cRes.years.map((y) => ({
+          ...y,
+          id: Number(y.id),
+          year: Number(y.year),
+          rounds: (y.rounds || []).map((r) => ({
+            ...r,
+            campaign_id: Number(r.campaign_id),
+            round_number: Number(r.round_number),
+          })),
+        }))
+      );
     }
-    if (cRes.campaigns.length > 0) {
+    if (normalizedCampaigns.length > 0) {
       const canManageGlobal = hasPermission('campaign:manage') || user.roleCode === 'SUPER_ADMIN';
       let storedLocalId: number | null = null;
       try {
@@ -119,33 +136,35 @@ function WorkspaceShell() {
       } catch {
         // ignore storage restrictions
       }
+      const serverDefaultId = cRes.defaultCampaignId ? Number(cRes.defaultCampaignId) : null;
 
       setSelectedCampaignId((prev) => {
         if (!campaignInitializedRef.current) {
           campaignInitializedRef.current = true;
-          if (!canManageGlobal && storedLocalId && cRes.campaigns.some((c) => c.id === storedLocalId)) {
+          if (!canManageGlobal && storedLocalId && normalizedCampaigns.some((c) => c.id === storedLocalId)) {
             return storedLocalId;
           }
-          if (cRes.defaultCampaignId && cRes.campaigns.some((c) => c.id === cRes.defaultCampaignId)) {
-            return cRes.defaultCampaignId;
+          if (serverDefaultId && normalizedCampaigns.some((c) => c.id === serverDefaultId)) {
+            return serverDefaultId;
           }
-          if (storedLocalId && cRes.campaigns.some((c) => c.id === storedLocalId)) {
+          if (storedLocalId && normalizedCampaigns.some((c) => c.id === storedLocalId)) {
             return storedLocalId;
           }
-          return cRes.campaigns[0].id;
+          return normalizedCampaigns[0].id;
         }
-        if (cRes.campaigns.some((c) => c.id === prev)) return prev;
-        if (cRes.defaultCampaignId && cRes.campaigns.some((c) => c.id === cRes.defaultCampaignId)) {
-          return cRes.defaultCampaignId;
+        const prevNum = Number(prev);
+        if (normalizedCampaigns.some((c) => c.id === prevNum)) return prevNum;
+        if (serverDefaultId && normalizedCampaigns.some((c) => c.id === serverDefaultId)) {
+          return serverDefaultId;
         }
-        return cRes.campaigns[0].id;
+        return normalizedCampaigns[0].id;
       });
     }
     setRegions(rRes.regions);
     setZones(zRes.zones);
     setWoredas(wRes.woredas);
     setUnreadCount(nRes.notifications.filter((n) => !n.is_read).length);
-  }, [hasPermission, user]);
+  }, [hasPermission, user?.id, user?.roleCode]);
 
   useEffect(() => {
     loadMasterContext();
@@ -153,9 +172,12 @@ function WorkspaceShell() {
 
   const persistActiveCampaign = useCallback(
     async (campaignId: number) => {
-      setSelectedCampaignId(campaignId);
+      const targetId = Number(campaignId);
+      if (!Number.isFinite(targetId) || targetId <= 0) return;
+      campaignInitializedRef.current = true;
+      setSelectedCampaignId(targetId);
       try {
-        window.localStorage.setItem('ohb_selected_campaign_id', String(campaignId));
+        window.localStorage.setItem('ohb_selected_campaign_id', String(targetId));
       } catch {
         // ignore storage restrictions
       }
@@ -163,21 +185,23 @@ function WorkspaceShell() {
         try {
           await apiRequest('/campaigns/active-selection', {
             method: 'PUT',
-            body: JSON.stringify({ campaignId }),
+            body: JSON.stringify({ campaignId: targetId }),
           });
-          const picked = campaigns.find((c) => c.id === campaignId);
-          if (picked) {
-            setCampaignYears((prev) =>
-              prev.map((yr) => ({ ...yr, is_default: yr.year === picked.campaign_year }))
-            );
-          }
-          await refreshBranding();
+          setCampaigns((current) => {
+            const picked = current.find((c) => Number(c.id) === targetId);
+            if (picked) {
+              setCampaignYears((prev) =>
+                prev.map((yr) => ({ ...yr, is_default: Number(yr.year) === Number(picked.campaign_year) }))
+              );
+            }
+            return current;
+          });
         } catch {
           // Non-blocking if user lacks global persistence rights
         }
       }
     },
-    [campaigns, hasPermission, refreshBranding, user?.roleCode]
+    [hasPermission, user?.roleCode]
   );
 
   const isActivationRoute =
@@ -214,7 +238,7 @@ function WorkspaceShell() {
     );
   }
 
-  const activeCampaign = campaigns.find((c) => c.id === selectedCampaignId) || campaigns[0] || null;
+  const activeCampaign = campaigns.find((c) => Number(c.id) === Number(selectedCampaignId)) || campaigns[0] || null;
   const selectedYear = activeCampaign?.campaign_year ?? campaignYears[0]?.year ?? new Date().getFullYear();
   const availableYears =
     campaignYears.length > 0
@@ -231,16 +255,16 @@ function WorkspaceShell() {
             rounds: [],
           }));
   const roundsForSelectedYear = campaigns
-    .filter((c) => c.campaign_year === selectedYear)
-    .sort((a, b) => a.round_number - b.round_number);
+    .filter((c) => Number(c.campaign_year) === Number(selectedYear))
+    .sort((a, b) => Number(a.round_number) - Number(b.round_number));
 
   function handleYearChange(newYear: number) {
     const yearCampaigns = campaigns
-      .filter((c) => c.campaign_year === newYear)
-      .sort((a, b) => a.round_number - b.round_number);
+      .filter((c) => Number(c.campaign_year) === Number(newYear))
+      .sort((a, b) => Number(a.round_number) - Number(b.round_number));
     if (yearCampaigns.length === 0) return;
     const sameRound = activeCampaign
-      ? yearCampaigns.find((c) => c.round_number === activeCampaign.round_number)
+      ? yearCampaigns.find((c) => Number(c.round_number) === Number(activeCampaign.round_number))
       : undefined;
     const firstActive = yearCampaigns.find((c) => c.status === 'ACTIVE') || yearCampaigns[0];
     void persistActiveCampaign((sameRound || firstActive).id);
@@ -488,22 +512,41 @@ function WorkspaceShell() {
             )}
 
             {roundsForSelectedYear.length > 0 && (
-              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+              <div className="inline-flex items-center gap-1.5 text-xs text-slate-600 flex-wrap">
                 <span className="font-medium whitespace-nowrap">{t('campaignRound')}:</span>
-                <select
-                  value={activeCampaign?.id ?? roundsForSelectedYear[0].id}
-                  onChange={(e) => handleRoundChange(Number(e.target.value))}
+                <div
+                  role="group"
                   aria-label="Select campaign round"
-                  className="px-2.5 py-1.5 text-xs font-bold border border-slate-300 rounded bg-white hover:border-[#3A99CF] focus:outline-none"
-                  style={{ color: branding.secondaryColor }}
+                  className="inline-flex flex-wrap border border-slate-300 rounded overflow-hidden bg-white shadow-xs"
                 >
-                  {roundsForSelectedYear.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.round_label || `Round ${c.round_number}`} ({c.round_is_active === false ? 'Inactive' : c.status})
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  {roundsForSelectedYear.map((c) => {
+                    const isSelected = Number(activeCampaign?.id) === Number(c.id);
+                    const inactive = c.round_is_active === false;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() => handleRoundChange(Number(c.id))}
+                        className={`px-2.5 py-1.5 text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3A99CF] focus-visible:ring-inset cursor-pointer border-r last:border-r-0 border-slate-200 ${
+                          isSelected
+                            ? 'text-white shadow-inner'
+                            : 'bg-white text-slate-700 hover:bg-[#F5F7FA] hover:text-[#485EA9]'
+                        }`}
+                        style={
+                          isSelected
+                            ? { backgroundColor: branding.secondaryColor, color: branding.buttonTextColor }
+                            : undefined
+                        }
+                        title={`${c.campaign_year} ${c.round_label || `Round ${c.round_number}`} (${inactive ? 'Inactive' : c.status})`}
+                      >
+                        <span>{c.round_label || `Round ${c.round_number}`}</span>
+                        {inactive && <span className="ml-1 text-[10px] opacity-80">(Inactive)</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             )}
 
             <select
@@ -550,13 +593,23 @@ function WorkspaceShell() {
               {section === 'dashboard' && (
                 <DashboardPage
                   campaign={activeCampaign}
+                  rounds={roundsForSelectedYear}
+                  onSelectCampaign={handleRoundChange}
                   regions={regions}
                   zones={zones}
                   woredas={woredas}
                   onOpenCommandRoom={() => setSection('commandRoom')}
                 />
               )}
-              {section === 'analytics' && <AnalyticsPage campaign={activeCampaign} regions={regions} zones={zones} />}
+              {section === 'analytics' && (
+                <AnalyticsPage
+                  campaign={activeCampaign}
+                  rounds={roundsForSelectedYear}
+                  onSelectCampaign={handleRoundChange}
+                  regions={regions}
+                  zones={zones}
+                />
+              )}
               {section === 'earlyWarnings' && <EarlyWarningsPage campaign={activeCampaign} />}
               {section === 'gisMap' && <GisMapPage campaign={activeCampaign} zones={zones} />}
               {section === 'dailyReports' && <DailyReportsPage campaign={activeCampaign} zones={zones} woredas={woredas} />}

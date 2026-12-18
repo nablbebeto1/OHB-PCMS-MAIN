@@ -13,9 +13,22 @@ export const REQUIRED_CORE_TABLES = [
   'woredas',
   'roles',
   'permissions',
+  'role_permissions',
+  'users',
+  'user_geographical_assignments',
   'campaigns',
   'system_settings',
 ];
+
+const NON_EMPTY_CORE_TABLES = new Set([
+  'regions',
+  'zones',
+  'woredas',
+  'roles',
+  'permissions',
+  'role_permissions',
+  'users',
+]);
 
 const SNAPSHOT_TABLES: Array<{ name: string; orderBy?: string }> = [
   { name: 'schema_migrations', orderBy: 'version' },
@@ -87,6 +100,14 @@ export interface BackupValidationReport {
   errors: string[];
   warnings: string[];
   metadata: Partial<BackupMetadata>;
+  checksumMatch: boolean;
+  checksumVerified: boolean | null;
+  dialect: string;
+  sourceDialect: string;
+  schemaVersion: number;
+  currentSchemaVersion: number;
+  appVersion: string;
+  missingRequiredTables: string[];
   compatibility: {
     appMatch: boolean;
     dialectMatch: boolean;
@@ -117,6 +138,86 @@ const DEFAULT_SCHEDULE_CONFIG: BackupScheduleConfig = {
   nextRunAt: null,
 };
 
+const METADATA_SCALAR_KEYS = new Set([
+  'metadata',
+  'tables',
+  'data',
+  'app',
+  'appversion',
+  'version',
+  'schemaversion',
+  'dialect',
+  'checksum',
+  'checksum_sha256',
+  'createdat',
+  'createdby',
+  'exportedat',
+  'timestamp',
+  'note',
+  'notes',
+]);
+
+export function normalizeSnapshotPayload(snapshot: unknown): {
+  metadata: Partial<BackupMetadata>;
+  tables: Record<string, unknown>;
+} | null {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
+  const raw = snapshot as Record<string, unknown>;
+  const nestedDataMeta =
+    raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)
+      ? (raw.data as Record<string, unknown>).metadata
+      : undefined;
+  const rawMetaObj =
+    raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata)
+      ? (raw.metadata as Partial<BackupMetadata>)
+      : nestedDataMeta && typeof nestedDataMeta === 'object' && !Array.isArray(nestedDataMeta)
+      ? (nestedDataMeta as Partial<BackupMetadata>)
+      : {};
+
+  const metadata: Partial<BackupMetadata> = {
+    ...rawMetaObj,
+    app: rawMetaObj.app ?? (typeof raw.app === 'string' ? raw.app : undefined),
+    appVersion:
+      rawMetaObj.appVersion ??
+      (typeof raw.appVersion === 'string'
+        ? raw.appVersion
+        : typeof raw.version === 'string'
+        ? raw.version
+        : undefined),
+    schemaVersion:
+      rawMetaObj.schemaVersion ??
+      (typeof raw.schemaVersion === 'number' ? raw.schemaVersion : undefined),
+    dialect: rawMetaObj.dialect ?? (typeof raw.dialect === 'string' ? raw.dialect : undefined),
+  };
+
+  const tables: Record<string, unknown> = {};
+  const hasWrappedContainer =
+    (raw.tables && typeof raw.tables === 'object' && !Array.isArray(raw.tables)) ||
+    (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data));
+
+  const absorb = (obj: Record<string, unknown>, skipScalars: boolean) => {
+    for (const [k, v] of Object.entries(obj)) {
+      const normalizedKey = k.trim().toLowerCase();
+      if (METADATA_SCALAR_KEYS.has(normalizedKey)) continue;
+      if (skipScalars && !Array.isArray(v)) continue;
+      tables[normalizedKey] = v;
+    }
+  };
+
+  if (hasWrappedContainer) {
+    if (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) {
+      absorb(raw.data as Record<string, unknown>, false);
+    }
+    if (raw.tables && typeof raw.tables === 'object' && !Array.isArray(raw.tables)) {
+      absorb(raw.tables as Record<string, unknown>, false);
+    }
+  } else {
+    absorb(raw, false);
+  }
+
+  return { metadata, tables };
+}
+
 export async function buildCompleteSnapshotPayload(
   db: DbClient,
   actorUsername: string,
@@ -139,13 +240,14 @@ export async function buildCompleteSnapshotPayload(
       backupType,
       createdAt: new Date().toISOString(),
       createdBy: actorUsername,
-      note: 'Complete OHB-PCMS backup covering operational vaccination data, surveillance, security areas, teams, vaccines, New & Old administrative structures, user accounts, invitations, branding, SMTP/email configs, and system settings.',
+      note: 'Complete OHB-PCMS backup covering operational vaccination data, surveillance, security areas, teams, vaccines, New & Old administrative structures, roles, permissions, user accounts, invitations, branding, SMTP/email configs, and system settings.',
     } satisfies BackupMetadata,
   };
 
   for (const tbl of SNAPSHOT_TABLES) {
     const orderSql = tbl.orderBy ? ` ORDER BY ${tbl.orderBy}` : '';
-    payload[tbl.name] = await db.query(`SELECT * FROM ${tbl.name}${orderSql}`);
+    const rows = await db.query<Record<string, unknown>>(`SELECT * FROM ${tbl.name}${orderSql}`);
+    payload[tbl.name] = Array.isArray(rows) ? rows : [];
   }
 
   return payload;
@@ -159,14 +261,24 @@ export function validateBackupPayload(
   const errors: string[] = [];
   const warnings: string[] = [];
   const tableCounts: Record<string, number> = {};
+  const missingRequiredTables: string[] = [];
   let totalRows = 0;
 
-  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+  const parsed = normalizeSnapshotPayload(snapshot);
+  if (!parsed) {
     return {
       valid: false,
       errors: ['Backup archive root must be a valid JSON object.'],
       warnings: [],
       metadata: {},
+      checksumMatch: false,
+      checksumVerified: null,
+      dialect: db.dialect,
+      sourceDialect: 'unknown',
+      schemaVersion: 0,
+      currentSchemaVersion: CURRENT_SCHEMA_VERSION,
+      appVersion: BACKUP_APP_VERSION,
+      missingRequiredTables: [...REQUIRED_CORE_TABLES],
       compatibility: {
         appMatch: false,
         dialectMatch: false,
@@ -182,8 +294,7 @@ export function validateBackupPayload(
     };
   }
 
-  const record = snapshot as Record<string, unknown>;
-  const meta = (record.metadata && typeof record.metadata === 'object' ? record.metadata : {}) as Partial<BackupMetadata>;
+  const { metadata: meta, tables: record } = parsed;
   const appMatch = meta.app === 'OHB-PCMS';
   if (!appMatch) {
     errors.push('Invalid backup archive: missing or mismatched OHB-PCMS metadata header.');
@@ -217,14 +328,15 @@ export function validateBackupPayload(
   for (const reqTable of REQUIRED_CORE_TABLES) {
     const val = record[reqTable];
     if (!Array.isArray(val)) {
+      missingRequiredTables.push(reqTable);
       errors.push(`Missing required table dataset "${reqTable}" in backup archive.`);
-    } else if ((reqTable === 'regions' || reqTable === 'roles') && val.length === 0) {
+    } else if (NON_EMPTY_CORE_TABLES.has(reqTable) && val.length === 0) {
       errors.push(`Core reference table "${reqTable}" is empty in backup archive.`);
     }
   }
 
+  const validDatasetRows = new Map<string, Array<Record<string, unknown>>>();
   for (const [key, val] of Object.entries(record)) {
-    if (key === 'metadata') continue;
     if (!Array.isArray(val)) {
       errors.push(`Corrupted dataset format for table "${key}": expected array of rows.`);
       continue;
@@ -234,8 +346,152 @@ export function validateBackupPayload(
       errors.push(`Corrupted row entry detected inside table "${key}".`);
       continue;
     }
-    tableCounts[key] = val.length;
-    totalRows += val.length;
+    const typedRows = val as Array<Record<string, unknown>>;
+    validDatasetRows.set(key, typedRows);
+    tableCounts[key] = typedRows.length;
+    totalRows += typedRows.length;
+  }
+
+  // Referential & schema integrity verification inside the archive
+  const regions = validDatasetRows.get('regions') || [];
+  const zones = validDatasetRows.get('zones') || [];
+  const woredas = validDatasetRows.get('woredas') || [];
+  const roles = validDatasetRows.get('roles') || [];
+  const permissions = validDatasetRows.get('permissions') || [];
+  const rolePermissions = validDatasetRows.get('role_permissions') || [];
+  const users = validDatasetRows.get('users') || [];
+  const geoAssignments = validDatasetRows.get('user_geographical_assignments') || [];
+  const campaigns = validDatasetRows.get('campaigns') || [];
+  const adminStructures = validDatasetRows.get('administrative_structures');
+  const adminUnits = validDatasetRows.get('administrative_structure_units');
+  const adminMappings = validDatasetRows.get('administrative_unit_mappings');
+
+  const regionIds = new Set(regions.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0));
+  const zoneIds = new Set(zones.map((z) => Number(z.id)).filter((n) => Number.isFinite(n) && n > 0));
+  const woredaIds = new Set(woredas.map((w) => Number(w.id)).filter((n) => Number.isFinite(n) && n > 0));
+  const roleIds = new Set<number>();
+  const superAdminRoleIds = new Set<number>();
+  for (const r of roles) {
+    const rid = Number(r.id);
+    if (!Number.isFinite(rid) || rid <= 0 || !r.code || !r.name) {
+      errors.push('Invalid role row detected in "roles" dataset (missing id, code, or name).');
+      continue;
+    }
+    roleIds.add(rid);
+    if (String(r.code).toUpperCase() === 'SUPER_ADMIN') {
+      superAdminRoleIds.add(rid);
+    }
+  }
+  if (roles.length > 0 && superAdminRoleIds.size === 0) {
+    errors.push('Backup archive "roles" dataset must include the SUPER_ADMIN role.');
+  }
+
+  const permIds = new Set<number>();
+  for (const p of permissions) {
+    const pid = Number(p.id);
+    if (!Number.isFinite(pid) || pid <= 0 || !p.code) {
+      errors.push('Invalid permission row detected in "permissions" dataset (missing id or code).');
+      continue;
+    }
+    permIds.add(pid);
+  }
+
+  for (const rp of rolePermissions) {
+    const rid = Number(rp.role_id);
+    const pid = Number(rp.permission_id);
+    if (!roleIds.has(rid) || !permIds.has(pid)) {
+      errors.push(`Broken role_permissions link in backup archive (role_id=${rp.role_id}, permission_id=${rp.permission_id}).`);
+      break;
+    }
+  }
+
+  const userIds = new Set<number>();
+  let activeSuperAdminCount = 0;
+  for (const u of users) {
+    const uid = Number(u.id);
+    const rid = Number(u.role_id);
+    if (!Number.isFinite(uid) || uid <= 0 || !u.username || !u.password_hash) {
+      errors.push(`Invalid user record in "users" dataset (id=${u.id}, username=${u.username}).`);
+      break;
+    }
+    if (!roleIds.has(rid)) {
+      errors.push(`User "${u.username}" references missing role_id=${u.role_id} in backup archive.`);
+      break;
+    }
+    userIds.add(uid);
+    const isActive = u.is_active === true || Number(u.is_active) === 1;
+    if (isActive && superAdminRoleIds.has(rid)) {
+      activeSuperAdminCount++;
+    }
+  }
+  if (users.length > 0 && activeSuperAdminCount === 0) {
+    errors.push('Backup archive "users" dataset must contain at least one active SUPER_ADMIN account.');
+  }
+
+  for (const ga of geoAssignments) {
+    const uid = Number(ga.user_id);
+    if (!userIds.has(uid)) {
+      errors.push(`Orphaned user_geographical_assignments row references missing user_id=${ga.user_id}.`);
+      break;
+    }
+    if (ga.region_id != null && !regionIds.has(Number(ga.region_id))) {
+      errors.push(`user_geographical_assignments references missing region_id=${ga.region_id}.`);
+      break;
+    }
+    if (ga.zone_id != null && !zoneIds.has(Number(ga.zone_id))) {
+      errors.push(`user_geographical_assignments references missing zone_id=${ga.zone_id}.`);
+      break;
+    }
+    if (ga.woreda_id != null && !woredaIds.has(Number(ga.woreda_id))) {
+      errors.push(`user_geographical_assignments references missing woreda_id=${ga.woreda_id}.`);
+      break;
+    }
+  }
+
+  for (const z of zones) {
+    if (!regionIds.has(Number(z.region_id))) {
+      errors.push(`Zone "${z.name || z.id}" references missing region_id=${z.region_id}.`);
+      break;
+    }
+  }
+
+  for (const w of woredas) {
+    if (!zoneIds.has(Number(w.zone_id))) {
+      errors.push(`Woreda "${w.name || w.id}" references missing zone_id=${w.zone_id}.`);
+      break;
+    }
+  }
+
+  for (const c of campaigns) {
+    if (!Number.isFinite(Number(c.id)) || !c.code || c.campaign_year == null || c.round_number == null) {
+      errors.push('Invalid campaign record in "campaigns" dataset.');
+      break;
+    }
+  }
+
+  if (adminStructures && adminUnits) {
+    const structIds = new Set(adminStructures.map((s) => Number(s.id)).filter((n) => Number.isFinite(n) && n > 0));
+    const unitIds = new Set<number>();
+    for (const u of adminUnits) {
+      const uid = Number(u.id);
+      if (!structIds.has(Number(u.structure_id))) {
+        errors.push(`administrative_structure_units row references missing structure_id=${u.structure_id}.`);
+        break;
+      }
+      if (Number.isFinite(uid) && uid > 0) unitIds.add(uid);
+    }
+    if (adminMappings) {
+      for (const m of adminMappings) {
+        if (!unitIds.has(Number(m.new_unit_id))) {
+          errors.push(`administrative_unit_mappings row references missing new_unit_id=${m.new_unit_id}.`);
+          break;
+        }
+        if (m.old_woreda_id != null && !woredaIds.has(Number(m.old_woreda_id))) {
+          errors.push(`administrative_unit_mappings row references missing old_woreda_id=${m.old_woreda_id}.`);
+          break;
+        }
+      }
+    }
   }
 
   if (!Array.isArray(record.administrative_structure_units)) {
@@ -250,6 +506,14 @@ export function validateBackupPayload(
     errors,
     warnings,
     metadata: meta,
+    checksumMatch: checksumVerified !== false,
+    checksumVerified,
+    dialect: db.dialect,
+    sourceDialect,
+    schemaVersion: sourceSchemaVersion,
+    currentSchemaVersion: CURRENT_SCHEMA_VERSION,
+    appVersion: String(meta.appVersion || BACKUP_APP_VERSION),
+    missingRequiredTables,
     compatibility: {
       appMatch,
       dialectMatch,
@@ -281,12 +545,64 @@ export async function createSnapshotFile(
   const filePath = path.resolve(backupDir, path.basename(fileName));
 
   const snapshot = await buildCompleteSnapshotPayload(db, actorUsername, backupType);
-  const validation = validateBackupPayload(db, snapshot);
   const payloadText = JSON.stringify(snapshot, null, 2);
   fs.writeFileSync(filePath, payloadText, 'utf8');
   const checksum = crypto.createHash('sha256').update(payloadText).digest('hex');
   const sizeBytes = Buffer.byteLength(payloadText, 'utf8');
+
+  // Immediately read back and verify checksum + required datasets before recording as COMPLETED
+  let validation: BackupValidationReport;
+  try {
+    const writtenRaw = fs.readFileSync(filePath, 'utf8');
+    const diskChecksum = crypto.createHash('sha256').update(writtenRaw).digest('hex');
+    const diskParsed = JSON.parse(writtenRaw);
+    validation = validateBackupPayload(db, diskParsed, {
+      expectedChecksum: checksum,
+      actualChecksum: diskChecksum,
+    });
+  } catch (err) {
+    validation = {
+      ...validateBackupPayload(db, null),
+      errors: [err instanceof Error ? err.message : 'Failed to verify written backup file on disk.'],
+    };
+  }
+
   const now = new Date().toISOString();
+  if (!validation.valid) {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+    await db
+      .execute(
+        `INSERT INTO backup_records (
+          backup_type, file_name, checksum_sha256, size_bytes, status, db_dialect,
+          schema_version, app_version, validation_status, last_validated_at, validation_summary_json,
+          is_automatic, triggered_by, notes
+        ) VALUES ($1, $2, $3, $4, 'FAILED', $5, $6, $7, 'FAILED', $8, $9, $10, $11, $12)`,
+        [
+          backupType,
+          path.basename(fileName),
+          checksum,
+          sizeBytes,
+          db.dialect,
+          CURRENT_SCHEMA_VERSION,
+          BACKUP_APP_VERSION,
+          now,
+          JSON.stringify({
+            totalRows: validation.totalRows,
+            tablesCount: Object.keys(validation.tableCounts).length,
+            errors: validation.errors,
+            warnings: validation.warnings,
+          }),
+          isAutomatic ? 1 : 0,
+          actorId,
+          `Backup validation failed: ${validation.errors.join(' ')}`,
+        ]
+      )
+      .catch(() => undefined);
+
+    throw new Error(`Backup archive failed integrity verification: ${validation.errors.join(' ')}`);
+  }
 
   // Optional binary physical SQLite safety snapshot when creating pre-restore safety snapshots
   let sqliteCopyName: string | null = null;
@@ -313,7 +629,7 @@ export async function createSnapshotFile(
       db.dialect,
       CURRENT_SCHEMA_VERSION,
       BACKUP_APP_VERSION,
-      validation.valid ? 'VALIDATED' : 'WARNINGS',
+      validation.warnings.length > 0 ? 'WARNINGS' : 'VALIDATED',
       now,
       JSON.stringify({
         totalRows: validation.totalRows,
@@ -332,6 +648,9 @@ export async function createSnapshotFile(
 
 // Strict FK-safe delete order (child -> parent)
 const RESTORE_DELETE_ORDER = [
+  'audit_logs',
+  'email_delivery_logs',
+  'notifications',
   'administrative_unit_mappings',
   'administrative_import_history',
   'administrative_structure_units',
@@ -372,11 +691,10 @@ const RESTORE_DELETE_ORDER = [
   'smtp_configurations',
   'email_templates',
   'email_notification_settings',
-  'notifications',
   'system_settings',
 ];
 
-// Strict FK-safe insert order (parent -> child)
+// Strict FK-safe insert order (parent -> child) after RBAC & users are restored
 const RESTORE_INSERT_ORDER = [
   'system_settings',
   'email_notification_settings',
@@ -437,6 +755,7 @@ const USER_REF_COLUMNS = [
   'updated_by',
   'acknowledged_by',
   'resolved_by',
+  'triggered_by_user_id',
 ];
 
 const NOT_NULL_USER_REF_COLUMNS = new Set(['submitted_by', 'actor_id', 'requested_by', 'recipient_user_id']);
@@ -478,11 +797,11 @@ async function insertRowsSanitized(
       if (!bExists) row.pre_import_backup_id = null;
     }
 
-    const keys = Object.keys(row).filter((k) => /^[a-zA-Z0-9_]+$/.test(k));
+    const keys = Object.keys(row).filter((k) => /^[a-zA-Z0-9_]+$/.test(k) && row[k] !== undefined);
     if (keys.length === 0) continue;
     const colsSql = keys.join(', ');
     const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(', ');
-    const values = keys.map((k) => (row[k] === undefined ? null : row[k]));
+    const values = keys.map((k) => row[k]);
     await tx.execute(`INSERT INTO ${tableName} (${colsSql}) VALUES (${placeholders})`, values);
     inserted++;
   }
@@ -495,29 +814,119 @@ async function executeRestoreTransaction(
   actorId: number,
   options?: { simulateFailure?: boolean }
 ): Promise<{ tablesRestored: number; rowsRestored: number }> {
+  const normalized = normalizeSnapshotPayload(snapshot);
+  const src = normalized ? normalized.tables : snapshot;
   let tablesRestored = 0;
   let rowsRestored = 0;
 
   await db.transaction(async (tx) => {
-    // Capture currently preserved users' assignments in case snapshot lacks user_geographical_assignments
     const existingAssignments = await tx.query<Record<string, unknown>>(`SELECT * FROM user_geographical_assignments`);
+    const existingActorRow = await tx.queryOne<Record<string, unknown>>(`SELECT * FROM users WHERE id = $1`, [actorId]);
+    const activeSessions = await tx.query<Record<string, unknown>>(
+      `SELECT * FROM user_sessions WHERE revoked_at IS NULL`
+    );
 
+    // 1. Delete child and operational tables in strict FK order
     for (const tbl of RESTORE_DELETE_ORDER) {
-      if (Array.isArray(snapshot[tbl])) {
+      if (Array.isArray(src[tbl])) {
         await tx.execute(`DELETE FROM ${tbl}`);
-      } else if (tbl === 'user_geographical_assignments' && Array.isArray(snapshot.woredas)) {
+      } else if (tbl === 'user_geographical_assignments' && Array.isArray(src.woredas)) {
         await tx.execute(`DELETE FROM user_geographical_assignments`);
       }
     }
 
-    // Restore missing non-colliding users first so FK references in subsequent tables remain valid
-    const currentUsers = await tx.query<{ id: number; username: string; email: string }>(`SELECT id, username, email FROM users`);
-    const existingById = new Set(currentUsers.map((u) => Number(u.id)));
-    const existingByName = new Set(currentUsers.map((u) => u.username.toLowerCase()));
-    const existingByEmail = new Set(currentUsers.map((u) => u.email.toLowerCase()));
+    // 2. Restore complete RBAC (roles -> permissions -> role_permissions) & users while preserving session continuity
+    const hasFullRbacDataset =
+      Array.isArray(src.roles) &&
+      Array.isArray(src.permissions) &&
+      Array.isArray(src.role_permissions) &&
+      Array.isArray(src.users);
 
-    if (Array.isArray(snapshot.users)) {
-      for (const u of snapshot.users as Array<Record<string, unknown>>) {
+    if (hasFullRbacDataset) {
+      await tx.execute(`DELETE FROM users`);
+      await tx.execute(`DELETE FROM role_permissions`);
+      await tx.execute(`DELETE FROM permissions`);
+      await tx.execute(`DELETE FROM roles`);
+
+      const emptyUsersSet = new Set<number>();
+      rowsRestored += await insertRowsSanitized(
+        tx,
+        'roles',
+        src.roles as Array<Record<string, unknown>>,
+        emptyUsersSet,
+        actorId
+      );
+      tablesRestored++;
+
+      rowsRestored += await insertRowsSanitized(
+        tx,
+        'permissions',
+        src.permissions as Array<Record<string, unknown>>,
+        emptyUsersSet,
+        actorId
+      );
+      tablesRestored++;
+
+      rowsRestored += await insertRowsSanitized(
+        tx,
+        'role_permissions',
+        src.role_permissions as Array<Record<string, unknown>>,
+        emptyUsersSet,
+        actorId
+      );
+      tablesRestored++;
+
+      const snapshotUsers = (src.users as Array<Record<string, unknown>>).map((u) => ({
+        ...u,
+        invitation_status: u.invitation_status || 'ACTIVATED',
+      }));
+      rowsRestored += await insertRowsSanitized(tx, 'users', snapshotUsers, emptyUsersSet, actorId);
+      tablesRestored++;
+
+      // Guarantee executing actor still exists with an active SUPER_ADMIN role so current session isn't locked out
+      const restoredActor = await tx.queryOne<{ id: number }>(`SELECT id FROM users WHERE id = $1`, [actorId]);
+      if (!restoredActor && existingActorRow) {
+        const superRole = await tx.queryOne<{ id: number }>(`SELECT id FROM roles WHERE code = 'SUPER_ADMIN'`);
+        const emailExists = await tx.queryOne<{ id: number }>(`SELECT id FROM users WHERE LOWER(email) = LOWER($1)`, [
+          String(existingActorRow.email || ''),
+        ]);
+        const unameExists = await tx.queryOne<{ id: number }>(
+          `SELECT id FROM users WHERE LOWER(username) = LOWER($1)`,
+          [String(existingActorRow.username || '')]
+        );
+        if (superRole && !emailExists && !unameExists) {
+          await insertRowsSanitized(
+            tx,
+            'users',
+            [
+              {
+                ...existingActorRow,
+                role_id: superRole.id,
+                is_active: 1,
+                invitation_status: existingActorRow.invitation_status || 'ACTIVATED',
+              },
+            ],
+            emptyUsersSet,
+            actorId
+          );
+        }
+      }
+
+      const restoredUserIds = new Set((await tx.query<{ id: number }>(`SELECT id FROM users`)).map((u) => Number(u.id)));
+      for (const sess of activeSessions) {
+        if (restoredUserIds.has(Number(sess.user_id))) {
+          await insertRowsSanitized(tx, 'user_sessions', [sess], restoredUserIds, actorId);
+        }
+      }
+    } else if (Array.isArray(src.users)) {
+      const currentUsers = await tx.query<{ id: number; username: string; email: string }>(
+        `SELECT id, username, email FROM users`
+      );
+      const existingById = new Set(currentUsers.map((u) => Number(u.id)));
+      const existingByName = new Set(currentUsers.map((u) => u.username.toLowerCase()));
+      const existingByEmail = new Set(currentUsers.map((u) => u.email.toLowerCase()));
+
+      for (const u of src.users as Array<Record<string, unknown>>) {
         const uid = Number(u.id);
         const uname = String(u.username || '').toLowerCase();
         const uemail = String(u.email || '').toLowerCase();
@@ -533,27 +942,38 @@ async function executeRestoreTransaction(
         existingByEmail.add(uemail);
         rowsRestored++;
       }
+      tablesRestored++;
     }
 
     const validUserIds = new Set((await tx.query<{ id: number }>(`SELECT id FROM users`)).map((u) => Number(u.id)));
+    const effectiveFallbackActorId = validUserIds.has(actorId)
+      ? actorId
+      : (Array.from(validUserIds)[0] ?? actorId);
 
+    // 3. Insert core settings, geography, structures, campaigns, and operational datasets
     for (const tbl of RESTORE_INSERT_ORDER) {
-      const rows = snapshot[tbl];
+      const rows = src[tbl];
       if (Array.isArray(rows)) {
-        const count = await insertRowsSanitized(tx, tbl, rows as Array<Record<string, unknown>>, validUserIds, actorId);
+        const count = await insertRowsSanitized(
+          tx,
+          tbl,
+          rows as Array<Record<string, unknown>>,
+          validUserIds,
+          effectiveFallbackActorId
+        );
         tablesRestored++;
         rowsRestored += count;
       }
     }
 
-    // Restore geographical assignments for all valid users + preserved assignments whose geography still exists
+    // 4. Restore geographical assignments for all valid users + preserved assignments whose geography still exists
     const validRegionIds = new Set((await tx.query<{ id: number }>(`SELECT id FROM regions`)).map((r) => Number(r.id)));
     const validZoneIds = new Set((await tx.query<{ id: number }>(`SELECT id FROM zones`)).map((z) => Number(z.id)));
     const validWoredaIds = new Set((await tx.query<{ id: number }>(`SELECT id FROM woredas`)).map((w) => Number(w.id)));
     const validSettlementIds = new Set((await tx.query<{ id: number }>(`SELECT id FROM settlements`)).map((s) => Number(s.id)));
 
-    const assignSource = Array.isArray(snapshot.user_geographical_assignments)
-      ? (snapshot.user_geographical_assignments as Array<Record<string, unknown>>)
+    const assignSource = Array.isArray(src.user_geographical_assignments)
+      ? (src.user_geographical_assignments as Array<Record<string, unknown>>)
       : existingAssignments;
 
     const assignedUsersFromSource = new Set<number>();
@@ -564,9 +984,12 @@ async function executeRestoreTransaction(
       if (ga.zone_id != null && !validZoneIds.has(Number(ga.zone_id))) continue;
       if (ga.woreda_id != null && !validWoredaIds.has(Number(ga.woreda_id))) continue;
       if (ga.settlement_id != null && !validSettlementIds.has(Number(ga.settlement_id))) continue;
-      await insertRowsSanitized(tx, 'user_geographical_assignments', [ga], validUserIds, actorId);
+      await insertRowsSanitized(tx, 'user_geographical_assignments', [ga], validUserIds, effectiveFallbackActorId);
       assignedUsersFromSource.add(uid);
       rowsRestored++;
+    }
+    if (Array.isArray(src.user_geographical_assignments)) {
+      tablesRestored++;
     }
 
     // Ensure preserved active Super Admin always retains NATIONAL assignment if not already in assignSource
@@ -574,39 +997,42 @@ async function executeRestoreTransaction(
       const uid = Number(preserved.user_id);
       if (validUserIds.has(uid) && !assignedUsersFromSource.has(uid)) {
         if (preserved.scope_level === 'NATIONAL') {
-          await insertRowsSanitized(tx, 'user_geographical_assignments', [{ ...preserved, id: undefined }], validUserIds, actorId);
+          await insertRowsSanitized(
+            tx,
+            'user_geographical_assignments',
+            [{ ...preserved, id: undefined }],
+            validUserIds,
+            effectiveFallbackActorId
+          );
         }
       }
     }
 
-    if (Array.isArray(snapshot.user_invitations)) {
-      const filteredInv = (snapshot.user_invitations as Array<Record<string, unknown>>).filter((inv) =>
+    if (Array.isArray(src.user_invitations)) {
+      const filteredInv = (src.user_invitations as Array<Record<string, unknown>>).filter((inv) =>
         validUserIds.has(Number(inv.user_id))
       );
-      rowsRestored += await insertRowsSanitized(tx, 'user_invitations', filteredInv, validUserIds, actorId);
-      tablesRestored++;
-    }
-
-    if (Array.isArray(snapshot.branding_history)) {
       rowsRestored += await insertRowsSanitized(
         tx,
-        'branding_history',
-        snapshot.branding_history as Array<Record<string, unknown>>,
+        'user_invitations',
+        filteredInv,
         validUserIds,
-        actorId
+        effectiveFallbackActorId
       );
       tablesRestored++;
     }
 
-    if (Array.isArray(snapshot.notifications)) {
-      rowsRestored += await insertRowsSanitized(
-        tx,
-        'notifications',
-        snapshot.notifications as Array<Record<string, unknown>>,
-        validUserIds,
-        actorId
-      );
-      tablesRestored++;
+    for (const postTbl of ['branding_history', 'notifications', 'audit_logs', 'email_delivery_logs'] as const) {
+      if (Array.isArray(src[postTbl])) {
+        rowsRestored += await insertRowsSanitized(
+          tx,
+          postTbl,
+          src[postTbl] as Array<Record<string, unknown>>,
+          validUserIds,
+          effectiveFallbackActorId
+        );
+        tablesRestored++;
+      }
     }
 
     if (options?.simulateFailure) {
@@ -616,14 +1042,19 @@ async function executeRestoreTransaction(
     if (tx.dialect === 'postgres') {
       const seqTables = [
         ...RESTORE_INSERT_ORDER,
+        'roles',
+        'permissions',
         'users',
+        'user_sessions',
         'user_geographical_assignments',
         'user_invitations',
         'branding_history',
         'notifications',
+        'audit_logs',
+        'email_delivery_logs',
       ];
       for (const tbl of seqTables) {
-        if (['system_settings', 'email_notification_settings', 'email_templates', 'schema_migrations'].includes(tbl)) continue;
+        if (['system_settings', 'email_notification_settings', 'email_templates', 'schema_migrations', 'role_permissions'].includes(tbl)) continue;
         await tx
           .execute(`SELECT setval(pg_get_serial_sequence('${tbl}', 'id'), COALESCE((SELECT MAX(id) FROM ${tbl}), 1), true)`)
           .catch(() => undefined);
@@ -650,13 +1081,21 @@ export async function verifyDatabaseIntegrity(db: DbClient): Promise<{ ok: boole
 
   const regionsCnt = await db.queryOne<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM regions`);
   const rolesCnt = await db.queryOne<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM roles`);
+  const permsCnt = await db.queryOne<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM permissions`);
+  const rolePermsCnt = await db.queryOne<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM role_permissions`);
   const superAdminCnt = await db.queryOne<{ cnt: number }>(
     `SELECT COUNT(*) AS cnt FROM users u JOIN roles r ON r.id = u.role_id WHERE r.code = 'SUPER_ADMIN' AND u.is_active = 1`
+  );
+  const orphanUsersCnt = await db.queryOne<{ cnt: number }>(
+    `SELECT COUNT(*) AS cnt FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE r.id IS NULL`
   );
 
   if (Number(regionsCnt?.cnt || 0) === 0) details.push('Post-restore check failed: regions table is empty.');
   if (Number(rolesCnt?.cnt || 0) === 0) details.push('Post-restore check failed: roles table is empty.');
+  if (Number(permsCnt?.cnt || 0) === 0) details.push('Post-restore check failed: permissions table is empty.');
+  if (Number(rolePermsCnt?.cnt || 0) === 0) details.push('Post-restore check failed: role_permissions table is empty.');
   if (Number(superAdminCnt?.cnt || 0) === 0) details.push('Post-restore check failed: no active SUPER_ADMIN user exists.');
+  if (Number(orphanUsersCnt?.cnt || 0) > 0) details.push('Post-restore check failed: orphaned user role references detected.');
 
   return { ok: details.length === 0, details };
 }
@@ -678,7 +1117,7 @@ export async function restoreSnapshotSafely(
   validation: BackupValidationReport;
   integrityCheckOk: boolean;
 }> {
-  // Step 4: Validate backup archive & schema/dialect compatibility before modifying DB
+  // Step 1: Validate backup archive & schema/dialect/FK compatibility before modifying DB
   const validation = validateBackupPayload(db, snapshot, {
     expectedChecksum: options.expectedChecksum,
     actualChecksum: options.actualChecksum,
@@ -687,7 +1126,7 @@ export async function restoreSnapshotSafely(
     throw new Error(`Backup validation failed: ${validation.errors.join(' ')}`);
   }
 
-  // Step 3: Create automatic pre-restore safety backup
+  // Step 2: Create automatic pre-restore safety backup
   const preBackup = await createSnapshotFile(
     db,
     options.actorId,
@@ -697,12 +1136,12 @@ export async function restoreSnapshotSafely(
   );
 
   try {
-    // Step 5: Transactional restore
+    // Step 3: Transactional restore
     const outcome = await executeRestoreTransaction(db, snapshot, options.actorId, {
       simulateFailure: options.simulateFailure,
     });
 
-    // Step 6: Post-restore integrity & constraint verification
+    // Step 4: Post-restore integrity & constraint verification
     const integrity = await verifyDatabaseIntegrity(db);
     if (!integrity.ok) {
       throw new Error(`Post-restore integrity verification failed: ${integrity.details.join(' ')}`);
@@ -720,7 +1159,7 @@ export async function restoreSnapshotSafely(
     let rollbackSucceeded = false;
     let rollbackError: string | null = null;
 
-    // Step 7: Automatic rollback / recovery from pre-restore safety snapshot
+    // Step 5: Automatic rollback / recovery from pre-restore safety snapshot
     try {
       await executeRestoreTransaction(db, preBackup.snapshot, options.actorId);
       const postRollbackCheck = await verifyDatabaseIntegrity(db);

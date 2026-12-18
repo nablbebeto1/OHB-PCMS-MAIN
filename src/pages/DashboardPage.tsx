@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Layers, Monitor, Network } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiRequest, ApiError, downloadProtectedFile } from '../lib/api.ts';
@@ -25,6 +25,8 @@ interface StructureMeta {
   code: 'OLD' | 'NEW';
   structureCode: 'OLD_OROMIA' | 'NEW_OROMIA';
   name: string;
+  version?: string;
+  sourceChecksum?: string | null;
   totalUnits: number;
   zonesCount: number;
   administrationsCount: number;
@@ -204,19 +206,30 @@ interface AnnualOverviewPayload {
 
 export function DashboardPage({
   campaign,
+  rounds = [],
+  onSelectCampaign,
   regions,
   zones,
   woredas,
   onOpenCommandRoom,
 }: {
   campaign: Campaign | null;
+  rounds?: Campaign[];
+  onSelectCampaign?: (campaignId: number) => void;
   regions: RegionItem[];
   zones: ZoneItem[];
   woredas: WoredaItem[];
   onOpenCommandRoom?: () => void;
 }) {
   const { t, hasPermission } = useAuth();
-  const [structureType, setStructureType] = useState<'OLD' | 'NEW'>('OLD');
+  const [structureType, setStructureType] = useState<'OLD' | 'NEW'>(() => {
+    try {
+      return localStorage.getItem('ohb_admin_structure_perspective') === 'NEW' ? 'NEW' : 'OLD';
+    } catch {
+      return 'OLD';
+    }
+  });
+  const structureUserInteractedRef = useRef(false);
   const [viewMode, setViewMode] = useState<'round' | 'annual'>('round');
   const [regionId, setRegionId] = useState<string>('');
   const [zoneId, setZoneId] = useState<string>('');
@@ -241,10 +254,60 @@ export function DashboardPage({
         if (active) setNewHierarchyUnits(res.units || []);
       })
       .catch(() => undefined);
+
+    apiRequest<{ perspective: 'OLD' | 'NEW'; updatedAt?: string | null }>('/admin-structures/perspective')
+      .then((res) => {
+        if (!active || structureUserInteractedRef.current) return;
+        const srv = res.perspective === 'NEW' ? 'NEW' : 'OLD';
+        let localTs = 0;
+        let hasLocal = false;
+        try {
+          hasLocal = Boolean(localStorage.getItem('ohb_admin_structure_perspective'));
+          localTs = Number(localStorage.getItem('ohb_admin_structure_perspective_ts') || '0');
+        } catch {
+          hasLocal = false;
+        }
+        const srvTs = res.updatedAt ? Date.parse(res.updatedAt) : 0;
+        if (!hasLocal || (srvTs && srvTs > localTs)) {
+          setStructureType(srv);
+          try {
+            localStorage.setItem('ohb_admin_structure_perspective', srv);
+            if (srvTs) localStorage.setItem('ohb_admin_structure_perspective_ts', String(srvTs));
+          } catch {
+            // ignore storage errors
+          }
+        }
+      })
+      .catch(() => undefined);
+
     return () => {
       active = false;
     };
   }, []);
+
+  function handlePerspectiveChange(next: 'OLD' | 'NEW') {
+    structureUserInteractedRef.current = true;
+    setStructureType(next);
+    if (next === 'NEW') {
+      setRegionId('');
+      setZoneId('');
+      setWoredaId('');
+    } else {
+      setZoneTownCity('');
+      setAdministration('');
+      setNewUnitId('');
+    }
+    try {
+      localStorage.setItem('ohb_admin_structure_perspective', next);
+      localStorage.setItem('ohb_admin_structure_perspective_ts', String(Date.now()));
+    } catch {
+      // ignore storage errors
+    }
+    apiRequest('/admin-structures/perspective', {
+      method: 'PUT',
+      body: JSON.stringify({ perspective: next }),
+    }).catch(() => undefined);
+  }
 
   const filteredZones = useMemo(
     () => (regionId ? zones.filter((z) => String(z.region_id) === regionId) : zones),
@@ -395,40 +458,67 @@ export function DashboardPage({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-bold text-[#485EA9]">{t('dashboard')}</h2>
-          <p className="text-xs text-slate-600 mt-0.5">
+          <p className="text-xs text-slate-600 mt-0.5 flex flex-wrap items-center gap-1.5">
             {viewMode === 'annual' ? (
-              <>
+              <span>
                 <strong className="text-slate-900">{campaign.campaign_year} Combined Annual Overview</strong> · Round 1 + Round 2 Aggregate Performance
-              </>
+              </span>
             ) : (
-              <>
+              <span>
                 <strong className="text-slate-900">{campaign.campaign_year} · {campaign.round_label || `Round ${campaign.round_number}`}</strong> · {campaign.name}
                 {data && (
                   <>
                     {' '}· Current Day: {data.campaignMeta.currentDayLabel} ({data.campaignMeta.currentReportingDate})
                   </>
                 )}
-              </>
+              </span>
+            )}
+            {loading && (data || annualData) && (
+              <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#3A99CF]/15 text-[#485EA9] text-[11px] font-bold">
+                Updating view…
+              </span>
             )}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex border border-slate-300 rounded overflow-hidden bg-white text-xs">
+          <div
+            role="group"
+            aria-label="Dashboard campaign round and overview switcher"
+            className="inline-flex flex-wrap border border-slate-300 rounded overflow-hidden bg-white text-xs"
+          >
+            {(rounds.length > 0 ? rounds : [campaign]).map((r) => {
+              const isRoundSelected = viewMode === 'round' && Number(r.id) === Number(campaign.id);
+              const inactive = r.round_is_active === false;
+              return (
+                <button
+                  key={r.id}
+                  type="button"
+                  aria-pressed={isRoundSelected}
+                  onClick={() => {
+                    setViewMode('round');
+                    setCampaignDayId('');
+                    if (onSelectCampaign && Number(r.id) !== Number(campaign.id)) {
+                      onSelectCampaign(Number(r.id));
+                    }
+                  }}
+                  className={`px-3 py-1.5 font-bold transition-colors border-r border-slate-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3A99CF] focus-visible:ring-inset ${
+                    isRoundSelected
+                      ? 'bg-[#485EA9] text-white shadow-inner'
+                      : 'text-slate-700 hover:bg-[#F5F7FA] hover:text-[#485EA9]'
+                  }`}
+                >
+                  <span>{r.round_label || `Round ${r.round_number}`}</span>
+                  {inactive && <span className="ml-1 text-[10px] opacity-80">(Inactive)</span>}
+                </button>
+              );
+            })}
             <button
               type="button"
-              onClick={() => setViewMode('round')}
-              className={`px-3 py-1.5 font-bold transition-colors ${
-                viewMode === 'round' ? 'bg-[#485EA9] text-white' : 'text-slate-700 hover:bg-[#F5F7FA]'
-              }`}
-            >
-              {campaign.round_label || `Round ${campaign.round_number}`}
-            </button>
-            <button
-              type="button"
+              aria-pressed={viewMode === 'annual'}
               onClick={() => setViewMode('annual')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-bold transition-colors ${
-                viewMode === 'annual' ? 'bg-[#3A99CF] text-white' : 'text-slate-700 hover:bg-[#F5F7FA]'
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-bold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3A99CF] focus-visible:ring-inset ${
+                viewMode === 'annual' ? 'bg-[#3A99CF] text-white shadow-inner' : 'text-slate-700 hover:bg-[#F5F7FA] hover:text-[#485EA9]'
               }`}
             >
               <Layers className="h-3.5 w-3.5" />
@@ -494,16 +584,16 @@ export function DashboardPage({
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex border border-slate-300 rounded overflow-hidden bg-white">
+          <div
+            role="group"
+            aria-label="Administrative structure perspective switcher"
+            className="inline-flex border border-slate-300 rounded overflow-hidden bg-white"
+          >
             <button
               type="button"
-              onClick={() => {
-                setStructureType('NEW');
-                setRegionId('');
-                setZoneId('');
-                setWoredaId('');
-              }}
-              className={`px-3 py-1.5 font-bold transition-colors ${
+              aria-pressed={structureType === 'NEW'}
+              onClick={() => handlePerspectiveChange('NEW')}
+              className={`px-3 py-1.5 font-bold transition-colors cursor-pointer ${
                 structureType === 'NEW' ? 'bg-[#3A99CF] text-white' : 'text-slate-700 hover:bg-[#F5F7FA]'
               }`}
             >
@@ -511,13 +601,9 @@ export function DashboardPage({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setStructureType('OLD');
-                setZoneTownCity('');
-                setAdministration('');
-                setNewUnitId('');
-              }}
-              className={`px-3 py-1.5 font-bold transition-colors ${
+              aria-pressed={structureType === 'OLD'}
+              onClick={() => handlePerspectiveChange('OLD')}
+              className={`px-3 py-1.5 font-bold transition-colors cursor-pointer ${
                 structureType === 'OLD' ? 'bg-[#485EA9] text-white' : 'text-slate-700 hover:bg-[#F5F7FA]'
               }`}
             >
@@ -527,9 +613,14 @@ export function DashboardPage({
           {(viewMode === 'annual' ? annualData?.structureMeta : data?.structureMeta) && (() => {
             const metaInfo = (viewMode === 'annual' ? annualData?.structureMeta : data?.structureMeta)!;
             return (
-              <span className="px-2.5 py-1 rounded bg-[#F5F7FA] border border-slate-200 font-mono text-[11px] text-slate-700 tabular-nums">
+              <span
+                className="px-2.5 py-1 rounded bg-[#F5F7FA] border border-slate-200 font-mono text-[11px] text-slate-700 tabular-nums"
+                title={metaInfo.sourceChecksum ? `Checksum SHA-256: ${metaInfo.sourceChecksum}` : undefined}
+              >
+                {metaInfo.version ? `${metaInfo.version} · ` : ''}
                 {metaInfo.zonesCount} Groupings · {metaInfo.totalUnits} Units
                 {metaInfo.code === 'NEW' ? ` · ${metaInfo.mappedUnitsCount} Mapped` : ''}
+                {metaInfo.sourceChecksum ? ` · #${metaInfo.sourceChecksum.slice(0, 8)}` : ''}
               </span>
             );
           })()}

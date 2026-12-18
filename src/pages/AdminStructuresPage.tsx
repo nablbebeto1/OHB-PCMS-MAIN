@@ -21,6 +21,8 @@ interface AdminStructureMeta {
   shortCode: 'NEW' | 'OLD';
   name: string;
   description: string | null;
+  version?: string;
+  sourceChecksum?: string | null;
   isSystemPreserved: boolean;
   isActive: boolean;
   updatedAt: string;
@@ -93,12 +95,13 @@ interface ImportHistoryRow {
   id: number;
   structure_code: string;
   structure_name: string;
-  source_file_name: string;
-  source_checksum_sha256: string;
+  file_name: string;
+  file_checksum_sha256: string;
   total_rows: number;
   valid_rows: number;
   error_rows: number;
   duplicate_rows: number;
+  imported_rows: number;
   status: string;
   validation_summary_json: string;
   imported_by_name: string;
@@ -113,14 +116,15 @@ interface CsvValidationSummary {
   validRows: number;
   errorRows: number;
   duplicateRows: number;
-  zonesCount: number;
-  administrationsCount: number;
-  distinctWoredaNamesCount: number;
+  uniqueZonesCount: number;
+  uniqueAdministrationsCount: number;
+  uniqueAdminFullNamesCount: number;
+  uniqueWoredasCount: number;
   duplicateWoredaNamesAcrossGroupings: Array<{
-    woreda: string;
-    groupings: string[];
+    woredaName: string;
+    occurrences: Array<{ rowNumber: number; zoneTownCity: string; administration: string; administrationFullName: string }>;
   }>;
-  errors: string[];
+  errors: Array<{ rowNumber: number; reason: string; raw?: string }>;
 }
 
 export function AdminStructuresPage() {
@@ -329,7 +333,7 @@ export function AdminStructuresPage() {
       setValidationReport(data.validation);
       setMessage(
         data.validation.ok
-          ? `CSV validated cleanly (${data.validation.validRows} rows, ${data.validation.zonesCount} Zone/Town/City, ${data.validation.administrationsCount} Administrations).`
+          ? `CSV validated cleanly (${data.validation.validRows} rows, ${data.validation.uniqueZonesCount} Zone/Town/City, ${data.validation.uniqueAdministrationsCount} Administrations).`
           : `CSV validation detected ${data.validation.errorRows} error(s).`
       );
     } catch (err) {
@@ -406,9 +410,12 @@ export function AdminStructuresPage() {
       {/* Top Comparison Summary Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-4 border-t-4 border-t-[#3A99CF] space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-[#485EA9]">{newMeta?.name || 'New Oromia Administrative Structure'}</h3>
-            <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-[#3A99CF]/15 text-[#485EA9]">ALIGNED 2026</span>
+            <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-[#3A99CF]/15 text-[#485EA9] tabular-nums">
+              {newMeta?.version || '2026.1'}
+              {newMeta?.sourceChecksum ? ` · #${newMeta.sourceChecksum.slice(0, 8)}` : ''}
+            </span>
           </div>
           <p className="text-xs text-slate-600">{newMeta?.description}</p>
           <div className="grid grid-cols-4 gap-2 pt-1 text-xs tabular-nums">
@@ -434,10 +441,11 @@ export function AdminStructuresPage() {
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-4 border-t-4 border-t-[#485EA9] space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-slate-900">{oldMeta?.name || 'Old Oromia Administrative Structure'}</h3>
-            <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700">
-              System Preserved · Historical Link
+            <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700 tabular-nums">
+              {oldMeta?.version || 'OLD'} · Preserved
+              {oldMeta?.sourceChecksum ? ` · #${oldMeta.sourceChecksum.slice(0, 8)}` : ''}
             </span>
           </div>
           <p className="text-xs text-slate-600">{oldMeta?.description}</p>
@@ -921,21 +929,21 @@ export function AdminStructuresPage() {
                       <div>Total Rows: <strong>{validationReport.totalRows}</strong></div>
                       <div>Valid Rows: <strong className="text-[#3A99CF]">{validationReport.validRows}</strong></div>
                       <div>Error Rows: <strong className="text-[#D29441]">{validationReport.errorRows}</strong></div>
-                      <div>Zone/Town/City: <strong>{validationReport.zonesCount}</strong></div>
-                      <div>Administrations: <strong>{validationReport.administrationsCount}</strong></div>
+                      <div>Zone/Town/City: <strong>{validationReport.uniqueZonesCount}</strong></div>
+                      <div>Administrations: <strong>{validationReport.uniqueAdministrationsCount}</strong></div>
                     </div>
                     {validationReport.duplicateWoredaNamesAcrossGroupings.length > 0 && (
                       <div className="text-[11px] text-slate-600">
                         Cross-grouping duplicate Woreda names preserved:{' '}
                         {validationReport.duplicateWoredaNamesAcrossGroupings
-                          .map((d) => `${d.woreda} (${d.groupings.join(' & ')})`)
+                          .map((d) => `${d.woredaName} (${d.occurrences.map((o) => `${o.zoneTownCity} / ${o.administration}`).join(' & ')})`)
                           .join('; ')}
                       </div>
                     )}
                     {validationReport.errors.length > 0 && (
                       <ul className="list-disc pl-4 text-[#D29441] font-medium space-y-0.5">
                         {validationReport.errors.slice(0, 10).map((e, i) => (
-                          <li key={i}>{e}</li>
+                          <li key={i}>Row {e.rowNumber}: {e.reason}</li>
                         ))}
                       </ul>
                     )}
@@ -971,12 +979,17 @@ export function AdminStructuresPage() {
                           <tr key={h.id} className="hover:bg-slate-50">
                             <td className="py-2 px-3 text-slate-600">{new Date(h.created_at).toLocaleString()}</td>
                             <td className="py-2 px-3 font-medium text-[#485EA9]">{h.structure_code}</td>
-                            <td className="py-2 px-3 font-mono text-slate-800">{h.source_file_name}</td>
+                            <td className="py-2 px-3 font-mono text-slate-800">
+                              <div>{h.file_name}</div>
+                              {h.file_checksum_sha256 && (
+                                <div className="text-[10px] text-slate-400">#{h.file_checksum_sha256.slice(0, 12)}</div>
+                              )}
+                            </td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums">{h.total_rows}</td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums text-[#3A99CF] font-bold">{h.valid_rows}</td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums text-[#D29441]">{h.error_rows}</td>
                             <td className="py-2 px-3 font-bold">
-                              <span className={h.status === 'IMPORTED' ? 'text-[#3A99CF]' : 'text-[#D29441]'}>{h.status}</span>
+                              <span className={h.status === 'COMPLETED' ? 'text-[#3A99CF]' : 'text-[#D29441]'}>{h.status}</span>
                             </td>
                             <td className="py-2 px-3 text-slate-700">{h.imported_by_name}</td>
                           </tr>

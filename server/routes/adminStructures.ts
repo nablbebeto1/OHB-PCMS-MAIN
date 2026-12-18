@@ -7,13 +7,16 @@ import {
   createAuthMiddleware,
   isNationalOrSuper,
   recordAuditLog,
+  requirePermission,
   requireSuperAdmin,
 } from '../middleware/auth.ts';
 import {
+  getAdminStructurePerspective,
   importNewStructureFromCsv,
   NEW_OROMIA_CSV_FILENAME,
   parseAndValidateAdminStructureCsv,
   resolveBundledNewStructureCsvPath,
+  setAdminStructurePerspective,
 } from '../services/adminStructureService.ts';
 
 const csvUpload = multer({
@@ -40,6 +43,31 @@ export function createAdminStructuresRouter(db: DbClient) {
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
 
+  // 0. Get & persist active Administrative Structure perspective (OLD vs NEW)
+  router.get('/perspective', async (_req: Request, res: Response) => {
+    const state = await getAdminStructurePerspective(db);
+    res.json(state);
+  });
+
+  router.put('/perspective', requirePermission('campaign:manage'), async (req: Request, res: Response) => {
+    const actor = req.authUser!;
+    const raw = String(req.body?.perspective || '').trim().toUpperCase();
+    if (raw !== 'OLD' && raw !== 'NEW') {
+      res.status(400).json({ detail: 'perspective must be either "OLD" or "NEW".' });
+      return;
+    }
+    const saved = await setAdminStructurePerspective(db, raw, actor.id);
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: 'ADMIN_STRUCTURE_PERSPECTIVE_UPDATED',
+      entityType: 'system_settings',
+      afterState: saved,
+      req,
+    });
+    res.json({ ok: true, ...saved });
+  });
+
   // 1. Overview of New & Old Oromia Administrative Structures
   router.get('/', async (_req: Request, res: Response) => {
     const structures = await db.query<{
@@ -47,6 +75,8 @@ export function createAdminStructuresRouter(db: DbClient) {
       code: string;
       name: string;
       description: string | null;
+      version?: string | null;
+      source_checksum?: string | null;
       is_system_preserved: number;
       is_active: number;
       updated_at: string;
@@ -88,11 +118,13 @@ export function createAdminStructuresRouter(db: DbClient) {
       }
 
       enriched.push({
-        id: st.id,
+        id: Number(st.id),
         code: st.code,
         shortCode: st.code === 'NEW_OROMIA' ? 'NEW' : 'OLD',
         name: st.name,
         description: st.description,
+        version: st.version || (st.code === 'NEW_OROMIA' ? '2026.1' : 'OLD'),
+        sourceChecksum: st.source_checksum || null,
         isSystemPreserved: Boolean(st.is_system_preserved),
         isActive: Boolean(st.is_active),
         updatedAt: st.updated_at,

@@ -126,19 +126,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(res.user);
   }, []);
 
+  const userPermissions = user?.permissions;
+  const userRoleCode = user?.roleCode;
+  const userVisibleSettings = user?.visibleSettings;
+
   const hasPermission = useCallback(
-    (perm: string) => Boolean(user?.permissions.includes(perm)),
-    [user]
+    (perm: string) => Boolean(userPermissions?.includes(perm)),
+    [userPermissions]
   );
 
   const canViewSetting = useCallback(
     (sectionKey: string) => {
-      if (!user) return false;
-      if (user.roleCode === 'SUPER_ADMIN') return true;
-      if (!user.visibleSettings) return true;
-      return user.visibleSettings.includes(sectionKey);
+      if (!userRoleCode) return false;
+      if (userRoleCode === 'SUPER_ADMIN') return true;
+      if (!userVisibleSettings) return true;
+      return userVisibleSettings.includes(sectionKey);
     },
-    [user]
+    [userRoleCode, userVisibleSettings]
   );
 
   return (

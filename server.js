@@ -753,6 +753,8 @@ CREATE TABLE IF NOT EXISTS administrative_structures (
   code TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   description TEXT,
+  version TEXT NOT NULL DEFAULT '1.0',
+  source_checksum TEXT,
   is_system_preserved INTEGER NOT NULL DEFAULT 0,
   is_active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -1078,7 +1080,9 @@ async function ensureSchema(db) {
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_status TEXT NOT NULL DEFAULT 'VALIDATED';
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS last_validated_at TEXT;
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_summary_json TEXT NOT NULL DEFAULT '{}';
-       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS is_automatic INTEGER NOT NULL DEFAULT 0;`
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS is_automatic INTEGER NOT NULL DEFAULT 0;
+       ALTER TABLE administrative_structures ADD COLUMN IF NOT EXISTS version TEXT NOT NULL DEFAULT '1.0';
+       ALTER TABLE administrative_structures ADD COLUMN IF NOT EXISTS source_checksum TEXT;`
     );
   } else {
     const ensureSqliteCol = async (table, col, ddlDef) => {
@@ -1098,6 +1102,8 @@ async function ensureSchema(db) {
     await ensureSqliteCol("backup_records", "last_validated_at", "last_validated_at TEXT");
     await ensureSqliteCol("backup_records", "validation_summary_json", "validation_summary_json TEXT NOT NULL DEFAULT '{}'");
     await ensureSqliteCol("backup_records", "is_automatic", "is_automatic INTEGER NOT NULL DEFAULT 0");
+    await ensureSqliteCol("administrative_structures", "version", "version TEXT NOT NULL DEFAULT '1.0'");
+    await ensureSqliteCol("administrative_structures", "source_checksum", "source_checksum TEXT");
   }
   for (const mig of SCHEMA_MIGRATIONS_LIST) {
     const exists = await db.queryOne(
@@ -2940,7 +2946,50 @@ function splitCsvLine(line) {
   return parts;
 }
 function resolveBundledNewStructureCsvPath() {
-  return path4.resolve(process.cwd(), "public", "assets", "aistudio", NEW_OROMIA_CSV_FILENAME);
+  const candidates = [
+    path4.resolve(process.cwd(), "public", "assets", "aistudio", NEW_OROMIA_CSV_FILENAME),
+    path4.resolve(process.cwd(), "dist", "assets", "aistudio", NEW_OROMIA_CSV_FILENAME)
+  ];
+  for (const candidate of candidates) {
+    if (fs4.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
+async function getAdminStructurePerspective(db) {
+  const row = await db.queryOne(
+    `SELECT value_json, updated_at FROM system_settings WHERE key = 'admin_structure_perspective'`
+  );
+  if (!row) return { perspective: "OLD", updatedAt: null };
+  try {
+    const parsed = JSON.parse(row.value_json);
+    return {
+      perspective: String(parsed?.perspective || "").toUpperCase() === "NEW" ? "NEW" : "OLD",
+      updatedAt: row.updated_at || null
+    };
+  } catch {
+    return { perspective: "OLD", updatedAt: row.updated_at || null };
+  }
+}
+async function setAdminStructurePerspective(db, perspective, actorId) {
+  const normalized = perspective === "NEW" ? "NEW" : "OLD";
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const payload = JSON.stringify({ perspective: normalized });
+  const existing = await db.queryOne(
+    `SELECT key FROM system_settings WHERE key = 'admin_structure_perspective'`
+  );
+  if (existing) {
+    await db.execute(
+      `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = 'admin_structure_perspective'`,
+      [payload, actorId, now]
+    );
+  } else {
+    await db.execute(
+      `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
+       VALUES ('admin_structure_perspective', $1, 'Active administrative structure perspective (OLD or NEW)', $2, $3)`,
+      [payload, actorId, now]
+    );
+  }
+  return { perspective: normalized, updatedAt: now };
 }
 function parseAndValidateAdminStructureCsv(rawText, fileName = NEW_OROMIA_CSV_FILENAME) {
   const cleanText = rawText.replace(/^\uFEFF/, "");
@@ -3066,75 +3115,108 @@ function parseAndValidateAdminStructureCsv(rawText, fileName = NEW_OROMIA_CSV_FI
 }
 async function ensureAdministrativeStructuresSeeded(db) {
   const now = (/* @__PURE__ */ new Date()).toISOString();
+  const perspectiveRow = await db.queryOne(
+    `SELECT key FROM system_settings WHERE key = 'admin_structure_perspective'`
+  );
+  if (!perspectiveRow) {
+    await db.execute(
+      `INSERT INTO system_settings (key, value_json, description, updated_at)
+       VALUES ('admin_structure_perspective', $1, 'Active administrative structure perspective (OLD or NEW)', $2)`,
+      [JSON.stringify({ perspective: "OLD" }), now]
+    );
+  }
+  const oldRows = await db.query(
+    `SELECT z.id AS zone_id, z.name AS zone_name, w.id AS woreda_id, w.name AS woreda_name, w.display_order
+     FROM woredas w
+     JOIN zones z ON z.id = w.zone_id
+     WHERE w.is_active = 1 AND z.is_active = 1
+     ORDER BY z.name, COALESCE(w.display_order, 9999), w.name`
+  );
+  const oldChecksum = crypto3.createHash("sha256").update(oldRows.map((r) => `${r.zone_id}|${r.zone_name}|${r.woreda_id}|${r.woreda_name}`).join("\n"), "utf8").digest("hex");
+  const oldVersion = `OLD-${oldRows.length}`;
   let oldStruct = await db.queryOne(
-    `SELECT id FROM administrative_structures WHERE code = 'OLD_OROMIA'`
+    `SELECT id, version, source_checksum FROM administrative_structures WHERE code = 'OLD_OROMIA'`
   );
   if (!oldStruct) {
     const id = await db.insertReturningId(
-      `INSERT INTO administrative_structures (code, name, description, is_system_preserved, is_active, created_at, updated_at)
-       VALUES ('OLD_OROMIA', 'Old Oromia Administrative Structure', 'Preserved historical Oromia Zones, Town/City Administrations, and Woredas linked to existing campaign records.', 1, 1, $1, $1)`,
-      [now]
+      `INSERT INTO administrative_structures (code, name, description, version, source_checksum, is_system_preserved, is_active, created_at, updated_at)
+       VALUES ('OLD_OROMIA', 'Old Oromia Administrative Structure', 'Preserved historical Oromia Zones, Town/City Administrations, and Woredas linked to existing campaign records.', $1, $2, 1, 1, $3, $3)`,
+      [oldVersion, oldChecksum, now]
     );
-    oldStruct = { id };
+    oldStruct = { id, version: oldVersion, source_checksum: oldChecksum };
+  } else if (oldStruct.version !== oldVersion || oldStruct.source_checksum !== oldChecksum) {
+    await db.execute(
+      `UPDATE administrative_structures SET version = $1, source_checksum = $2, updated_at = $3 WHERE id = $4`,
+      [oldVersion, oldChecksum, now, oldStruct.id]
+    );
   }
   const oldUnitCount = await db.queryOne(
     `SELECT COUNT(*) AS cnt FROM administrative_structure_units WHERE structure_id = $1`,
     [oldStruct.id]
   );
-  if (Number(oldUnitCount?.cnt || 0) === 0) {
-    const oldRows = await db.query(
-      `SELECT z.id AS zone_id, z.name AS zone_name, w.id AS woreda_id, w.name AS woreda_name, w.display_order
-       FROM woredas w
-       JOIN zones z ON z.id = w.zone_id
-       WHERE w.is_active = 1 AND z.is_active = 1
-       ORDER BY z.name, COALESCE(w.display_order, 9999), w.name`
-    );
-    if (oldRows.length > 0) {
-      await db.transaction(async (tx) => {
-        let order = 1;
-        for (const row of oldRows) {
-          await tx.execute(
-            `INSERT INTO administrative_structure_units (
-              structure_id, zone_town_city, administration, administration_full_name, woreda_name,
-              old_zone_id, old_woreda_id, display_order, is_active, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $9)`,
-            [
-              oldStruct.id,
-              row.zone_name,
-              row.zone_name,
-              row.zone_name,
-              row.woreda_name,
-              row.zone_id,
-              row.woreda_id,
-              row.display_order ?? order,
-              now
-            ]
-          );
-          order++;
-        }
-      });
-    }
+  if (Number(oldUnitCount?.cnt || 0) === 0 && oldRows.length > 0) {
+    await db.transaction(async (tx) => {
+      let order = 1;
+      for (const row of oldRows) {
+        await tx.execute(
+          `INSERT INTO administrative_structure_units (
+            structure_id, zone_town_city, administration, administration_full_name, woreda_name,
+            old_zone_id, old_woreda_id, display_order, is_active, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $9)`,
+          [
+            oldStruct.id,
+            row.zone_name,
+            row.zone_name,
+            row.zone_name,
+            row.woreda_name,
+            row.zone_id,
+            row.woreda_id,
+            row.display_order ?? order,
+            now
+          ]
+        );
+        order++;
+      }
+    });
   }
   let newStruct = await db.queryOne(
-    `SELECT id FROM administrative_structures WHERE code = 'NEW_OROMIA'`
+    `SELECT id, version, source_checksum FROM administrative_structures WHERE code = 'NEW_OROMIA'`
   );
   if (!newStruct) {
     const id = await db.insertReturningId(
-      `INSERT INTO administrative_structures (code, name, description, is_system_preserved, is_active, created_at, updated_at)
-       VALUES ('NEW_OROMIA', 'New Oromia Administrative Structure', 'Aligned 2026 Oromia administrative hierarchy (Zone / Town / City, Administration, Administration Full Name, and 276 Woreda records).', 0, 1, $1, $1)`,
+      `INSERT INTO administrative_structures (code, name, description, version, is_system_preserved, is_active, created_at, updated_at)
+       VALUES ('NEW_OROMIA', 'New Oromia Administrative Structure', 'Aligned 2026 Oromia administrative hierarchy (Zone / Town / City, Administration, Administration Full Name, and 276 Woreda records).', '2026.1', 0, 1, $1, $1)`,
       [now]
     );
-    newStruct = { id };
+    newStruct = { id, version: "2026.1", source_checksum: null };
   }
   const newUnitCount = await db.queryOne(
     `SELECT COUNT(*) AS cnt FROM administrative_structure_units WHERE structure_id = $1`,
     [newStruct.id]
   );
-  if (Number(newUnitCount?.cnt || 0) === 0) {
-    const csvPath = resolveBundledNewStructureCsvPath();
-    if (fs4.existsSync(csvPath)) {
-      const rawCsv = fs4.readFileSync(csvPath, "utf8");
-      await importNewStructureFromCsv(db, rawCsv, NEW_OROMIA_CSV_FILENAME, null);
+  const csvPath = resolveBundledNewStructureCsvPath();
+  if (fs4.existsSync(csvPath)) {
+    const rawCsv = fs4.readFileSync(csvPath, "utf8");
+    const report = parseAndValidateAdminStructureCsv(rawCsv, NEW_OROMIA_CSV_FILENAME);
+    if (report.ok) {
+      const latestCompletedImport = await db.queryOne(
+        `SELECT file_name, file_checksum_sha256, imported_rows
+         FROM administrative_import_history
+         WHERE structure_id = $1 AND status = 'COMPLETED'
+         ORDER BY created_at DESC, id DESC LIMIT 1`,
+        [newStruct.id]
+      );
+      const currentCount = Number(newUnitCount?.cnt || 0);
+      const isCustomImport = latestCompletedImport != null && latestCompletedImport.file_name !== NEW_OROMIA_CSV_FILENAME;
+      const needsBundledSync = currentCount === 0 || !latestCompletedImport || !isCustomImport && (latestCompletedImport.file_checksum_sha256 !== report.checksumSha256 || currentCount !== report.validRows);
+      if (needsBundledSync) {
+        await importNewStructureFromCsv(db, rawCsv, NEW_OROMIA_CSV_FILENAME, null);
+      } else if (!newStruct.source_checksum || !newStruct.version) {
+        await db.execute(
+          `UPDATE administrative_structures SET version = COALESCE(NULLIF(version, ''), '2026.1'), source_checksum = COALESCE(source_checksum, $1), updated_at = $2 WHERE id = $3`,
+          [latestCompletedImport.file_checksum_sha256, now, newStruct.id]
+        );
+      }
     }
   }
 }
@@ -3228,9 +3310,10 @@ async function importNewStructureFromCsv(db, rawCsv, fileName, actorUserId) {
         );
       }
     }
+    const versionLabel = fileName === NEW_OROMIA_CSV_FILENAME ? `2026.${rows.length}` : `CUSTOM-${rows.length}`;
     await tx.execute(
-      `UPDATE administrative_structures SET updated_at = $1 WHERE id = $2`,
-      [now, newStruct.id]
+      `UPDATE administrative_structures SET version = $1, source_checksum = $2, updated_at = $3 WHERE id = $4`,
+      [versionLabel, report.checksumSha256, now, newStruct.id]
     );
     importHistoryId = await tx.insertReturningId(
       `INSERT INTO administrative_import_history (
@@ -4742,18 +4825,33 @@ function createCampaignsRouter(db) {
     }
     const enrichedCampaigns = campaigns.map((c) => ({
       ...c,
+      id: Number(c.id),
+      campaign_year: Number(c.campaign_year),
       campaign_year_id: Number(c.campaign_year_id || c.joined_year_id || 0) || null,
+      round_number: Number(c.round_number),
       round_label: String(c.effective_round_label || `Round ${c.round_number}`),
       round_is_active: Boolean(c.round_is_active),
       year_is_active: Boolean(c.year_is_active ?? 1),
       year_is_default: Boolean(c.year_is_default),
+      nopv2_doses_per_vial: Number(c.nopv2_doses_per_vial || 50),
+      bopv_doses_per_vial: Number(c.bopv_doses_per_vial || 20),
+      total_days: Number(c.total_days || 6),
+      target_divisor_days: Number(c.target_divisor_days || 4),
+      wastage_alert_threshold_pct: Number(c.wastage_alert_threshold_pct ?? 15),
       vaccines_used: JSON.parse(String(c.vaccines_used_json || '["nOPV2","bOPV"]')),
       include_60_120m_in_total: Boolean(c.include_60_120m_in_total),
       include_lost_in_wastage: Boolean(c.include_lost_in_wastage),
-      days: daysMap.get(Number(c.id)) ?? []
+      days: (daysMap.get(Number(c.id)) ?? []).map((d) => ({
+        ...d,
+        id: Number(d.id),
+        campaign_id: Number(d.campaign_id),
+        day_number: Number(d.day_number),
+        is_locked: Boolean(d.is_locked)
+      }))
     }));
     const years = yearsRows.map((y) => ({
       ...y,
+      id: Number(y.id),
       year: Number(y.year),
       is_active: Boolean(y.is_active),
       is_default: Boolean(y.is_default),
@@ -4772,7 +4870,7 @@ function createCampaignsRouter(db) {
     }));
     const persistedActive = await getActiveCampaignPublicSummary(db);
     const defaultYear = years.find((y) => y.year === persistedActive.campaignYear) || years.find((y) => y.is_default) || years.find((y) => y.is_active) || years[0];
-    const defaultCampaign = persistedActive.campaignId && enrichedCampaigns.find((c) => Number(c.id) === persistedActive.campaignId) || enrichedCampaigns.find(
+    const defaultCampaign = persistedActive.campaignId && enrichedCampaigns.find((c) => Number(c.id) === Number(persistedActive.campaignId)) || enrichedCampaigns.find(
       (c) => Number(c.campaign_year) === Number(defaultYear?.year) && c.status === "ACTIVE" && Number(c.round_number) === 1
     ) || enrichedCampaigns.find((c) => Number(c.campaign_year) === Number(defaultYear?.year) && Number(c.round_number) === 1) || enrichedCampaigns[0] || null;
     res.json({
@@ -7728,6 +7826,9 @@ async function resolveStructureSelection(db, user, rawStructure, zoneTownCity, a
   const up = String(rawStructure || "OLD").trim().toUpperCase();
   const isNew = up === "NEW" || up === "NEW_OROMIA";
   if (!isNew) {
+    const oldStruct = await db.queryOne(
+      `SELECT version, source_checksum FROM administrative_structures WHERE code = 'OLD_OROMIA'`
+    );
     const oldCounts = await db.queryOne(
       `SELECT COUNT(*) AS total_units, COUNT(DISTINCT zone_id) AS zones_count FROM woredas WHERE is_active = 1`
     );
@@ -7739,6 +7840,8 @@ async function resolveStructureSelection(db, user, rawStructure, zoneTownCity, a
         code: "OLD",
         structureCode: "OLD_OROMIA",
         name: "Old Oromia Administrative Structure",
+        version: oldStruct?.version || `OLD-${Number(oldCounts?.total_units || 0)}`,
+        sourceChecksum: oldStruct?.source_checksum || null,
         totalUnits: Number(oldCounts?.total_units || 0),
         zonesCount: Number(oldCounts?.zones_count || 0),
         administrationsCount: Number(oldCounts?.zones_count || 0),
@@ -7748,7 +7851,7 @@ async function resolveStructureSelection(db, user, rawStructure, zoneTownCity, a
     };
   }
   const newStruct = await db.queryOne(
-    `SELECT id FROM administrative_structures WHERE code = 'NEW_OROMIA'`
+    `SELECT id, version, source_checksum FROM administrative_structures WHERE code = 'NEW_OROMIA'`
   );
   if (!newStruct) {
     return {
@@ -7759,6 +7862,8 @@ async function resolveStructureSelection(db, user, rawStructure, zoneTownCity, a
         code: "NEW",
         structureCode: "NEW_OROMIA",
         name: "New Oromia Administrative Structure",
+        version: "2026.1",
+        sourceChecksum: null,
         totalUnits: 0,
         zonesCount: 0,
         administrationsCount: 0,
@@ -7814,6 +7919,8 @@ async function resolveStructureSelection(db, user, rawStructure, zoneTownCity, a
       code: "NEW",
       structureCode: "NEW_OROMIA",
       name: "New Oromia Administrative Structure",
+      version: newStruct.version || "2026.1",
+      sourceChecksum: newStruct.source_checksum || null,
       totalUnits: units.length,
       zonesCount: new Set(units.map((u) => u.zone_town_city)).size,
       administrationsCount: new Set(units.map((u) => u.administration)).size,
@@ -8061,7 +8168,7 @@ function registerCommandCenterRoutes(router, db) {
     let zonePerformance = [];
     let newStructurePerformance = [];
     if (!structureCtx.isNew) {
-      zonePerformance = await db.query(
+      const rawZones = await db.query(
         `SELECT z.id AS zone_id, z.name AS zone_name, COUNT(DISTINCT w.id) AS woredas_count,
                 COALESCE(SUM(ct.total_planned_target), 0) AS planned_target,
                 COUNT(DISTINCT dr.id) AS reports_submitted,
@@ -8081,6 +8188,16 @@ function registerCommandCenterRoutes(router, db) {
          ORDER BY z.name`,
         [campaignId, ...filter.params]
       );
+      zonePerformance = rawZones.map((zr) => ({
+        zone_id: Number(zr.zone_id),
+        zone_name: String(zr.zone_name),
+        woredas_count: Number(zr.woredas_count || 0),
+        planned_target: Number(zr.planned_target || 0),
+        reports_submitted: Number(zr.reports_submitted || 0),
+        approved_reports: Number(zr.approved_reports || 0),
+        vaccinated_0_59m: Number(zr.vaccinated_0_59m || 0),
+        vaccinated_60_120m: Number(zr.vaccinated_60_120m || 0)
+      }));
     } else {
       const adminGroups = /* @__PURE__ */ new Map();
       for (const u of structureCtx.units) {
@@ -9702,9 +9819,21 @@ var REQUIRED_CORE_TABLES = [
   "woredas",
   "roles",
   "permissions",
+  "role_permissions",
+  "users",
+  "user_geographical_assignments",
   "campaigns",
   "system_settings"
 ];
+var NON_EMPTY_CORE_TABLES = /* @__PURE__ */ new Set([
+  "regions",
+  "zones",
+  "woredas",
+  "roles",
+  "permissions",
+  "role_permissions",
+  "users"
+]);
 var SNAPSHOT_TABLES = [
   { name: "schema_migrations", orderBy: "version" },
   { name: "regions", orderBy: "id" },
@@ -9763,6 +9892,58 @@ var DEFAULT_SCHEDULE_CONFIG = {
   lastRunAt: null,
   nextRunAt: null
 };
+var METADATA_SCALAR_KEYS = /* @__PURE__ */ new Set([
+  "metadata",
+  "tables",
+  "data",
+  "app",
+  "appversion",
+  "version",
+  "schemaversion",
+  "dialect",
+  "checksum",
+  "checksum_sha256",
+  "createdat",
+  "createdby",
+  "exportedat",
+  "timestamp",
+  "note",
+  "notes"
+]);
+function normalizeSnapshotPayload(snapshot) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
+  const raw = snapshot;
+  const nestedDataMeta = raw.data && typeof raw.data === "object" && !Array.isArray(raw.data) ? raw.data.metadata : void 0;
+  const rawMetaObj = raw.metadata && typeof raw.metadata === "object" && !Array.isArray(raw.metadata) ? raw.metadata : nestedDataMeta && typeof nestedDataMeta === "object" && !Array.isArray(nestedDataMeta) ? nestedDataMeta : {};
+  const metadata = {
+    ...rawMetaObj,
+    app: rawMetaObj.app ?? (typeof raw.app === "string" ? raw.app : void 0),
+    appVersion: rawMetaObj.appVersion ?? (typeof raw.appVersion === "string" ? raw.appVersion : typeof raw.version === "string" ? raw.version : void 0),
+    schemaVersion: rawMetaObj.schemaVersion ?? (typeof raw.schemaVersion === "number" ? raw.schemaVersion : void 0),
+    dialect: rawMetaObj.dialect ?? (typeof raw.dialect === "string" ? raw.dialect : void 0)
+  };
+  const tables = {};
+  const hasWrappedContainer = raw.tables && typeof raw.tables === "object" && !Array.isArray(raw.tables) || raw.data && typeof raw.data === "object" && !Array.isArray(raw.data);
+  const absorb = (obj, skipScalars) => {
+    for (const [k, v] of Object.entries(obj)) {
+      const normalizedKey = k.trim().toLowerCase();
+      if (METADATA_SCALAR_KEYS.has(normalizedKey)) continue;
+      if (skipScalars && !Array.isArray(v)) continue;
+      tables[normalizedKey] = v;
+    }
+  };
+  if (hasWrappedContainer) {
+    if (raw.data && typeof raw.data === "object" && !Array.isArray(raw.data)) {
+      absorb(raw.data, false);
+    }
+    if (raw.tables && typeof raw.tables === "object" && !Array.isArray(raw.tables)) {
+      absorb(raw.tables, false);
+    }
+  } else {
+    absorb(raw, false);
+  }
+  return { metadata, tables };
+}
 async function buildCompleteSnapshotPayload(db, actorUsername, backupType = "COMPLETE_FULL_BACKUP") {
   const migrations = await db.query(
     `SELECT version, name, applied_at FROM schema_migrations ORDER BY version`
@@ -9778,12 +9959,13 @@ async function buildCompleteSnapshotPayload(db, actorUsername, backupType = "COM
       backupType,
       createdAt: (/* @__PURE__ */ new Date()).toISOString(),
       createdBy: actorUsername,
-      note: "Complete OHB-PCMS backup covering operational vaccination data, surveillance, security areas, teams, vaccines, New & Old administrative structures, user accounts, invitations, branding, SMTP/email configs, and system settings."
+      note: "Complete OHB-PCMS backup covering operational vaccination data, surveillance, security areas, teams, vaccines, New & Old administrative structures, roles, permissions, user accounts, invitations, branding, SMTP/email configs, and system settings."
     }
   };
   for (const tbl of SNAPSHOT_TABLES) {
     const orderSql = tbl.orderBy ? ` ORDER BY ${tbl.orderBy}` : "";
-    payload[tbl.name] = await db.query(`SELECT * FROM ${tbl.name}${orderSql}`);
+    const rows = await db.query(`SELECT * FROM ${tbl.name}${orderSql}`);
+    payload[tbl.name] = Array.isArray(rows) ? rows : [];
   }
   return payload;
 }
@@ -9791,13 +9973,23 @@ function validateBackupPayload(db, snapshot, options) {
   const errors = [];
   const warnings = [];
   const tableCounts = {};
+  const missingRequiredTables = [];
   let totalRows = 0;
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+  const parsed = normalizeSnapshotPayload(snapshot);
+  if (!parsed) {
     return {
       valid: false,
       errors: ["Backup archive root must be a valid JSON object."],
       warnings: [],
       metadata: {},
+      checksumMatch: false,
+      checksumVerified: null,
+      dialect: db.dialect,
+      sourceDialect: "unknown",
+      schemaVersion: 0,
+      currentSchemaVersion: CURRENT_SCHEMA_VERSION,
+      appVersion: BACKUP_APP_VERSION,
+      missingRequiredTables: [...REQUIRED_CORE_TABLES],
       compatibility: {
         appMatch: false,
         dialectMatch: false,
@@ -9812,8 +10004,7 @@ function validateBackupPayload(db, snapshot, options) {
       validatedAt: (/* @__PURE__ */ new Date()).toISOString()
     };
   }
-  const record = snapshot;
-  const meta = record.metadata && typeof record.metadata === "object" ? record.metadata : {};
+  const { metadata: meta, tables: record } = parsed;
   const appMatch = meta.app === "OHB-PCMS";
   if (!appMatch) {
     errors.push("Invalid backup archive: missing or mismatched OHB-PCMS metadata header.");
@@ -9843,13 +10034,14 @@ function validateBackupPayload(db, snapshot, options) {
   for (const reqTable of REQUIRED_CORE_TABLES) {
     const val = record[reqTable];
     if (!Array.isArray(val)) {
+      missingRequiredTables.push(reqTable);
       errors.push(`Missing required table dataset "${reqTable}" in backup archive.`);
-    } else if ((reqTable === "regions" || reqTable === "roles") && val.length === 0) {
+    } else if (NON_EMPTY_CORE_TABLES.has(reqTable) && val.length === 0) {
       errors.push(`Core reference table "${reqTable}" is empty in backup archive.`);
     }
   }
+  const validDatasetRows = /* @__PURE__ */ new Map();
   for (const [key, val] of Object.entries(record)) {
-    if (key === "metadata") continue;
     if (!Array.isArray(val)) {
       errors.push(`Corrupted dataset format for table "${key}": expected array of rows.`);
       continue;
@@ -9859,8 +10051,141 @@ function validateBackupPayload(db, snapshot, options) {
       errors.push(`Corrupted row entry detected inside table "${key}".`);
       continue;
     }
-    tableCounts[key] = val.length;
-    totalRows += val.length;
+    const typedRows = val;
+    validDatasetRows.set(key, typedRows);
+    tableCounts[key] = typedRows.length;
+    totalRows += typedRows.length;
+  }
+  const regions = validDatasetRows.get("regions") || [];
+  const zones = validDatasetRows.get("zones") || [];
+  const woredas = validDatasetRows.get("woredas") || [];
+  const roles = validDatasetRows.get("roles") || [];
+  const permissions = validDatasetRows.get("permissions") || [];
+  const rolePermissions = validDatasetRows.get("role_permissions") || [];
+  const users = validDatasetRows.get("users") || [];
+  const geoAssignments = validDatasetRows.get("user_geographical_assignments") || [];
+  const campaigns = validDatasetRows.get("campaigns") || [];
+  const adminStructures = validDatasetRows.get("administrative_structures");
+  const adminUnits = validDatasetRows.get("administrative_structure_units");
+  const adminMappings = validDatasetRows.get("administrative_unit_mappings");
+  const regionIds = new Set(regions.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0));
+  const zoneIds = new Set(zones.map((z) => Number(z.id)).filter((n) => Number.isFinite(n) && n > 0));
+  const woredaIds = new Set(woredas.map((w) => Number(w.id)).filter((n) => Number.isFinite(n) && n > 0));
+  const roleIds = /* @__PURE__ */ new Set();
+  const superAdminRoleIds = /* @__PURE__ */ new Set();
+  for (const r of roles) {
+    const rid = Number(r.id);
+    if (!Number.isFinite(rid) || rid <= 0 || !r.code || !r.name) {
+      errors.push('Invalid role row detected in "roles" dataset (missing id, code, or name).');
+      continue;
+    }
+    roleIds.add(rid);
+    if (String(r.code).toUpperCase() === "SUPER_ADMIN") {
+      superAdminRoleIds.add(rid);
+    }
+  }
+  if (roles.length > 0 && superAdminRoleIds.size === 0) {
+    errors.push('Backup archive "roles" dataset must include the SUPER_ADMIN role.');
+  }
+  const permIds = /* @__PURE__ */ new Set();
+  for (const p of permissions) {
+    const pid = Number(p.id);
+    if (!Number.isFinite(pid) || pid <= 0 || !p.code) {
+      errors.push('Invalid permission row detected in "permissions" dataset (missing id or code).');
+      continue;
+    }
+    permIds.add(pid);
+  }
+  for (const rp of rolePermissions) {
+    const rid = Number(rp.role_id);
+    const pid = Number(rp.permission_id);
+    if (!roleIds.has(rid) || !permIds.has(pid)) {
+      errors.push(`Broken role_permissions link in backup archive (role_id=${rp.role_id}, permission_id=${rp.permission_id}).`);
+      break;
+    }
+  }
+  const userIds = /* @__PURE__ */ new Set();
+  let activeSuperAdminCount = 0;
+  for (const u of users) {
+    const uid = Number(u.id);
+    const rid = Number(u.role_id);
+    if (!Number.isFinite(uid) || uid <= 0 || !u.username || !u.password_hash) {
+      errors.push(`Invalid user record in "users" dataset (id=${u.id}, username=${u.username}).`);
+      break;
+    }
+    if (!roleIds.has(rid)) {
+      errors.push(`User "${u.username}" references missing role_id=${u.role_id} in backup archive.`);
+      break;
+    }
+    userIds.add(uid);
+    const isActive = u.is_active === true || Number(u.is_active) === 1;
+    if (isActive && superAdminRoleIds.has(rid)) {
+      activeSuperAdminCount++;
+    }
+  }
+  if (users.length > 0 && activeSuperAdminCount === 0) {
+    errors.push('Backup archive "users" dataset must contain at least one active SUPER_ADMIN account.');
+  }
+  for (const ga of geoAssignments) {
+    const uid = Number(ga.user_id);
+    if (!userIds.has(uid)) {
+      errors.push(`Orphaned user_geographical_assignments row references missing user_id=${ga.user_id}.`);
+      break;
+    }
+    if (ga.region_id != null && !regionIds.has(Number(ga.region_id))) {
+      errors.push(`user_geographical_assignments references missing region_id=${ga.region_id}.`);
+      break;
+    }
+    if (ga.zone_id != null && !zoneIds.has(Number(ga.zone_id))) {
+      errors.push(`user_geographical_assignments references missing zone_id=${ga.zone_id}.`);
+      break;
+    }
+    if (ga.woreda_id != null && !woredaIds.has(Number(ga.woreda_id))) {
+      errors.push(`user_geographical_assignments references missing woreda_id=${ga.woreda_id}.`);
+      break;
+    }
+  }
+  for (const z of zones) {
+    if (!regionIds.has(Number(z.region_id))) {
+      errors.push(`Zone "${z.name || z.id}" references missing region_id=${z.region_id}.`);
+      break;
+    }
+  }
+  for (const w of woredas) {
+    if (!zoneIds.has(Number(w.zone_id))) {
+      errors.push(`Woreda "${w.name || w.id}" references missing zone_id=${w.zone_id}.`);
+      break;
+    }
+  }
+  for (const c of campaigns) {
+    if (!Number.isFinite(Number(c.id)) || !c.code || c.campaign_year == null || c.round_number == null) {
+      errors.push('Invalid campaign record in "campaigns" dataset.');
+      break;
+    }
+  }
+  if (adminStructures && adminUnits) {
+    const structIds = new Set(adminStructures.map((s) => Number(s.id)).filter((n) => Number.isFinite(n) && n > 0));
+    const unitIds = /* @__PURE__ */ new Set();
+    for (const u of adminUnits) {
+      const uid = Number(u.id);
+      if (!structIds.has(Number(u.structure_id))) {
+        errors.push(`administrative_structure_units row references missing structure_id=${u.structure_id}.`);
+        break;
+      }
+      if (Number.isFinite(uid) && uid > 0) unitIds.add(uid);
+    }
+    if (adminMappings) {
+      for (const m of adminMappings) {
+        if (!unitIds.has(Number(m.new_unit_id))) {
+          errors.push(`administrative_unit_mappings row references missing new_unit_id=${m.new_unit_id}.`);
+          break;
+        }
+        if (m.old_woreda_id != null && !woredaIds.has(Number(m.old_woreda_id))) {
+          errors.push(`administrative_unit_mappings row references missing old_woreda_id=${m.old_woreda_id}.`);
+          break;
+        }
+      }
+    }
   }
   if (!Array.isArray(record.administrative_structure_units)) {
     warnings.push("Archive pre-dates New/Old Oromia Administrative Structures; existing administrative structures will be retained.");
@@ -9873,6 +10198,14 @@ function validateBackupPayload(db, snapshot, options) {
     errors,
     warnings,
     metadata: meta,
+    checksumMatch: checksumVerified !== false,
+    checksumVerified,
+    dialect: db.dialect,
+    sourceDialect,
+    schemaVersion: sourceSchemaVersion,
+    currentSchemaVersion: CURRENT_SCHEMA_VERSION,
+    appVersion: String(meta.appVersion || BACKUP_APP_VERSION),
+    missingRequiredTables,
     compatibility: {
       appMatch,
       dialectMatch,
@@ -9895,12 +10228,58 @@ async function createSnapshotFile(db, actorId, actorUsername, backupType, notes,
   const fileName = `ohb_pcms_full_backup_${stamp}_${suffix}.json`;
   const filePath = path7.resolve(backupDir, path7.basename(fileName));
   const snapshot = await buildCompleteSnapshotPayload(db, actorUsername, backupType);
-  const validation = validateBackupPayload(db, snapshot);
   const payloadText = JSON.stringify(snapshot, null, 2);
   fs7.writeFileSync(filePath, payloadText, "utf8");
   const checksum = crypto5.createHash("sha256").update(payloadText).digest("hex");
   const sizeBytes = Buffer.byteLength(payloadText, "utf8");
+  let validation;
+  try {
+    const writtenRaw = fs7.readFileSync(filePath, "utf8");
+    const diskChecksum = crypto5.createHash("sha256").update(writtenRaw).digest("hex");
+    const diskParsed = JSON.parse(writtenRaw);
+    validation = validateBackupPayload(db, diskParsed, {
+      expectedChecksum: checksum,
+      actualChecksum: diskChecksum
+    });
+  } catch (err) {
+    validation = {
+      ...validateBackupPayload(db, null),
+      errors: [err instanceof Error ? err.message : "Failed to verify written backup file on disk."]
+    };
+  }
   const now = (/* @__PURE__ */ new Date()).toISOString();
+  if (!validation.valid) {
+    if (fs7.existsSync(filePath)) {
+      fs7.unlinkSync(filePath);
+    }
+    await db.execute(
+      `INSERT INTO backup_records (
+          backup_type, file_name, checksum_sha256, size_bytes, status, db_dialect,
+          schema_version, app_version, validation_status, last_validated_at, validation_summary_json,
+          is_automatic, triggered_by, notes
+        ) VALUES ($1, $2, $3, $4, 'FAILED', $5, $6, $7, 'FAILED', $8, $9, $10, $11, $12)`,
+      [
+        backupType,
+        path7.basename(fileName),
+        checksum,
+        sizeBytes,
+        db.dialect,
+        CURRENT_SCHEMA_VERSION,
+        BACKUP_APP_VERSION,
+        now,
+        JSON.stringify({
+          totalRows: validation.totalRows,
+          tablesCount: Object.keys(validation.tableCounts).length,
+          errors: validation.errors,
+          warnings: validation.warnings
+        }),
+        isAutomatic ? 1 : 0,
+        actorId,
+        `Backup validation failed: ${validation.errors.join(" ")}`
+      ]
+    ).catch(() => void 0);
+    throw new Error(`Backup archive failed integrity verification: ${validation.errors.join(" ")}`);
+  }
   let sqliteCopyName = null;
   if (db.dialect === "sqlite" && backupType === "PRE_RESTORE_SAFETY") {
     const dbFile = resolveSqliteDbPath();
@@ -9924,7 +10303,7 @@ async function createSnapshotFile(db, actorId, actorUsername, backupType, notes,
       db.dialect,
       CURRENT_SCHEMA_VERSION,
       BACKUP_APP_VERSION,
-      validation.valid ? "VALIDATED" : "WARNINGS",
+      validation.warnings.length > 0 ? "WARNINGS" : "VALIDATED",
       now,
       JSON.stringify({
         totalRows: validation.totalRows,
@@ -9940,6 +10319,9 @@ async function createSnapshotFile(db, actorId, actorUsername, backupType, notes,
   return { id, fileName: path7.basename(fileName), filePath, checksum, sizeBytes, snapshot, validation };
 }
 var RESTORE_DELETE_ORDER = [
+  "audit_logs",
+  "email_delivery_logs",
+  "notifications",
   "administrative_unit_mappings",
   "administrative_import_history",
   "administrative_structure_units",
@@ -9980,7 +10362,6 @@ var RESTORE_DELETE_ORDER = [
   "smtp_configurations",
   "email_templates",
   "email_notification_settings",
-  "notifications",
   "system_settings"
 ];
 var RESTORE_INSERT_ORDER = [
@@ -10041,7 +10422,8 @@ var USER_REF_COLUMNS = [
   "mapped_by",
   "updated_by",
   "acknowledged_by",
-  "resolved_by"
+  "resolved_by",
+  "triggered_by_user_id"
 ];
 var NOT_NULL_USER_REF_COLUMNS = /* @__PURE__ */ new Set(["submitted_by", "actor_id", "requested_by", "recipient_user_id"]);
 async function insertRowsSanitized(tx, tableName, rows, validUserIds, fallbackActorId) {
@@ -10067,34 +10449,112 @@ async function insertRowsSanitized(tx, tableName, rows, validUserIds, fallbackAc
       const bExists = await tx.queryOne(`SELECT id FROM backup_records WHERE id = $1`, [Number(row.pre_import_backup_id)]);
       if (!bExists) row.pre_import_backup_id = null;
     }
-    const keys = Object.keys(row).filter((k) => /^[a-zA-Z0-9_]+$/.test(k));
+    const keys = Object.keys(row).filter((k) => /^[a-zA-Z0-9_]+$/.test(k) && row[k] !== void 0);
     if (keys.length === 0) continue;
     const colsSql = keys.join(", ");
     const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(", ");
-    const values = keys.map((k) => row[k] === void 0 ? null : row[k]);
+    const values = keys.map((k) => row[k]);
     await tx.execute(`INSERT INTO ${tableName} (${colsSql}) VALUES (${placeholders})`, values);
     inserted++;
   }
   return inserted;
 }
 async function executeRestoreTransaction(db, snapshot, actorId, options) {
+  const normalized = normalizeSnapshotPayload(snapshot);
+  const src = normalized ? normalized.tables : snapshot;
   let tablesRestored = 0;
   let rowsRestored = 0;
   await db.transaction(async (tx) => {
     const existingAssignments = await tx.query(`SELECT * FROM user_geographical_assignments`);
+    const existingActorRow = await tx.queryOne(`SELECT * FROM users WHERE id = $1`, [actorId]);
+    const activeSessions = await tx.query(
+      `SELECT * FROM user_sessions WHERE revoked_at IS NULL`
+    );
     for (const tbl of RESTORE_DELETE_ORDER) {
-      if (Array.isArray(snapshot[tbl])) {
+      if (Array.isArray(src[tbl])) {
         await tx.execute(`DELETE FROM ${tbl}`);
-      } else if (tbl === "user_geographical_assignments" && Array.isArray(snapshot.woredas)) {
+      } else if (tbl === "user_geographical_assignments" && Array.isArray(src.woredas)) {
         await tx.execute(`DELETE FROM user_geographical_assignments`);
       }
     }
-    const currentUsers = await tx.query(`SELECT id, username, email FROM users`);
-    const existingById = new Set(currentUsers.map((u) => Number(u.id)));
-    const existingByName = new Set(currentUsers.map((u) => u.username.toLowerCase()));
-    const existingByEmail = new Set(currentUsers.map((u) => u.email.toLowerCase()));
-    if (Array.isArray(snapshot.users)) {
-      for (const u of snapshot.users) {
+    const hasFullRbacDataset = Array.isArray(src.roles) && Array.isArray(src.permissions) && Array.isArray(src.role_permissions) && Array.isArray(src.users);
+    if (hasFullRbacDataset) {
+      await tx.execute(`DELETE FROM users`);
+      await tx.execute(`DELETE FROM role_permissions`);
+      await tx.execute(`DELETE FROM permissions`);
+      await tx.execute(`DELETE FROM roles`);
+      const emptyUsersSet = /* @__PURE__ */ new Set();
+      rowsRestored += await insertRowsSanitized(
+        tx,
+        "roles",
+        src.roles,
+        emptyUsersSet,
+        actorId
+      );
+      tablesRestored++;
+      rowsRestored += await insertRowsSanitized(
+        tx,
+        "permissions",
+        src.permissions,
+        emptyUsersSet,
+        actorId
+      );
+      tablesRestored++;
+      rowsRestored += await insertRowsSanitized(
+        tx,
+        "role_permissions",
+        src.role_permissions,
+        emptyUsersSet,
+        actorId
+      );
+      tablesRestored++;
+      const snapshotUsers = src.users.map((u) => ({
+        ...u,
+        invitation_status: u.invitation_status || "ACTIVATED"
+      }));
+      rowsRestored += await insertRowsSanitized(tx, "users", snapshotUsers, emptyUsersSet, actorId);
+      tablesRestored++;
+      const restoredActor = await tx.queryOne(`SELECT id FROM users WHERE id = $1`, [actorId]);
+      if (!restoredActor && existingActorRow) {
+        const superRole = await tx.queryOne(`SELECT id FROM roles WHERE code = 'SUPER_ADMIN'`);
+        const emailExists = await tx.queryOne(`SELECT id FROM users WHERE LOWER(email) = LOWER($1)`, [
+          String(existingActorRow.email || "")
+        ]);
+        const unameExists = await tx.queryOne(
+          `SELECT id FROM users WHERE LOWER(username) = LOWER($1)`,
+          [String(existingActorRow.username || "")]
+        );
+        if (superRole && !emailExists && !unameExists) {
+          await insertRowsSanitized(
+            tx,
+            "users",
+            [
+              {
+                ...existingActorRow,
+                role_id: superRole.id,
+                is_active: 1,
+                invitation_status: existingActorRow.invitation_status || "ACTIVATED"
+              }
+            ],
+            emptyUsersSet,
+            actorId
+          );
+        }
+      }
+      const restoredUserIds = new Set((await tx.query(`SELECT id FROM users`)).map((u) => Number(u.id)));
+      for (const sess of activeSessions) {
+        if (restoredUserIds.has(Number(sess.user_id))) {
+          await insertRowsSanitized(tx, "user_sessions", [sess], restoredUserIds, actorId);
+        }
+      }
+    } else if (Array.isArray(src.users)) {
+      const currentUsers = await tx.query(
+        `SELECT id, username, email FROM users`
+      );
+      const existingById = new Set(currentUsers.map((u) => Number(u.id)));
+      const existingByName = new Set(currentUsers.map((u) => u.username.toLowerCase()));
+      const existingByEmail = new Set(currentUsers.map((u) => u.email.toLowerCase()));
+      for (const u of src.users) {
         const uid = Number(u.id);
         const uname = String(u.username || "").toLowerCase();
         const uemail = String(u.email || "").toLowerCase();
@@ -10110,12 +10570,20 @@ async function executeRestoreTransaction(db, snapshot, actorId, options) {
         existingByEmail.add(uemail);
         rowsRestored++;
       }
+      tablesRestored++;
     }
     const validUserIds = new Set((await tx.query(`SELECT id FROM users`)).map((u) => Number(u.id)));
+    const effectiveFallbackActorId = validUserIds.has(actorId) ? actorId : Array.from(validUserIds)[0] ?? actorId;
     for (const tbl of RESTORE_INSERT_ORDER) {
-      const rows = snapshot[tbl];
+      const rows = src[tbl];
       if (Array.isArray(rows)) {
-        const count = await insertRowsSanitized(tx, tbl, rows, validUserIds, actorId);
+        const count = await insertRowsSanitized(
+          tx,
+          tbl,
+          rows,
+          validUserIds,
+          effectiveFallbackActorId
+        );
         tablesRestored++;
         rowsRestored += count;
       }
@@ -10124,7 +10592,7 @@ async function executeRestoreTransaction(db, snapshot, actorId, options) {
     const validZoneIds = new Set((await tx.query(`SELECT id FROM zones`)).map((z) => Number(z.id)));
     const validWoredaIds = new Set((await tx.query(`SELECT id FROM woredas`)).map((w) => Number(w.id)));
     const validSettlementIds = new Set((await tx.query(`SELECT id FROM settlements`)).map((s) => Number(s.id)));
-    const assignSource = Array.isArray(snapshot.user_geographical_assignments) ? snapshot.user_geographical_assignments : existingAssignments;
+    const assignSource = Array.isArray(src.user_geographical_assignments) ? src.user_geographical_assignments : existingAssignments;
     const assignedUsersFromSource = /* @__PURE__ */ new Set();
     for (const ga of assignSource) {
       const uid = Number(ga.user_id);
@@ -10133,44 +10601,51 @@ async function executeRestoreTransaction(db, snapshot, actorId, options) {
       if (ga.zone_id != null && !validZoneIds.has(Number(ga.zone_id))) continue;
       if (ga.woreda_id != null && !validWoredaIds.has(Number(ga.woreda_id))) continue;
       if (ga.settlement_id != null && !validSettlementIds.has(Number(ga.settlement_id))) continue;
-      await insertRowsSanitized(tx, "user_geographical_assignments", [ga], validUserIds, actorId);
+      await insertRowsSanitized(tx, "user_geographical_assignments", [ga], validUserIds, effectiveFallbackActorId);
       assignedUsersFromSource.add(uid);
       rowsRestored++;
+    }
+    if (Array.isArray(src.user_geographical_assignments)) {
+      tablesRestored++;
     }
     for (const preserved of existingAssignments) {
       const uid = Number(preserved.user_id);
       if (validUserIds.has(uid) && !assignedUsersFromSource.has(uid)) {
         if (preserved.scope_level === "NATIONAL") {
-          await insertRowsSanitized(tx, "user_geographical_assignments", [{ ...preserved, id: void 0 }], validUserIds, actorId);
+          await insertRowsSanitized(
+            tx,
+            "user_geographical_assignments",
+            [{ ...preserved, id: void 0 }],
+            validUserIds,
+            effectiveFallbackActorId
+          );
         }
       }
     }
-    if (Array.isArray(snapshot.user_invitations)) {
-      const filteredInv = snapshot.user_invitations.filter(
+    if (Array.isArray(src.user_invitations)) {
+      const filteredInv = src.user_invitations.filter(
         (inv) => validUserIds.has(Number(inv.user_id))
       );
-      rowsRestored += await insertRowsSanitized(tx, "user_invitations", filteredInv, validUserIds, actorId);
-      tablesRestored++;
-    }
-    if (Array.isArray(snapshot.branding_history)) {
       rowsRestored += await insertRowsSanitized(
         tx,
-        "branding_history",
-        snapshot.branding_history,
+        "user_invitations",
+        filteredInv,
         validUserIds,
-        actorId
+        effectiveFallbackActorId
       );
       tablesRestored++;
     }
-    if (Array.isArray(snapshot.notifications)) {
-      rowsRestored += await insertRowsSanitized(
-        tx,
-        "notifications",
-        snapshot.notifications,
-        validUserIds,
-        actorId
-      );
-      tablesRestored++;
+    for (const postTbl of ["branding_history", "notifications", "audit_logs", "email_delivery_logs"]) {
+      if (Array.isArray(src[postTbl])) {
+        rowsRestored += await insertRowsSanitized(
+          tx,
+          postTbl,
+          src[postTbl],
+          validUserIds,
+          effectiveFallbackActorId
+        );
+        tablesRestored++;
+      }
     }
     if (options?.simulateFailure) {
       throw new Error("Simulated restore transaction failure for rollback verification.");
@@ -10178,14 +10653,19 @@ async function executeRestoreTransaction(db, snapshot, actorId, options) {
     if (tx.dialect === "postgres") {
       const seqTables = [
         ...RESTORE_INSERT_ORDER,
+        "roles",
+        "permissions",
         "users",
+        "user_sessions",
         "user_geographical_assignments",
         "user_invitations",
         "branding_history",
-        "notifications"
+        "notifications",
+        "audit_logs",
+        "email_delivery_logs"
       ];
       for (const tbl of seqTables) {
-        if (["system_settings", "email_notification_settings", "email_templates", "schema_migrations"].includes(tbl)) continue;
+        if (["system_settings", "email_notification_settings", "email_templates", "schema_migrations", "role_permissions"].includes(tbl)) continue;
         await tx.execute(`SELECT setval(pg_get_serial_sequence('${tbl}', 'id'), COALESCE((SELECT MAX(id) FROM ${tbl}), 1), true)`).catch(() => void 0);
       }
     }
@@ -10206,12 +10686,20 @@ async function verifyDatabaseIntegrity(db) {
   }
   const regionsCnt = await db.queryOne(`SELECT COUNT(*) AS cnt FROM regions`);
   const rolesCnt = await db.queryOne(`SELECT COUNT(*) AS cnt FROM roles`);
+  const permsCnt = await db.queryOne(`SELECT COUNT(*) AS cnt FROM permissions`);
+  const rolePermsCnt = await db.queryOne(`SELECT COUNT(*) AS cnt FROM role_permissions`);
   const superAdminCnt = await db.queryOne(
     `SELECT COUNT(*) AS cnt FROM users u JOIN roles r ON r.id = u.role_id WHERE r.code = 'SUPER_ADMIN' AND u.is_active = 1`
   );
+  const orphanUsersCnt = await db.queryOne(
+    `SELECT COUNT(*) AS cnt FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE r.id IS NULL`
+  );
   if (Number(regionsCnt?.cnt || 0) === 0) details.push("Post-restore check failed: regions table is empty.");
   if (Number(rolesCnt?.cnt || 0) === 0) details.push("Post-restore check failed: roles table is empty.");
+  if (Number(permsCnt?.cnt || 0) === 0) details.push("Post-restore check failed: permissions table is empty.");
+  if (Number(rolePermsCnt?.cnt || 0) === 0) details.push("Post-restore check failed: role_permissions table is empty.");
   if (Number(superAdminCnt?.cnt || 0) === 0) details.push("Post-restore check failed: no active SUPER_ADMIN user exists.");
+  if (Number(orphanUsersCnt?.cnt || 0) > 0) details.push("Post-restore check failed: orphaned user role references detected.");
   return { ok: details.length === 0, details };
 }
 async function restoreSnapshotSafely(db, snapshot, options) {
@@ -10655,28 +11143,32 @@ function registerSystemAdminRoutes(router, db) {
       return;
     }
     const notes = String(req.body?.notes || "Complete Super Administrator system & campaign backup");
-    const created = await createSnapshotFile(db, actor.id, actor.username, "COMPLETE_FULL_BACKUP", notes, false);
-    await recordAuditLog(db, {
-      actorUserId: actor.id,
-      actorUsername: actor.username,
-      action: "DATABASE_BACKUP_CREATED",
-      entityType: "backup_records",
-      entityId: created.id,
-      afterState: {
+    try {
+      const created = await createSnapshotFile(db, actor.id, actor.username, "COMPLETE_FULL_BACKUP", notes, false);
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: "DATABASE_BACKUP_CREATED",
+        entityType: "backup_records",
+        entityId: created.id,
+        afterState: {
+          fileName: created.fileName,
+          checksum: created.checksum,
+          sizeBytes: created.sizeBytes,
+          totalRows: created.validation.totalRows
+        },
+        req
+      });
+      res.status(201).json({
+        id: created.id,
         fileName: created.fileName,
         checksum: created.checksum,
         sizeBytes: created.sizeBytes,
-        totalRows: created.validation.totalRows
-      },
-      req
-    });
-    res.status(201).json({
-      id: created.id,
-      fileName: created.fileName,
-      checksum: created.checksum,
-      sizeBytes: created.sizeBytes,
-      validation: created.validation
-    });
+        validation: created.validation
+      });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : "Failed to create verified backup snapshot." });
+    }
   });
   router.put("/backups/schedule", requireSuperAdmin, async (req, res) => {
     const actor = req.authUser;
@@ -10833,6 +11325,8 @@ function registerSystemAdminRoutes(router, db) {
     if (format === "zip") {
       const jsonRaw = fs8.readFileSync(fullPath, "utf8");
       const parsed = JSON.parse(jsonRaw);
+      const normalized = normalizeSnapshotPayload(parsed);
+      const tableSource = normalized ? normalized.tables : parsed;
       const zipEntries = [
         { name: safeName, data: Buffer.from(jsonRaw, "utf8") }
       ];
@@ -10848,11 +11342,14 @@ function registerSystemAdminRoutes(router, db) {
         "zero_dose_records",
         "campaigns",
         "administrative_structure_units",
-        "administrative_unit_mappings"
+        "administrative_unit_mappings",
+        "roles",
+        "permissions",
+        "users"
       ];
       for (const t of csvTables) {
-        if (Array.isArray(parsed[t])) {
-          const csvText = rowsToCsv(parsed[t]);
+        if (Array.isArray(tableSource[t])) {
+          const csvText = rowsToCsv(tableSource[t]);
           zipEntries.push({ name: `csv/${t}.csv`, data: Buffer.from(csvText, "utf8") });
         }
       }
@@ -16312,6 +16809,28 @@ function createAdminStructuresRouter(db) {
   const router = express14.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.get("/perspective", async (_req, res) => {
+    const state = await getAdminStructurePerspective(db);
+    res.json(state);
+  });
+  router.put("/perspective", requirePermission("campaign:manage"), async (req, res) => {
+    const actor = req.authUser;
+    const raw = String(req.body?.perspective || "").trim().toUpperCase();
+    if (raw !== "OLD" && raw !== "NEW") {
+      res.status(400).json({ detail: 'perspective must be either "OLD" or "NEW".' });
+      return;
+    }
+    const saved = await setAdminStructurePerspective(db, raw, actor.id);
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "ADMIN_STRUCTURE_PERSPECTIVE_UPDATED",
+      entityType: "system_settings",
+      afterState: saved,
+      req
+    });
+    res.json({ ok: true, ...saved });
+  });
   router.get("/", async (_req, res) => {
     const structures = await db.query(`SELECT * FROM administrative_structures ORDER BY CASE WHEN code = 'NEW_OROMIA' THEN 0 ELSE 1 END, id`);
     const enriched = [];
@@ -16343,11 +16862,13 @@ function createAdminStructuresRouter(db) {
         unmatchedCount = Number(mCounts?.unmatched || 0);
       }
       enriched.push({
-        id: st.id,
+        id: Number(st.id),
         code: st.code,
         shortCode: st.code === "NEW_OROMIA" ? "NEW" : "OLD",
         name: st.name,
         description: st.description,
+        version: st.version || (st.code === "NEW_OROMIA" ? "2026.1" : "OLD"),
+        sourceChecksum: st.source_checksum || null,
         isSystemPreserved: Boolean(st.is_system_preserved),
         isActive: Boolean(st.is_active),
         updatedAt: st.updated_at,
@@ -16775,6 +17296,11 @@ async function startServer() {
     app.use(`${prefix}/branding`, createBrandingRouter(db));
     app.use(`${prefix}/admin-structures`, createAdminStructuresRouter(db));
   };
+  app.use(["/api", "/api/v1"], (_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    next();
+  });
   mountApi("/api/v1");
   mountApi("/api");
   app.use("/api", (err, _req, res, _next) => {
@@ -16860,8 +17386,17 @@ export class ErrorOverlay {
       app.use(vite.middlewares);
     } else {
       const distDir = path11.resolve(process.cwd(), "dist");
-      app.use(express15.static(distDir));
+      app.use(
+        express15.static(distDir, {
+          setHeaders(res, filePath) {
+            if (filePath.endsWith("index.html") || filePath.endsWith(".csv")) {
+              res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+            }
+          }
+        })
+      );
       app.get("*", (_req, res) => {
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
         res.sendFile(path11.join(distDir, "index.html"));
       });
     }

@@ -92,6 +92,13 @@ async function startServer() {
     app.use(`${prefix}/admin-structures`, createAdminStructuresRouter(db));
   };
 
+  // Prevent browser/CDN caching of live API responses
+  app.use(['/api', '/api/v1'], (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
+
   // Mount both /api/v1 (canonical) and /api (matching VITE_API_BASE_URL=http://127.0.0.1:4949/api)
   mountApi('/api/v1');
   mountApi('/api');
@@ -181,8 +188,17 @@ export class ErrorOverlay {
       app.use(vite.middlewares);
     } else {
       const distDir = path.resolve(process.cwd(), 'dist');
-      app.use(express.static(distDir));
+      app.use(
+        express.static(distDir, {
+          setHeaders(res, filePath) {
+            if (filePath.endsWith('index.html') || filePath.endsWith('.csv')) {
+              res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            }
+          },
+        })
+      );
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         res.sendFile(path.join(distDir, 'index.html'));
       });
     }

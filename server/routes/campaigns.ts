@@ -50,19 +50,34 @@ export function createCampaignsRouter(db: DbClient) {
 
     const enrichedCampaigns: Array<Record<string, unknown>> = campaigns.map((c) => ({
       ...c,
+      id: Number(c.id),
+      campaign_year: Number(c.campaign_year),
       campaign_year_id: Number(c.campaign_year_id || c.joined_year_id || 0) || null,
+      round_number: Number(c.round_number),
       round_label: String(c.effective_round_label || `Round ${c.round_number}`),
       round_is_active: Boolean(c.round_is_active),
       year_is_active: Boolean(c.year_is_active ?? 1),
       year_is_default: Boolean(c.year_is_default),
+      nopv2_doses_per_vial: Number(c.nopv2_doses_per_vial || 50),
+      bopv_doses_per_vial: Number(c.bopv_doses_per_vial || 20),
+      total_days: Number(c.total_days || 6),
+      target_divisor_days: Number(c.target_divisor_days || 4),
+      wastage_alert_threshold_pct: Number(c.wastage_alert_threshold_pct ?? 15),
       vaccines_used: JSON.parse(String(c.vaccines_used_json || '["nOPV2","bOPV"]')),
       include_60_120m_in_total: Boolean(c.include_60_120m_in_total),
       include_lost_in_wastage: Boolean(c.include_lost_in_wastage),
-      days: daysMap.get(Number(c.id)) ?? [],
+      days: (daysMap.get(Number(c.id)) ?? []).map((d) => ({
+        ...d,
+        id: Number(d.id),
+        campaign_id: Number(d.campaign_id),
+        day_number: Number(d.day_number),
+        is_locked: Boolean(d.is_locked),
+      })),
     }));
 
     const years = yearsRows.map((y) => ({
       ...y,
+      id: Number(y.id),
       year: Number(y.year),
       is_active: Boolean(y.is_active),
       is_default: Boolean(y.is_default),
@@ -90,7 +105,7 @@ export function createCampaignsRouter(db: DbClient) {
       years.find((y) => y.is_active) ||
       years[0];
     const defaultCampaign =
-      (persistedActive.campaignId && enrichedCampaigns.find((c) => Number(c.id) === persistedActive.campaignId)) ||
+      (persistedActive.campaignId && enrichedCampaigns.find((c) => Number(c.id) === Number(persistedActive.campaignId))) ||
       enrichedCampaigns.find(
         (c) => Number(c.campaign_year) === Number(defaultYear?.year) && c.status === 'ACTIVE' && Number(c.round_number) === 1
       ) ||

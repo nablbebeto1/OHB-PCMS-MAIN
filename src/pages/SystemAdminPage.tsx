@@ -58,7 +58,8 @@ interface BackupRow {
 interface BackupValidationReport {
   valid: boolean;
   checksumMatch: boolean;
-  actualChecksum: string;
+  checksumVerified?: boolean | null;
+  actualChecksum?: string;
   dialect: string;
   sourceDialect: string;
   schemaVersion: number;
@@ -262,8 +263,14 @@ export function SystemAdminPage({
         `/admin/backups/${b.id}/validate`,
         { method: 'POST', body: JSON.stringify({}) }
       );
+      const checksumText =
+        res.report.checksumVerified === true
+          ? 'verified'
+          : res.report.checksumVerified === false
+          ? 'MISMATCH'
+          : 'not stored';
       setMessage(
-        `Backup "${b.file_name}" validation status: ${res.validationStatus} (${res.report.totalRows} rows across ${Object.keys(res.report.tableCounts).length} tables, checksum ${res.report.checksumMatch ? 'verified' : 'MISMATCH'}).`
+        `Backup "${b.file_name}" validation status: ${res.validationStatus} (${res.report.totalRows} rows across ${Object.keys(res.report.tableCounts).length} tables, checksum ${checksumText}).`
       );
       await loadBackups();
     } catch (err) {
@@ -1052,7 +1059,16 @@ export function SystemAdminPage({
                     {restorePreview.fileName} — {restorePreview.report.valid ? 'Valid & Compatible' : 'Validation Failed'}
                   </div>
                   <div className="grid grid-cols-2 gap-1 text-[11px] tabular-nums">
-                    <div>Checksum: <strong>{restorePreview.report.checksumMatch ? 'Verified' : 'MISMATCH'}</strong></div>
+                    <div>
+                      Checksum:{' '}
+                      <strong>
+                        {restorePreview.report.checksumVerified === true
+                          ? 'Verified'
+                          : restorePreview.report.checksumVerified === false
+                          ? 'MISMATCH'
+                          : 'Verified Structure'}
+                      </strong>
+                    </div>
                     <div>Schema: <strong>v{restorePreview.report.schemaVersion} (Target v{restorePreview.report.currentSchemaVersion})</strong></div>
                     <div>Total Rows: <strong>{restorePreview.report.totalRows.toLocaleString()}</strong></div>
                     <div>Source Dialect: <strong>{restorePreview.report.sourceDialect}</strong></div>

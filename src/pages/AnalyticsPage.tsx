@@ -107,10 +107,14 @@ interface AnnualZoneRow {
 
 export function AnalyticsPage({
   campaign,
+  rounds = [],
+  onSelectCampaign,
   regions,
   zones,
 }: {
   campaign: Campaign | null;
+  rounds?: Campaign[];
+  onSelectCampaign?: (campaignId: number) => void;
   regions: RegionItem[];
   zones: ZoneItem[];
 }) {
@@ -168,6 +172,7 @@ export function AnalyticsPage({
   const { dataQualityWarning, regionalComparison, zoneRankings, woredaRankings, underperformingAreas, ageGroupDistribution, dailyTrends } = data;
   const maxDayCum = Math.max(1, ...dailyTrends.map((d) => d.cumulative_0_59m));
   const ageTotal = ageGroupDistribution.age0_11m + ageGroupDistribution.age12_59m + ageGroupDistribution.age60_120m;
+  const availableRounds = rounds.length > 0 ? rounds : [campaign];
 
   return (
     <div className="space-y-6">
@@ -179,7 +184,32 @@ export function AnalyticsPage({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {availableRounds.length > 1 && onSelectCampaign && (
+            <div
+              role="group"
+              aria-label="Analytics round selector"
+              className="inline-flex border border-slate-300 rounded overflow-hidden bg-white"
+            >
+              {availableRounds.map((r) => {
+                const isSelected = Number(r.id) === Number(campaign.id);
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => onSelectCampaign(Number(r.id))}
+                    className={`px-3 py-1.5 font-bold transition-colors border-r last:border-r-0 border-slate-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3A99CF] focus-visible:ring-inset ${
+                      isSelected ? 'bg-[#485EA9] text-white' : 'bg-white text-slate-700 hover:bg-[#F5F7FA]'
+                    }`}
+                  >
+                    {r.round_label || `Round ${r.round_number}`}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <select
             value={regionId}
             onChange={(e) => {
