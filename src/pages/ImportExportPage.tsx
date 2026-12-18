@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Database, Download, RotateCcw, Upload } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
-import { apiRequest, ApiError, downloadProtectedFile, getAccessToken } from '../lib/api.ts';
+import { apiRequest, ApiError, downloadProtectedFile, getAccessToken, resolveApiBase } from '../lib/api.ts';
 import type { Campaign, WoredaItem, ZoneItem } from '../types/pcms.ts';
 
 interface SheetInfo {
@@ -165,7 +165,7 @@ export function ImportExportPage({
       fd.append('campaignId', String(campaign.id));
 
       const token = getAccessToken();
-      const res = await fetch('/api/v1/imports/upload', {
+      const res = await fetch(`${resolveApiBase()}/imports/upload`, {
         method: 'POST',
         headers: token ? { Authorization: `Bearer ${token}`, 'X-Requested-With': 'OHB-PCMS' } : { 'X-Requested-With': 'OHB-PCMS' },
         credentials: 'include',

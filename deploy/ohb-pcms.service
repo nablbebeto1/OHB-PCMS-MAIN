@@ -1,27 +1,24 @@
 [Unit]
-Description=OHB Polio Campaign Management System (FastAPI + Gunicorn)
-After=network.target postgresql.service
+Description=OHB Polio Campaign Management System (Node.js Express)
+After=network.target
 Wants=postgresql.service
 
 [Service]
-Type=notify
+Type=simple
 User=ohbpcms
 Group=ohbpcms
-WorkingDirectory=/opt/ohb-pcms/backend
+WorkingDirectory=/opt/ohb-pcms
 EnvironmentFile=/etc/ohb-pcms/ohb-pcms.env
-ExecStart=/opt/ohb-pcms/venv/bin/gunicorn app.main:app \
-    --workers 4 \
-    --worker-class uvicorn.workers.UvicornWorker \
-    --bind 127.0.0.1:8000 \
-    --timeout 120 \
-    --access-logfile - \
-    --error-logfile -
+Environment=NODE_ENV=production
+Environment=APP_ENV=production
+Environment=PORT=3000
+ExecStart=/usr/bin/node /opt/ohb-pcms/server.js
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/opt/ohb-pcms/logs
+ReadWritePaths=/opt/ohb-pcms/data /opt/ohb-pcms/uploads /opt/ohb-pcms/backups /opt/ohb-pcms/logs
 
 [Install]
 WantedBy=multi-user.target

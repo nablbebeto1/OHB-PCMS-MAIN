@@ -1,7 +1,7 @@
 // server.ts
 import "dotenv/config";
-import express11 from "express";
-import path3 from "node:path";
+import express14 from "express";
+import path9 from "node:path";
 import { createServer as createViteServer } from "vite";
 
 // server/db/client.ts
@@ -132,22 +132,69 @@ var PostgresDbClient = class _PostgresDbClient {
   }
 };
 var singletonDb = null;
-function getDb() {
-  if (singletonDb) return singletonDb;
-  const hasPg = Boolean(process.env.DATABASE_URL || process.env.PGHOST);
-  if (hasPg) {
-    const pool = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL }) : new Pool({
-      host: process.env.PGHOST,
-      port: Number(process.env.PGPORT || 5432),
-      database: process.env.PGDATABASE || "ohb_pcms",
-      user: process.env.PGUSER || "ohb_pcms_user",
-      password: process.env.PGPASSWORD
-    });
-    singletonDb = new PostgresDbClient(pool);
-  } else {
-    const sqlitePath = path.resolve(process.cwd(), "data", "ohb_pcms.db");
-    singletonDb = new SqliteDbClient(sqlitePath);
+function normalizePostgresUrl(rawUrl) {
+  return rawUrl.trim().replace(/^postgresql\+(psycopg2?|asyncpg):\/\//i, "postgresql://").replace(/^postgres\+(psycopg2?|asyncpg):\/\//i, "postgresql://");
+}
+function isPlaceholderDatabaseConfig(rawUrl) {
+  const combined = `${rawUrl || ""} ${process.env.PGPASSWORD || ""}`;
+  if (/CHANGE_ME|REPLACE_WITH|YOUR_PASSWORD/i.test(combined)) return true;
+  if (rawUrl) {
+    try {
+      const parsed = new URL(normalizePostgresUrl(rawUrl));
+      if (!parsed.password) return true;
+    } catch {
+      return true;
+    }
   }
+  return false;
+}
+function getDataDir() {
+  return process.env.DATA_DIR ? path.resolve(process.cwd(), process.env.DATA_DIR) : path.resolve(process.cwd(), "data");
+}
+function getBackupDir() {
+  return process.env.BACKUP_DIR ? path.resolve(process.cwd(), process.env.BACKUP_DIR) : path.resolve(process.cwd(), "backups");
+}
+function resolveSqliteDbPath() {
+  return process.env.SQLITE_DB_PATH ? path.resolve(process.cwd(), process.env.SQLITE_DB_PATH) : path.join(getDataDir(), "ohb_pcms.db");
+}
+async function initDb() {
+  if (singletonDb) return singletonDb;
+  const rawUrl = process.env.DATABASE_URL?.trim();
+  const hasPgEnv = Boolean(rawUrl || process.env.PGHOST);
+  if (hasPgEnv) {
+    const isProduction = process.env.APP_ENV === "production" || process.env.NODE_ENV === "production";
+    if (isPlaceholderDatabaseConfig(rawUrl)) {
+      console.log(
+        `[OHB-PCMS DB] Using embedded local SQL store (${resolveSqliteDbPath()}) while DATABASE_URL uses placeholder credentials.`
+      );
+    } else {
+      const pool = rawUrl ? new Pool({ connectionString: normalizePostgresUrl(rawUrl), connectionTimeoutMillis: 2500 }) : new Pool({
+        host: process.env.PGHOST,
+        port: Number(process.env.PGPORT || 5432),
+        database: process.env.PGDATABASE || "ohb_pcms",
+        user: process.env.PGUSER || "ohb_user",
+        password: process.env.PGPASSWORD,
+        connectionTimeoutMillis: 2500
+      });
+      try {
+        await pool.query("SELECT 1");
+        singletonDb = new PostgresDbClient(pool);
+        return singletonDb;
+      } catch (err) {
+        await pool.end().catch(() => void 0);
+        const msg = err instanceof Error ? err.message : "connection failed";
+        if (isProduction && process.env.ALLOW_SQLITE_FALLBACK !== "true") {
+          throw new Error(
+            `[OHB-PCMS DB] Production PostgreSQL connection failed (${msg}). Refusing silent SQLite fallback to prevent split-brain data divergence. Set ALLOW_SQLITE_FALLBACK=true only for intentional standalone SQLite operation.`
+          );
+        }
+        console.warn(
+          `[OHB-PCMS DB] PostgreSQL unavailable (${msg}); using embedded local SQL store (${resolveSqliteDbPath()}).`
+        );
+      }
+    }
+  }
+  singletonDb = new SqliteDbClient(resolveSqliteDbPath());
   return singletonDb;
 }
 
@@ -278,12 +325,26 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS campaign_years (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  year INTEGER NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('PLANNED','ACTIVE','COMPLETED','ARCHIVED')),
+  is_active INTEGER NOT NULL DEFAULT 1,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS campaigns (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   code TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   campaign_year INTEGER NOT NULL,
+  campaign_year_id INTEGER REFERENCES campaign_years(id) ON DELETE RESTRICT,
   round_number INTEGER NOT NULL,
+  round_label TEXT,
   vaccines_used_json TEXT NOT NULL DEFAULT '["nOPV2","bOPV"]',
   nopv2_doses_per_vial INTEGER NOT NULL DEFAULT 50,
   bopv_doses_per_vial INTEGER NOT NULL DEFAULT 20,
@@ -298,6 +359,19 @@ CREATE TABLE IF NOT EXISTS campaigns (
   created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS campaign_rounds (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_year_id INTEGER NOT NULL REFERENCES campaign_years(id) ON DELETE CASCADE,
+  round_number INTEGER NOT NULL CHECK (round_number IN (1, 2)),
+  campaign_id INTEGER NOT NULL UNIQUE REFERENCES campaigns(id) ON DELETE CASCADE,
+  round_label TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('PLANNED','ACTIVE','COMPLETED','ARCHIVED')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (campaign_year_id, round_number)
 );
 
 CREATE TABLE IF NOT EXISTS campaign_days (
@@ -603,6 +677,101 @@ CREATE TABLE IF NOT EXISTS system_settings (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS operational_alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  campaign_day_id INTEGER REFERENCES campaign_days(id) ON DELETE SET NULL,
+  woreda_id INTEGER REFERENCES woredas(id) ON DELETE SET NULL,
+  settlement_id INTEGER REFERENCES settlements(id) ON DELETE SET NULL,
+  alert_code TEXT NOT NULL,
+  category TEXT NOT NULL CHECK (category IN ('REPORTING','COVERAGE','VACCINE','SECURITY','TEAMS','SURVEILLANCE')),
+  severity TEXT NOT NULL CHECK (severity IN ('CRITICAL','HIGH','MEDIUM','LOW')),
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  metric_value TEXT,
+  threshold_value TEXT,
+  dedup_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN','ACKNOWLEDGED','RESOLVED')),
+  acknowledged_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  acknowledged_at TEXT,
+  acknowledgement_note TEXT,
+  resolved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  resolved_at TEXT,
+  resolution_note TEXT,
+  first_detected_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_detected_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS backup_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  backup_type TEXT NOT NULL DEFAULT 'MANUAL_SNAPSHOT',
+  file_name TEXT NOT NULL,
+  checksum_sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'COMPLETED',
+  triggered_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  notes TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS smtp_configurations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  smtp_host TEXT NOT NULL,
+  smtp_port INTEGER NOT NULL DEFAULT 587 CHECK (smtp_port BETWEEN 1 AND 65535),
+  encryption TEXT NOT NULL DEFAULT 'STARTTLS' CHECK (encryption IN ('NONE','SSL_TLS','STARTTLS')),
+  smtp_username TEXT,
+  smtp_password_encrypted TEXT,
+  sender_name TEXT NOT NULL DEFAULT 'Oromia Health Bureau \u2013 OHB-PCMS',
+  sender_email TEXT NOT NULL,
+  reply_to_email TEXT,
+  connection_timeout_sec INTEGER NOT NULL DEFAULT 15 CHECK (connection_timeout_sec BETWEEN 3 AND 120),
+  validate_certificates INTEGER NOT NULL DEFAULT 1,
+  is_enabled INTEGER NOT NULL DEFAULT 0,
+  last_tested_at TEXT,
+  last_test_status TEXT,
+  last_test_message TEXT,
+  updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS email_notification_settings (
+  event_key TEXT PRIMARY KEY,
+  event_name TEXT NOT NULL,
+  description TEXT,
+  is_enabled INTEGER NOT NULL DEFAULT 1,
+  recipient_scope TEXT NOT NULL DEFAULT 'TARGET_USER' CHECK (recipient_scope IN ('TARGET_USER','ADMINS','COORDINATORS','ALL_ACTIVE_USERS')),
+  updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS email_templates (
+  event_key TEXT PRIMARY KEY,
+  subject_template TEXT NOT NULL,
+  body_template TEXT NOT NULL,
+  sender_name TEXT NOT NULL DEFAULT 'Oromia Health Bureau \u2013 OHB-PCMS',
+  updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS email_delivery_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  dedup_key TEXT,
+  recipient_email TEXT NOT NULL,
+  recipient_name TEXT,
+  subject TEXT NOT NULL,
+  notification_type TEXT NOT NULL,
+  delivery_status TEXT NOT NULL CHECK (delivery_status IN ('QUEUED','SENT','DELIVERY_CONFIRMED','FAILED')),
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  provider_message_id TEXT,
+  smtp_response TEXT,
+  error_message TEXT,
+  triggered_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  sent_at TEXT,
+  confirmed_at TEXT
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_targets_woreda
   ON campaign_targets (campaign_id, woreda_id) WHERE settlement_id IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_targets_settlement
@@ -617,18 +786,202 @@ CREATE INDEX IF NOT EXISTS ix_security_areas_campaign_woreda
   ON security_affected_areas (campaign_id, woreda_id, accessibility_status);
 CREATE INDEX IF NOT EXISTS ix_surveillance_campaign_type
   ON surveillance_alerts (campaign_id, alert_type, status);
+CREATE INDEX IF NOT EXISTS ix_operational_alerts_campaign_status
+  ON operational_alerts (campaign_id, status, severity);
+CREATE INDEX IF NOT EXISTS ix_campaigns_year_round
+  ON campaigns (campaign_year, round_number);
 CREATE INDEX IF NOT EXISTS ix_audit_logs_created
   ON audit_logs (created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_email_logs_created
+  ON email_delivery_logs (created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_email_logs_status_type
+  ON email_delivery_logs (delivery_status, notification_type);
+CREATE TABLE IF NOT EXISTS branding_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  system_name TEXT NOT NULL DEFAULT 'OHB-PCMS',
+  full_name TEXT NOT NULL DEFAULT 'Oromia Health Bureau \xB7 Polio Campaign Management System',
+  short_name TEXT NOT NULL DEFAULT 'OHB-PCMS',
+  organization_name TEXT NOT NULL DEFAULT 'Oromia Health Bureau',
+  tagline TEXT NOT NULL DEFAULT 'Polio Eradication & SIA Operations',
+  footer_text TEXT NOT NULL DEFAULT 'Oromia Health Bureau \xB7 Polio Eradication & SIA Operations',
+  contact_info TEXT DEFAULT '',
+  copyright_text TEXT DEFAULT '\xA9 Oromia Health Bureau',
+  login_welcome_heading TEXT NOT NULL DEFAULT 'Sign In to OHB-PCMS',
+  login_subtitle TEXT NOT NULL DEFAULT 'Oromia Health Bureau \xB7 Polio Campaign Management System',
+  login_description TEXT NOT NULL DEFAULT 'Real-time SIA vaccination monitoring, nOPV2/bOPV cold-chain accountability, AFP/AEFI surveillance, and security-affected settlement tracking.',
+  login_footer_text TEXT NOT NULL DEFAULT 'Oromia Health Bureau \xB7 Polio Eradication & SIA Operations',
+  login_announcement TEXT DEFAULT '',
+  primary_color TEXT NOT NULL DEFAULT '#3A99CF',
+  secondary_color TEXT NOT NULL DEFAULT '#485EA9',
+  accent_color TEXT NOT NULL DEFAULT '#D29441',
+  sidebar_bg TEXT NOT NULL DEFAULT '#FFFFFF',
+  header_bg TEXT NOT NULL DEFAULT '#FFFFFF',
+  button_bg TEXT NOT NULL DEFAULT '#485EA9',
+  button_text_color TEXT NOT NULL DEFAULT '#FFFFFF',
+  dashboard_bg TEXT NOT NULL DEFAULT '#F5F7FA',
+  card_bg TEXT NOT NULL DEFAULT '#FFFFFF',
+  card_border_color TEXT NOT NULL DEFAULT '#E2E8F0',
+  text_primary TEXT NOT NULL DEFAULT '#0F172A',
+  text_secondary TEXT NOT NULL DEFAULT '#475569',
+  footer_bg TEXT NOT NULL DEFAULT '#FFFFFF',
+  footer_text_color TEXT NOT NULL DEFAULT '#475569',
+  border_radius_px INTEGER NOT NULL DEFAULT 8,
+  heading_font TEXT NOT NULL DEFAULT 'Arial Bold',
+  body_font TEXT NOT NULL DEFAULT 'Arial Regular',
+  logo_max_height_px INTEGER NOT NULL DEFAULT 40,
+  show_footer_branding INTEGER NOT NULL DEFAULT 1,
+  header_style TEXT NOT NULL DEFAULT 'light',
+  sidebar_style TEXT NOT NULL DEFAULT 'light',
+  button_style TEXT NOT NULL DEFAULT 'solid',
+  card_style TEXT NOT NULL DEFAULT 'bordered',
+  updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  published_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS branding_assets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  asset_slot TEXT NOT NULL UNIQUE CHECK (asset_slot IN (
+    'primary_logo','secondary_logo','login_logo','sidebar_logo','footer_logo','mobile_logo',
+    'login_background','favicon_ico','favicon_png','favicon_svg','apple_touch_icon'
+  )),
+  original_filename TEXT NOT NULL,
+  stored_filename TEXT NOT NULL,
+  relative_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  file_size_bytes INTEGER NOT NULL DEFAULT 0,
+  width_px INTEGER,
+  height_px INTEGER,
+  checksum_sha256 TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS branding_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  action TEXT NOT NULL,
+  previous_state_json TEXT,
+  new_state_json TEXT,
+  actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  actor_username TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS role_settings_visibility (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  role_code TEXT NOT NULL,
+  section_key TEXT NOT NULL,
+  is_visible INTEGER NOT NULL DEFAULT 1,
+  updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (role_code, section_key)
+);
+
+CREATE TABLE IF NOT EXISTS excel_sync_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
+  campaign_year INTEGER NOT NULL,
+  round_number INTEGER NOT NULL,
+  dataset_type TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  file_ext TEXT NOT NULL,
+  file_size_bytes INTEGER NOT NULL DEFAULT 0,
+  file_checksum_sha256 TEXT NOT NULL,
+  stored_file_path TEXT NOT NULL,
+  sync_status TEXT NOT NULL DEFAULT 'PENDING_VALIDATION' CHECK (
+    sync_status IN (
+      'PENDING_VALIDATION',
+      'VALIDATION_COMPLETED',
+      'READY_TO_IMPORT',
+      'IMPORTING',
+      'SUCCESSFULLY_SYNCHRONIZED',
+      'PARTIALLY_SYNCHRONIZED',
+      'FAILED',
+      'ROLLED_BACK'
+    )
+  ),
+  conflict_mode TEXT NOT NULL DEFAULT 'UPSERT' CHECK (conflict_mode IN ('INSERT_NEW','UPDATE_EXISTING','UPSERT')),
+  target_report_status TEXT NOT NULL DEFAULT 'APPROVED' CHECK (target_report_status IN ('DRAFT','SUBMITTED','APPROVED')),
+  selected_worksheets_json TEXT NOT NULL DEFAULT '[]',
+  mapping_json TEXT NOT NULL DEFAULT '{}',
+  validation_summary_json TEXT NOT NULL DEFAULT '{}',
+  validation_errors_json TEXT NOT NULL DEFAULT '[]',
+  failed_records_json TEXT NOT NULL DEFAULT '[]',
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  valid_rows INTEGER NOT NULL DEFAULT 0,
+  invalid_rows INTEGER NOT NULL DEFAULT 0,
+  duplicate_rows INTEGER NOT NULL DEFAULT 0,
+  ambiguous_rows INTEGER NOT NULL DEFAULT 0,
+  new_rows_planned INTEGER NOT NULL DEFAULT 0,
+  update_rows_planned INTEGER NOT NULL DEFAULT 0,
+  inserted_rows INTEGER NOT NULL DEFAULT 0,
+  updated_rows INTEGER NOT NULL DEFAULT 0,
+  skipped_rows INTEGER NOT NULL DEFAULT 0,
+  failed_rows INTEGER NOT NULL DEFAULT 0,
+  pre_import_backup_id INTEGER REFERENCES backup_records(id) ON DELETE SET NULL,
+  pre_import_backup_file TEXT,
+  error_message TEXT,
+  uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  confirmed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  rolled_back_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  validated_at TEXT,
+  confirmed_at TEXT,
+  completed_at TEXT,
+  rolled_back_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS excel_sync_changes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sync_job_id INTEGER NOT NULL REFERENCES excel_sync_jobs(id) ON DELETE CASCADE,
+  seq_order INTEGER NOT NULL,
+  target_table TEXT NOT NULL,
+  record_id INTEGER NOT NULL,
+  operation TEXT NOT NULL CHECK (operation IN ('INSERT','UPDATE')),
+  before_row_json TEXT,
+  after_row_json TEXT,
+  rolled_back INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS ix_email_logs_dedup
+  ON email_delivery_logs (dedup_key);
+CREATE INDEX IF NOT EXISTS ix_branding_history_created
+  ON branding_history (created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_role_visibility_role
+  ON role_settings_visibility (role_code);
+CREATE INDEX IF NOT EXISTS ix_excel_sync_jobs_campaign
+  ON excel_sync_jobs (campaign_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_excel_sync_changes_job
+  ON excel_sync_changes (sync_job_id, seq_order DESC);
 `;
-var POSTGRES_SCHEMA_SQL = SQLITE_SCHEMA_SQL.replace(/INTEGER PRIMARY KEY AUTOINCREMENT/g, "BIGSERIAL PRIMARY KEY").replace(/INTEGER REFERENCES/g, "BIGINT REFERENCES").replace(/INTEGER NOT NULL REFERENCES/g, "BIGINT NOT NULL REFERENCES").replace(/INTEGER UNIQUE REFERENCES/g, "BIGINT UNIQUE REFERENCES").replace(/REAL/g, "DOUBLE PRECISION").replace(/DEFAULT \(datetime\('now'\)\)/g, "DEFAULT NOW()");
+var POSTGRES_SCHEMA_SQL = SQLITE_SCHEMA_SQL.replace(/INTEGER PRIMARY KEY AUTOINCREMENT/g, "BIGSERIAL PRIMARY KEY").replace(/INTEGER REFERENCES/g, "BIGINT REFERENCES").replace(/INTEGER NOT NULL REFERENCES/g, "BIGINT NOT NULL REFERENCES").replace(/INTEGER UNIQUE REFERENCES/g, "BIGINT UNIQUE REFERENCES").replace(/INTEGER NOT NULL UNIQUE REFERENCES/g, "BIGINT NOT NULL UNIQUE REFERENCES").replace(/REAL/g, "DOUBLE PRECISION").replace(/DEFAULT \(datetime\('now'\)\)/g, "DEFAULT NOW()");
 async function ensureSchema(db) {
   const ddl = db.dialect === "postgres" ? POSTGRES_SCHEMA_SQL : SQLITE_SCHEMA_SQL;
   await db.execRaw(ddl);
+  if (db.dialect === "postgres") {
+    await db.execRaw(
+      `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS campaign_year_id BIGINT REFERENCES campaign_years(id) ON DELETE RESTRICT;
+       ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS round_label TEXT;`
+    );
+  } else {
+    const cols = await db.query(`PRAGMA table_info(campaigns)`);
+    const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has("campaign_year_id")) {
+      await db.execute(`ALTER TABLE campaigns ADD COLUMN campaign_year_id INTEGER REFERENCES campaign_years(id) ON DELETE RESTRICT`);
+    }
+    if (!colNames.has("round_label")) {
+      await db.execute(`ALTER TABLE campaigns ADD COLUMN round_label TEXT`);
+    }
+  }
 }
 
 // server/db/seed.ts
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs4 from "node:fs";
+import path4 from "node:path";
 
 // server/utils/csv.ts
 function parseCsvRecords(content) {
@@ -748,11 +1101,50 @@ function resolveCanonicalWoredaName(rawWoreda) {
 
 // server/utils/security.ts
 import crypto from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
 import jwt from "jsonwebtoken";
-var FALLBACK_JWT_SECRET = crypto.randomBytes(32).toString("hex");
+var cachedRuntimeSecrets = null;
+function getRuntimeSecrets() {
+  if (cachedRuntimeSecrets) return cachedRuntimeSecrets;
+  const dataDir = process.env.DATA_DIR ? path2.resolve(process.cwd(), process.env.DATA_DIR) : path2.resolve(process.cwd(), "data");
+  const secretsFile = path2.join(dataDir, ".runtime_secrets.json");
+  try {
+    if (fs2.existsSync(secretsFile)) {
+      const parsed = JSON.parse(fs2.readFileSync(secretsFile, "utf8"));
+      if (typeof parsed.jwtSecret === "string" && parsed.jwtSecret.length >= 32 && typeof parsed.smtpVaultSecret === "string" && parsed.smtpVaultSecret.length >= 32) {
+        cachedRuntimeSecrets = {
+          jwtSecret: parsed.jwtSecret,
+          smtpVaultSecret: parsed.smtpVaultSecret
+        };
+        return cachedRuntimeSecrets;
+      }
+    }
+  } catch {
+  }
+  const generated = {
+    jwtSecret: crypto.randomBytes(32).toString("hex"),
+    smtpVaultSecret: crypto.randomBytes(32).toString("hex")
+  };
+  try {
+    fs2.mkdirSync(dataDir, { recursive: true });
+    fs2.writeFileSync(secretsFile, JSON.stringify(generated, null, 2), { mode: 384 });
+    fs2.chmodSync(secretsFile, 384);
+  } catch {
+  }
+  cachedRuntimeSecrets = generated;
+  return cachedRuntimeSecrets;
+}
 function getJwtSecret() {
-  const configured = process.env.JWT_SECRET?.trim();
-  return configured && configured.length >= 16 ? configured : FALLBACK_JWT_SECRET;
+  const candidate = (process.env.SECRET_KEY || process.env.JWT_SECRET || "").trim();
+  if (candidate && candidate.length >= 16 && !/GENERATE_A_SECURE|CHANGE_ME|REPLACE_WITH/i.test(candidate)) {
+    return candidate;
+  }
+  return getRuntimeSecrets().jwtSecret;
+}
+function getAccessTokenExpirySeconds() {
+  const mins = Number(process.env.ACCESS_TOKEN_EXPIRE_MINUTES || 60);
+  return Number.isFinite(mins) && mins > 0 ? Math.round(mins * 60) : 3600;
 }
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -775,7 +1167,7 @@ function signAccessToken(userId, username, roleCode, jti) {
   return jwt.sign(
     { sub: String(userId), username, roleCode, jti, type: "access" },
     getJwtSecret(),
-    { expiresIn: "2h" }
+    { expiresIn: getAccessTokenExpirySeconds() }
   );
 }
 function signRefreshToken(userId, jti) {
@@ -787,6 +1179,1516 @@ function signRefreshToken(userId, jti) {
 }
 function verifyJwtToken(token) {
   return jwt.verify(token, getJwtSecret());
+}
+function getSmtpVaultKey() {
+  const dedicated = (process.env.SMTP_ENCRYPTION_KEY || "").trim();
+  const baseSecret = dedicated && dedicated.length >= 16 && !/CHANGE_ME|REPLACE_WITH|GENERATE_A_SECURE/i.test(dedicated) ? Buffer.from(dedicated, "utf8") : (() => {
+    const candidate = (process.env.SECRET_KEY || process.env.JWT_SECRET || "").trim();
+    if (candidate && candidate.length >= 16 && !/GENERATE_A_SECURE|CHANGE_ME|REPLACE_WITH/i.test(candidate)) {
+      return Buffer.from(candidate, "utf8");
+    }
+    return Buffer.from(getRuntimeSecrets().smtpVaultSecret, "utf8");
+  })();
+  return Buffer.from(
+    crypto.hkdfSync(
+      "sha256",
+      baseSecret,
+      Buffer.from("ohb-pcms-smtp-vault-salt-v1", "utf8"),
+      Buffer.from("ohb-pcms-aes-256-gcm", "utf8"),
+      32
+    )
+  );
+}
+function encryptSecret(plaintext) {
+  const key = getSmtpVaultKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString("base64")}:${tag.toString("base64")}:${encrypted.toString("base64")}`;
+}
+function decryptSecret(stored) {
+  if (!stored) return "";
+  const parts = stored.split(":");
+  if (parts.length !== 4 || parts[0] !== "v1") {
+    throw new Error("Unsupported encrypted credential format.");
+  }
+  const [, ivB64, tagB64, dataB64] = parts;
+  const key = getSmtpVaultKey();
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(ivB64, "base64"));
+  decipher.setAuthTag(Buffer.from(tagB64, "base64"));
+  const decrypted = Buffer.concat([
+    decipher.update(Buffer.from(dataB64, "base64")),
+    decipher.final()
+  ]);
+  return decrypted.toString("utf8");
+}
+
+// server/db/campaignSetup.ts
+function addDaysIso(startIso, deltaDays) {
+  const d = /* @__PURE__ */ new Date(`${startIso}T00:00:00Z`);
+  return new Date(d.getTime() + deltaDays * 864e5).toISOString().slice(0, 10);
+}
+async function initializeYearAndRounds(tx, opts) {
+  const yearNum = Number(opts.year);
+  const yearName = (opts.name || `${yearNum} Polio SIA Campaign Year`).trim();
+  const yearStatus = opts.status || "PLANNED";
+  const isActive = opts.isActive !== false ? 1 : 0;
+  const isDefault = opts.isDefault ? 1 : 0;
+  const totalDays = Math.max(1, Number(opts.totalDays || 6));
+  const divisorDays = Math.max(1, Number(opts.targetDivisorDays || 4));
+  const nopv2Doses = Math.max(1, Number(opts.nopv2DosesPerVial || 50));
+  const bopvDoses = Math.max(1, Number(opts.bopvDosesPerVial || 20));
+  const createdBy = opts.createdBy ?? null;
+  if (isDefault === 1) {
+    await tx.execute(`UPDATE campaign_years SET is_default = 0 WHERE year <> $1`, [yearNum]);
+  }
+  let yearRow = await tx.queryOne(
+    `SELECT id FROM campaign_years WHERE year = $1`,
+    [yearNum]
+  );
+  let campaignYearId;
+  if (!yearRow) {
+    campaignYearId = await tx.insertReturningId(
+      `INSERT INTO campaign_years (year, name, status, is_active, is_default, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [yearNum, yearName, yearStatus, isActive, isDefault, createdBy]
+    );
+  } else {
+    campaignYearId = Number(yearRow.id);
+    if (isDefault === 1) {
+      await tx.execute(
+        `UPDATE campaign_years SET is_default = 1, is_active = 1, updated_at = $1 WHERE id = $2`,
+        [(/* @__PURE__ */ new Date()).toISOString(), campaignYearId]
+      );
+    }
+  }
+  const templateCampaign = await tx.queryOne(
+    `SELECT campaign_id AS id FROM security_affected_areas GROUP BY campaign_id ORDER BY COUNT(*) DESC, campaign_id ASC LIMIT 1`
+  );
+  const ensureRound = async (roundNumber) => {
+    const existingRoundLink = await tx.queryOne(
+      `SELECT campaign_id FROM campaign_rounds WHERE campaign_year_id = $1 AND round_number = $2`,
+      [campaignYearId, roundNumber]
+    );
+    if (existingRoundLink) {
+      return Number(existingRoundLink.campaign_id);
+    }
+    const roundLabel = `Round ${roundNumber}`;
+    let existingCampaign = await tx.queryOne(
+      `SELECT id, status FROM campaigns WHERE campaign_year = $1 AND round_number = $2 ORDER BY id ASC LIMIT 1`,
+      [yearNum, roundNumber]
+    );
+    let campaignId;
+    let roundStatus = roundNumber === 1 && yearStatus === "ACTIVE" ? "ACTIVE" : yearStatus;
+    if (existingCampaign) {
+      campaignId = Number(existingCampaign.id);
+      roundStatus = existingCampaign.status || roundStatus;
+      await tx.execute(
+        `UPDATE campaigns SET campaign_year_id = $1, round_label = COALESCE(round_label, $2) WHERE id = $3`,
+        [campaignYearId, roundLabel, campaignId]
+      );
+    } else {
+      const startIso = roundNumber === 1 ? opts.round1StartDate || `${yearNum}-03-01` : opts.round2StartDate || `${yearNum}-09-01`;
+      const endIso = addDaysIso(startIso, totalDays - 1);
+      const code = `${yearNum}-R${roundNumber}-NOPV2-BOPV`;
+      const cname = `${yearNum} ${roundLabel} nOPV2 and bOPV Co-administration`;
+      campaignId = await tx.insertReturningId(
+        `INSERT INTO campaigns (
+          code, name, campaign_year, campaign_year_id, round_number, round_label,
+          vaccines_used_json, nopv2_doses_per_vial, bopv_doses_per_vial,
+          total_days, target_divisor_days, include_60_120m_in_total,
+          include_lost_in_wastage, wastage_alert_threshold_pct,
+          start_date, end_date, status, created_by
+        ) VALUES ($1, $2, $3, $4, $5, $6, '["nOPV2","bOPV"]', $7, $8, $9, $10, 0, 0, 15.0, $11, $12, $13, $14)`,
+        [
+          code,
+          cname,
+          yearNum,
+          campaignYearId,
+          roundNumber,
+          roundLabel,
+          nopv2Doses,
+          bopvDoses,
+          totalDays,
+          divisorDays,
+          startIso,
+          endIso,
+          roundStatus,
+          createdBy
+        ]
+      );
+      for (let d = 1; d <= totalDays; d++) {
+        await tx.execute(
+          `INSERT INTO campaign_days (campaign_id, day_number, day_label, campaign_date, day_type)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [campaignId, d, `Day ${d}`, addDaysIso(startIso, d - 1), d <= divisorDays ? "REGULAR" : "MOP_UP"]
+        );
+      }
+      await tx.execute(
+        `INSERT INTO campaign_targets (campaign_id, woreda_id, total_planned_target, created_by)
+         SELECT $1, w.id, 0, $2
+         FROM woredas w
+         WHERE w.is_active = 1
+           AND NOT EXISTS (
+             SELECT 1 FROM campaign_targets ct
+             WHERE ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+           )`,
+        [campaignId, createdBy]
+      );
+      if (templateCampaign && templateCampaign.id !== campaignId) {
+        await tx.execute(
+          `INSERT INTO security_affected_areas (
+            campaign_id, woreda_id, settlement_id, source_sn,
+            security_classification, accessibility_status, unreached_population,
+            sub_zone_note, operational_remarks
+          )
+          SELECT $1, saa.woreda_id, saa.settlement_id, saa.source_sn,
+                 saa.security_classification, 'UNDER_ASSESSMENT', 0,
+                 saa.sub_zone_note, 'Initialized security-affected settlement register for round.'
+          FROM security_affected_areas saa
+          WHERE saa.campaign_id = $2
+            AND NOT EXISTS (
+              SELECT 1 FROM security_affected_areas ex
+              WHERE ex.campaign_id = $1 AND ex.settlement_id = saa.settlement_id
+            )`,
+          [campaignId, templateCampaign.id]
+        );
+      }
+    }
+    await tx.execute(
+      `INSERT INTO campaign_rounds (campaign_year_id, round_number, campaign_id, round_label, is_active, status)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [
+        campaignYearId,
+        roundNumber,
+        campaignId,
+        roundLabel,
+        roundStatus === "ARCHIVED" ? 0 : 1,
+        roundStatus
+      ]
+    );
+    return campaignId;
+  };
+  const round1CampaignId = await ensureRound(1);
+  const round2CampaignId = await ensureRound(2);
+  return { campaignYearId, round1CampaignId, round2CampaignId };
+}
+async function syncExistingCampaignYearsAndRounds(db) {
+  const existingCampaigns = await db.query(`SELECT id, campaign_year, status FROM campaigns ORDER BY campaign_year ASC, round_number ASC, id ASC`);
+  if (existingCampaigns.length === 0) return;
+  const hasDefaultYear = await db.queryOne(
+    `SELECT id FROM campaign_years WHERE is_default = 1 LIMIT 1`
+  );
+  const distinctYears = Array.from(new Set(existingCampaigns.map((c) => Number(c.campaign_year))));
+  const activeCampaign = existingCampaigns.find((c) => c.status === "ACTIVE") || existingCampaigns[0];
+  const defaultYearNum = Number(activeCampaign.campaign_year);
+  await db.transaction(async (tx) => {
+    for (const yr of distinctYears) {
+      const hasActive = existingCampaigns.some((c) => Number(c.campaign_year) === yr && c.status === "ACTIVE");
+      await initializeYearAndRounds(tx, {
+        year: yr,
+        name: `${yr} Polio SIA Campaign Year`,
+        status: hasActive ? "ACTIVE" : "PLANNED",
+        isActive: true,
+        isDefault: !hasDefaultYear && yr === defaultYearNum
+      });
+    }
+  });
+}
+
+// server/services/emailService.ts
+import nodemailer from "nodemailer";
+var DEFAULT_SENDER_NAME = "Oromia Health Bureau \u2013 OHB-PCMS";
+var EMAIL_NOTIFICATION_EVENTS = [
+  {
+    eventKey: "NEW_USER_CREATED",
+    eventName: "New User Account Creation",
+    description: "Sent to newly provisioned OHB-PCMS officers with account confirmation and sign-in details.",
+    recipientScope: "TARGET_USER",
+    defaultEnabled: true,
+    subjectTemplate: "[{{system_name}}] Account Created for {{user_name}}",
+    bodyTemplate: "Dear {{user_name}},\n\nYour OHB-PCMS account ({{username}}) has been created for {{campaign_year}} ({{campaign_round}}) polio campaign operations.\n\nPlease sign in via the official OHB-PCMS portal on {{submission_date}} and change your initial password upon first login."
+  },
+  {
+    eventKey: "PASSWORD_RESET_REQUEST",
+    eventName: "Password Reset Requests",
+    description: "Sent when a user requests a password reset link through the sign-in portal.",
+    recipientScope: "TARGET_USER",
+    defaultEnabled: true,
+    subjectTemplate: "[{{system_name}}] Password Reset Request",
+    bodyTemplate: "Dear {{user_name}},\n\nA password reset was requested for your {{system_name}} account on {{submission_date}}.\n\nUse the secure reset link or token below within 1 hour:\n{{reset_link}}\n\nIf you did not request this change, contact your OHB Super Administrator immediately."
+  },
+  {
+    eventKey: "ADMIN_PASSWORD_RESET",
+    eventName: "Administrator-Issued Password Reset Notifications",
+    description: "Sent to a user when an administrator issues a password reset token.",
+    recipientScope: "TARGET_USER",
+    defaultEnabled: true,
+    subjectTemplate: "[{{system_name}}] Administrator Password Reset Issued",
+    bodyTemplate: "Dear {{user_name}},\n\nAn OHB-PCMS administrator issued a password reset for your account on {{submission_date}}.\n\nComplete your password update using the secure link or administrator-issued token:\n{{reset_link}}\n\nThis reset credential expires in 24 hours."
+  },
+  {
+    eventKey: "CAMPAIGN_YEAR_ACTIVATION",
+    eventName: "Campaign Year Activation",
+    description: "Notifies campaign users when an annual polio SIA campaign year is activated or set as default.",
+    recipientScope: "COORDINATORS",
+    defaultEnabled: true,
+    subjectTemplate: "[{{system_name}}] Campaign Year {{campaign_year}} Activated",
+    bodyTemplate: "Dear {{user_name}},\n\nCampaign Year {{campaign_year}} has been activated in {{system_name}} on {{submission_date}}.\n\nAll dashboards, reporting workflows, and analytics are ready for {{campaign_year}} ({{campaign_round}}) operations."
+  },
+  {
+    eventKey: "CAMPAIGN_ROUND_ACTIVATION",
+    eventName: "Campaign Round Activation",
+    description: "Notifies operational staff when Round 1 or Round 2 of a campaign year is activated.",
+    recipientScope: "COORDINATORS",
+    defaultEnabled: true,
+    subjectTemplate: "[{{system_name}}] {{campaign_year}} {{campaign_round}} Activated",
+    bodyTemplate: "Dear {{user_name}},\n\n{{campaign_round}} of Campaign Year {{campaign_year}} is now ACTIVE as of {{submission_date}}.\n\nAssigned Woreda and Zone officers may begin submitting daily administrative reports, vaccine stock ledgers, and surveillance updates."
+  },
+  {
+    eventKey: "NEW_CAMPAIGN_DATA_UPLOAD",
+    eventName: "New Campaign Data Uploads",
+    description: "Confirms when a campaign workbook import batch is validated and committed.",
+    recipientScope: "ADMINS",
+    defaultEnabled: true,
+    subjectTemplate: "[{{system_name}}] Campaign Data Uploaded ({{campaign_year}} \xB7 {{campaign_round}})",
+    bodyTemplate: "Dear {{user_name}},\n\nA campaign data upload ({{file_name}}) was successfully imported into {{system_name}} for {{campaign_year}} {{campaign_round}} on {{submission_date}}.\n\nImported rows: {{imported_count}}."
+  },
+  {
+    eventKey: "DATA_UPLOAD_FAILURE",
+    eventName: "Data Upload or Processing Failures",
+    description: "Alerts administrators and the uploader when a workbook upload or validation fails.",
+    recipientScope: "ADMINS",
+    defaultEnabled: true,
+    subjectTemplate: "[{{system_name}}] Data Upload Failure Alert ({{campaign_year}})",
+    bodyTemplate: "Dear {{user_name}},\n\nA data upload or validation failure occurred in {{system_name}} on {{submission_date}} for {{campaign_year}} {{campaign_round}}.\n\nFile: {{file_name}}\nDetails: {{error_summary}}\n\nPlease review the workbook formatting and re-submit."
+  },
+  {
+    eventKey: "IMPORTANT_SYSTEM_ALERT",
+    eventName: "Important System Alerts",
+    description: "Broadcasts critical early-warning alerts, AFP surveillance triggers, and cold-chain discrepancies.",
+    recipientScope: "ADMINS",
+    defaultEnabled: true,
+    subjectTemplate: "[{{system_name}}] Important Alert: {{alert_title}}",
+    bodyTemplate: "Dear {{user_name}},\n\nAn important system alert ({{alert_severity}}) was detected in {{system_name}} on {{submission_date}} for {{campaign_year}} {{campaign_round}}:\n\n{{alert_title}}\n{{error_summary}}\n\nSign in to the Early Warning Alerts center to review and acknowledge."
+  },
+  {
+    eventKey: "REPORTING_DEADLINE_REMINDER",
+    eventName: "Reporting Deadline Reminders",
+    description: "Reminds coordinators and officers of pending or overdue daily campaign reports.",
+    recipientScope: "COORDINATORS",
+    defaultEnabled: true,
+    subjectTemplate: "[{{system_name}}] Reporting Deadline Reminder ({{campaign_year}} \xB7 {{campaign_round}})",
+    bodyTemplate: "Dear {{user_name}},\n\nThis is a reminder to finalize and submit all pending daily campaign reports for {{campaign_year}} {{campaign_round}} as of {{submission_date}}.\n\nSummary: {{error_summary}}"
+  },
+  {
+    eventKey: "SYSTEM_MAINTENANCE",
+    eventName: "System Maintenance Notifications",
+    description: "Informs active users of scheduled OHB-PCMS maintenance windows or platform updates.",
+    recipientScope: "ALL_ACTIVE_USERS",
+    defaultEnabled: true,
+    subjectTemplate: "[{{system_name}}] Scheduled System Maintenance Notice",
+    bodyTemplate: "Dear {{user_name}},\n\nPlease note the upcoming {{system_name}} maintenance window communicated on {{submission_date}}:\n\n{{maintenance_window}}\n\nAll campaign data remains safely preserved. Contact your administrator if urgent access is required."
+  }
+];
+var EMAIL_RE = /^[^\s@<>()[\]\\,;:\s@"]+@[^\s@<>()[\]\\,;:\s@"]+\.[^\s@<>()[\]\\,;:\s@"]+$/;
+var HOST_RE = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+function isValidEmail(email) {
+  const clean = email.trim();
+  if (!clean || /[\r\n]/.test(clean) || clean.length > 254) return false;
+  return EMAIL_RE.test(clean);
+}
+function isValidSmtpHost(host) {
+  const clean = host.trim();
+  if (!clean || /[\r\n\s]/.test(clean)) return false;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) return true;
+  return HOST_RE.test(clean);
+}
+function sanitizeHeaderText(val) {
+  return val.replace(/[\r\n]+/g, " ").trim();
+}
+function escapeHtml(str) {
+  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function sanitizeSafeLink(url) {
+  const clean = url.trim();
+  if (!clean) return "";
+  if (/^https?:\/\//i.test(clean)) return clean;
+  return clean.replace(/javascript:/gi, "").replace(/data:/gi, "");
+}
+function sanitizeSmtpErrorMessage(err, secretsToRedact = []) {
+  const raw = err instanceof Error ? err.message : String(err ?? "Unknown SMTP error");
+  const code = typeof err === "object" && err && "code" in err ? String(err.code || "") : "";
+  const responseCode = typeof err === "object" && err && "responseCode" in err ? Number(err.responseCode || 0) : 0;
+  let friendly = raw;
+  if (code === "EAUTH" || responseCode === 535 || /535\b|authentication failed|invalid credentials/i.test(raw)) {
+    friendly = "SMTP authentication failed (535): please verify the SMTP username and password.";
+  } else if (code === "ECONNREFUSED") {
+    friendly = "Connection refused by the mail server. Verify SMTP host, port, and firewall access.";
+  } else if (code === "ETIMEDOUT" || code === "ESOCKETTIMEDOUT" || /timeout/i.test(raw)) {
+    friendly = "SMTP connection timed out. Check host reachability, port, or increase the connection timeout.";
+  } else if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
+    friendly = "Mail server hostname could not be resolved via DNS.";
+  } else if (/CERT_|UNABLE_TO_VERIFY|SELF_SIGNED|TLS|SSL/i.test(raw)) {
+    friendly = `TLS/SSL verification error: ${raw}`;
+  } else if (responseCode >= 550 && responseCode < 560) {
+    friendly = `Mail server rejected recipient or sender (${responseCode}). Verify sender and recipient addresses.`;
+  }
+  friendly = friendly.replace(/AUTH\s+(?:PLAIN|LOGIN)\s+[A-Za-z0-9+/=]+/gi, "AUTH [REDACTED]").replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]").replace(/resetToken=[A-Za-z0-9_-]+/gi, "resetToken=[REDACTED]");
+  for (const secret of secretsToRedact) {
+    if (secret && secret.length >= 3) {
+      friendly = friendly.split(secret).join("[REDACTED]");
+    }
+  }
+  return friendly.slice(0, 500);
+}
+function isTransientSmtpError(err) {
+  const code = typeof err === "object" && err && "code" in err ? String(err.code || "") : "";
+  const responseCode = typeof err === "object" && err && "responseCode" in err ? Number(err.responseCode || 0) : 0;
+  if (["ETIMEDOUT", "ECONNRESET", "EAI_AGAIN", "ESOCKET", "EPIPE"].includes(code)) return true;
+  if (responseCode >= 400 && responseCode < 500) return true;
+  return false;
+}
+async function seedEmailSettingsAndTemplates(db) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  for (const item of EMAIL_NOTIFICATION_EVENTS) {
+    const existingSetting = await db.queryOne(
+      `SELECT event_key FROM email_notification_settings WHERE event_key = $1`,
+      [item.eventKey]
+    );
+    if (!existingSetting) {
+      await db.execute(
+        `INSERT INTO email_notification_settings (event_key, event_name, description, is_enabled, recipient_scope, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [item.eventKey, item.eventName, item.description, item.defaultEnabled ? 1 : 0, item.recipientScope, now]
+      );
+    }
+    const existingTpl = await db.queryOne(
+      `SELECT event_key FROM email_templates WHERE event_key = $1`,
+      [item.eventKey]
+    );
+    if (!existingTpl) {
+      await db.execute(
+        `INSERT INTO email_templates (event_key, subject_template, body_template, sender_name, updated_at)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [item.eventKey, item.subjectTemplate, item.bodyTemplate, DEFAULT_SENDER_NAME, now]
+      );
+    }
+  }
+}
+function mapSmtpRowToPublic(row) {
+  if (!row) {
+    return {
+      id: null,
+      smtpHost: "",
+      smtpPort: 587,
+      encryption: "STARTTLS",
+      smtpUsername: "",
+      hasPassword: false,
+      senderName: DEFAULT_SENDER_NAME,
+      senderEmail: "",
+      replyToEmail: "",
+      connectionTimeoutSec: 15,
+      validateCertificates: true,
+      isEnabled: false,
+      lastTestedAt: null,
+      lastTestStatus: null,
+      lastTestMessage: null,
+      updatedAt: null
+    };
+  }
+  return {
+    id: row.id,
+    smtpHost: row.smtp_host,
+    smtpPort: Number(row.smtp_port),
+    encryption: row.encryption,
+    smtpUsername: row.smtp_username || "",
+    hasPassword: Boolean(row.smtp_password_encrypted),
+    senderName: row.sender_name || DEFAULT_SENDER_NAME,
+    senderEmail: row.sender_email,
+    replyToEmail: row.reply_to_email || "",
+    connectionTimeoutSec: Number(row.connection_timeout_sec || 15),
+    validateCertificates: Boolean(row.validate_certificates),
+    isEnabled: Boolean(row.is_enabled),
+    lastTestedAt: row.last_tested_at,
+    lastTestStatus: row.last_test_status,
+    lastTestMessage: row.last_test_message,
+    updatedAt: row.updated_at
+  };
+}
+async function getPublicSmtpConfig(db) {
+  const row = await db.queryOne(`SELECT * FROM smtp_configurations ORDER BY id DESC LIMIT 1`);
+  return mapSmtpRowToPublic(row);
+}
+function validateSmtpConfigInput(input) {
+  if (!input.smtpHost || !isValidSmtpHost(input.smtpHost)) {
+    return "A valid SMTP host (hostname or IPv4 address) is required.";
+  }
+  const port = Number(input.smtpPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return "SMTP port must be a valid integer between 1 and 65535 (e.g., 25, 465, or 587).";
+  }
+  if (!["NONE", "SSL_TLS", "STARTTLS"].includes(input.encryption)) {
+    return "Encryption must be NONE, SSL_TLS, or STARTTLS.";
+  }
+  if (!input.senderName || !sanitizeHeaderText(input.senderName)) {
+    return "Sender name is required.";
+  }
+  if (!input.senderEmail || !isValidEmail(input.senderEmail)) {
+    return "A valid official Sender Email address is required.";
+  }
+  if (input.replyToEmail && input.replyToEmail.trim() !== "" && !isValidEmail(input.replyToEmail)) {
+    return "Reply-To Email must be a valid email address.";
+  }
+  const timeout = Number(input.connectionTimeoutSec);
+  if (!Number.isInteger(timeout) || timeout < 3 || timeout > 120) {
+    return "Connection timeout must be between 3 and 120 seconds.";
+  }
+  return null;
+}
+async function saveSmtpConfig(db, input, actorUserId) {
+  const validationError = validateSmtpConfigInput(input);
+  if (validationError) {
+    throw new Error(`VALIDATION:${validationError}`);
+  }
+  const existing = await db.queryOne(`SELECT * FROM smtp_configurations ORDER BY id DESC LIMIT 1`);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  let passwordEncrypted = existing?.smtp_password_encrypted ?? null;
+  if (input.clearPassword) {
+    passwordEncrypted = null;
+  } else if (typeof input.smtpPassword === "string" && input.smtpPassword.length > 0) {
+    passwordEncrypted = encryptSecret(input.smtpPassword);
+  }
+  const params = [
+    input.smtpHost.trim(),
+    Number(input.smtpPort),
+    input.encryption,
+    input.smtpUsername?.trim() || null,
+    passwordEncrypted,
+    sanitizeHeaderText(input.senderName),
+    input.senderEmail.trim().toLowerCase(),
+    input.replyToEmail?.trim() ? input.replyToEmail.trim().toLowerCase() : null,
+    Number(input.connectionTimeoutSec),
+    input.validateCertificates === false ? 0 : 1,
+    input.isEnabled ? 1 : 0,
+    actorUserId,
+    now
+  ];
+  if (existing) {
+    await db.execute(
+      `UPDATE smtp_configurations SET
+        smtp_host = $1,
+        smtp_port = $2,
+        encryption = $3,
+        smtp_username = $4,
+        smtp_password_encrypted = $5,
+        sender_name = $6,
+        sender_email = $7,
+        reply_to_email = $8,
+        connection_timeout_sec = $9,
+        validate_certificates = $10,
+        is_enabled = $11,
+        updated_by = $12,
+        updated_at = $13
+       WHERE id = $14`,
+      [...params, existing.id]
+    );
+  } else {
+    await db.execute(
+      `INSERT INTO smtp_configurations (
+        smtp_host, smtp_port, encryption, smtp_username, smtp_password_encrypted,
+        sender_name, sender_email, reply_to_email, connection_timeout_sec,
+        validate_certificates, is_enabled, updated_by, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)`,
+      params
+    );
+  }
+  return getPublicSmtpConfig(db);
+}
+async function setSmtpEnabled(db, isEnabled, actorUserId) {
+  const existing = await db.queryOne(`SELECT * FROM smtp_configurations ORDER BY id DESC LIMIT 1`);
+  if (!existing) {
+    throw new Error("VALIDATION:Configure and save SMTP settings before enabling or disabling email delivery.");
+  }
+  await db.execute(
+    `UPDATE smtp_configurations SET is_enabled = $1, updated_by = $2, updated_at = $3 WHERE id = $4`,
+    [isEnabled ? 1 : 0, actorUserId, (/* @__PURE__ */ new Date()).toISOString(), existing.id]
+  );
+  return getPublicSmtpConfig(db);
+}
+async function resolveSmtpRuntime(db, overrideInput) {
+  const existing = await db.queryOne(`SELECT * FROM smtp_configurations ORDER BY id DESC LIMIT 1`);
+  if (!existing && !overrideInput?.smtpHost) return null;
+  let password = "";
+  if (overrideInput && typeof overrideInput.smtpPassword === "string" && overrideInput.smtpPassword.length > 0) {
+    password = overrideInput.smtpPassword;
+  } else if (existing?.smtp_password_encrypted && !overrideInput?.clearPassword) {
+    password = decryptSecret(existing.smtp_password_encrypted);
+  }
+  return {
+    rowId: existing?.id ?? null,
+    host: (overrideInput?.smtpHost ?? existing?.smtp_host ?? "").trim(),
+    port: Number(overrideInput?.smtpPort ?? existing?.smtp_port ?? 587),
+    encryption: overrideInput?.encryption ?? existing?.encryption ?? "STARTTLS",
+    username: (overrideInput?.smtpUsername ?? existing?.smtp_username ?? "").trim(),
+    password,
+    senderName: sanitizeHeaderText(overrideInput?.senderName ?? existing?.sender_name ?? DEFAULT_SENDER_NAME),
+    senderEmail: (overrideInput?.senderEmail ?? existing?.sender_email ?? "").trim(),
+    replyToEmail: (overrideInput?.replyToEmail ?? existing?.reply_to_email ?? "").trim(),
+    timeoutMs: Math.max(3e3, Math.min(12e4, Number(overrideInput?.connectionTimeoutSec ?? existing?.connection_timeout_sec ?? 15) * 1e3)),
+    validateCertificates: overrideInput?.validateCertificates !== void 0 ? Boolean(overrideInput.validateCertificates) : Boolean(existing?.validate_certificates ?? 1),
+    isEnabled: overrideInput?.isEnabled !== void 0 ? Boolean(overrideInput.isEnabled) : Boolean(existing?.is_enabled ?? 0)
+  };
+}
+var customTransportFactory = null;
+function buildTransporter(runtime) {
+  const transportOpts = {
+    host: runtime.host,
+    port: runtime.port,
+    secure: runtime.encryption === "SSL_TLS",
+    requireTLS: runtime.encryption === "STARTTLS",
+    ignoreTLS: runtime.encryption === "NONE",
+    connectionTimeout: runtime.timeoutMs,
+    greetingTimeout: runtime.timeoutMs,
+    socketTimeout: runtime.timeoutMs,
+    tls: {
+      rejectUnauthorized: runtime.validateCertificates,
+      minVersion: "TLSv1.2"
+    },
+    ...runtime.username ? {
+      auth: {
+        user: runtime.username,
+        pass: runtime.password
+      }
+    } : {}
+  };
+  if (customTransportFactory) {
+    return customTransportFactory(transportOpts);
+  }
+  return nodemailer.createTransport(transportOpts);
+}
+function interpolateTemplate(template, variables) {
+  return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, key) => {
+    return key in variables ? variables[key] : "";
+  });
+}
+function renderOhbEmailHtml(params) {
+  const safeSender = escapeHtml(params.senderName || DEFAULT_SENDER_NAME);
+  const safeSubject = escapeHtml(params.subject);
+  const paragraphs = params.bodyText.split(/\n{2,}/).map((block) => {
+    const lines = block.split("\n").map((line) => {
+      const urlMatch = line.match(/(https?:\/\/[^\s]+)/i);
+      if (urlMatch) {
+        const safeUrl = sanitizeSafeLink(urlMatch[1]);
+        const before = escapeHtml(line.slice(0, urlMatch.index));
+        const after = escapeHtml(line.slice((urlMatch.index || 0) + urlMatch[1].length));
+        return `${before}<a href="${escapeHtml(safeUrl)}" style="color:#3A99CF;font-weight:bold;text-decoration:underline;word-break:break-all;">${escapeHtml(safeUrl)}</a>${after}`;
+      }
+      return escapeHtml(line);
+    });
+    return `<p style="margin:0 0 14px 0;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;color:#1e293b;">${lines.join("<br/>")}</p>`;
+  }).join("");
+  const contextMeta = [
+    params.campaignYear ? `Campaign Year: ${escapeHtml(params.campaignYear)}` : "",
+    params.campaignRound ? `Round: ${escapeHtml(params.campaignRound)}` : ""
+  ].filter(Boolean).join(" &middot; ");
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>${safeSubject}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#F5F7FA;font-family:Arial,Helvetica,sans-serif;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F5F7FA;padding:24px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="600" cellspacing="0" cellpadding="0" border="0" style="max-width:600px;width:100%;background-color:#FFFFFF;border:1px solid #e2e8f0;border-radius:6px;overflow:hidden;">
+          <tr>
+            <td style="height:5px;background-color:#485EA9;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+                <tr>
+                  <td width="50%" style="height:5px;background-color:#485EA9;"></td>
+                  <td width="35%" style="height:5px;background-color:#3A99CF;"></td>
+                  <td width="15%" style="height:5px;background-color:#D29441;"></td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:20px 24px;border-bottom:1px solid #e2e8f0;background-color:#FFFFFF;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+                <tr>
+                  <td width="44" valign="middle">
+                    <div style="width:38px;height:38px;border-radius:6px;background-color:#485EA9;color:#FFFFFF;font-family:Arial,Helvetica,sans-serif;font-weight:bold;font-size:13px;line-height:38px;text-align:center;border:2px solid #3A99CF;">OHB</div>
+                  </td>
+                  <td valign="middle" style="padding-left:12px;">
+                    <div style="font-family:Arial,Helvetica,sans-serif;font-weight:bold;font-size:15px;color:#485EA9;">${safeSender}</div>
+                    <div style="font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#475569;margin-top:2px;">Polio Campaign Management System (OHB-PCMS)</div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          ${contextMeta ? `<tr><td style="padding:10px 24px;background-color:#F5F7FA;border-bottom:1px solid #e2e8f0;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:bold;color:#485EA9;">${contextMeta}</td></tr>` : ""}
+          <tr>
+            <td style="padding:24px;">
+              <h1 style="margin:0 0 16px 0;font-family:Arial,Helvetica,sans-serif;font-size:17px;font-weight:bold;color:#485EA9;">${safeSubject}</h1>
+              ${paragraphs}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:14px 24px;background-color:#F5F7FA;border-top:1px solid #e2e8f0;font-family:Arial,Helvetica,sans-serif;font-size:11px;color:#64748b;">
+              <span style="color:#485EA9;font-weight:bold;">Oromia Health Bureau</span> &middot; Polio Eradication &amp; SIA Operations
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+  const text = `${params.senderName || DEFAULT_SENDER_NAME}
+${params.subject}
+
+${params.bodyText}
+
+--
+Oromia Health Bureau \xB7 Polio Eradication & SIA Operations`;
+  return { html, text };
+}
+async function testSmtpConnection(db, overrideInput) {
+  const runtime = await resolveSmtpRuntime(db, overrideInput);
+  const testedAt = (/* @__PURE__ */ new Date()).toISOString();
+  if (!runtime || !runtime.host) {
+    return {
+      ok: false,
+      status: "FAILED",
+      message: "SMTP host is not configured. Save or enter an SMTP host before testing.",
+      testedAt
+    };
+  }
+  if (!isValidSmtpHost(runtime.host)) {
+    return {
+      ok: false,
+      status: "FAILED",
+      message: "SMTP host format is invalid.",
+      testedAt
+    };
+  }
+  const transporter = buildTransporter(runtime);
+  try {
+    await transporter.verify();
+    const okMsg = `Verified connection to ${runtime.host}:${runtime.port} (${runtime.encryption}).`;
+    if (runtime.rowId) {
+      await db.execute(
+        `UPDATE smtp_configurations SET last_tested_at = $1, last_test_status = 'SUCCESS', last_test_message = $2 WHERE id = $3`,
+        [testedAt, okMsg, runtime.rowId]
+      );
+    }
+    return { ok: true, status: "SUCCESS", message: okMsg, testedAt };
+  } catch (err) {
+    const cleanMsg = sanitizeSmtpErrorMessage(err, [runtime.password]);
+    if (runtime.rowId) {
+      await db.execute(
+        `UPDATE smtp_configurations SET last_tested_at = $1, last_test_status = 'FAILED', last_test_message = $2 WHERE id = $3`,
+        [testedAt, cleanMsg, runtime.rowId]
+      );
+    }
+    return { ok: false, status: "FAILED", message: cleanMsg, testedAt };
+  } finally {
+    try {
+      transporter.close?.();
+    } catch {
+    }
+  }
+}
+async function deliverSingleEmail(db, runtime, params) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const cleanRecipient = params.recipientEmail.trim().toLowerCase();
+  const cleanSubject = sanitizeHeaderText(params.subject);
+  const logId = await db.insertReturningId(
+    `INSERT INTO email_delivery_logs (
+      dedup_key, recipient_email, recipient_name, subject, notification_type,
+      delivery_status, attempt_count, triggered_by_user_id, created_at
+    ) VALUES ($1,$2,$3,$4,$5,'QUEUED',0,$6,$7)`,
+    [
+      params.dedupKey ?? null,
+      cleanRecipient,
+      params.recipientName ?? null,
+      cleanSubject,
+      params.notificationType,
+      params.triggeredByUserId ?? null,
+      now
+    ]
+  );
+  if (!isValidEmail(cleanRecipient)) {
+    const errMsg = "Invalid recipient email address format.";
+    await db.execute(
+      `UPDATE email_delivery_logs SET delivery_status = 'FAILED', error_message = $1 WHERE id = $2`,
+      [errMsg, logId]
+    );
+    return { logId, status: "FAILED", messageId: null, errorMessage: errMsg };
+  }
+  const { html, text } = renderOhbEmailHtml({
+    senderName: runtime.senderName,
+    subject: cleanSubject,
+    bodyText: params.bodyText,
+    campaignYear: params.campaignYear,
+    campaignRound: params.campaignRound
+  });
+  const maxAttempts = 3;
+  let lastError = null;
+  const redactions = [runtime.password, ...params.secretsToRedact || []];
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const transporter = buildTransporter(runtime);
+    try {
+      const info = await transporter.sendMail({
+        from: `"${sanitizeHeaderText(runtime.senderName)}" <${runtime.senderEmail}>`,
+        to: cleanRecipient,
+        ...runtime.replyToEmail ? { replyTo: runtime.replyToEmail } : {},
+        subject: cleanSubject,
+        text,
+        html,
+        dsn: {
+          id: `ohb-${logId}-${attempt}`,
+          return: "headers",
+          notify: ["success", "failure"],
+          recipient: runtime.senderEmail
+        }
+      });
+      const accepted = Array.isArray(info.accepted) ? info.accepted.map((a) => String(a).toLowerCase()) : [];
+      const rejected = Array.isArray(info.rejected) ? info.rejected.map((r) => String(r).toLowerCase()) : [];
+      const serverResp = String(info.response || "").slice(0, 300);
+      if (accepted.length === 0 || rejected.includes(cleanRecipient) && !accepted.includes(cleanRecipient)) {
+        const rejMsg = `Recipient rejected by mail server${serverResp ? `: ${serverResp}` : "."}`;
+        await db.execute(
+          `UPDATE email_delivery_logs SET delivery_status = 'FAILED', attempt_count = $1, smtp_response = $2, error_message = $3 WHERE id = $4`,
+          [attempt, serverResp || null, rejMsg, logId]
+        );
+        return { logId, status: "FAILED", messageId: info.messageId || null, errorMessage: rejMsg };
+      }
+      const hasDeliveryConfirmation = /\b250\s+2\.0\.0\b|\bDSN\b|delivery[- ]confirmed/i.test(serverResp);
+      const finalStatus = hasDeliveryConfirmation ? "DELIVERY_CONFIRMED" : "SENT";
+      const sentAt = (/* @__PURE__ */ new Date()).toISOString();
+      await db.execute(
+        `UPDATE email_delivery_logs SET
+          delivery_status = $1,
+          attempt_count = $2,
+          provider_message_id = $3,
+          smtp_response = $4,
+          error_message = NULL,
+          sent_at = $5,
+          confirmed_at = $6
+         WHERE id = $7`,
+        [
+          finalStatus,
+          attempt,
+          info.messageId || null,
+          serverResp || null,
+          sentAt,
+          hasDeliveryConfirmation ? sentAt : null,
+          logId
+        ]
+      );
+      return { logId, status: finalStatus, messageId: info.messageId || null, errorMessage: null };
+    } catch (err) {
+      lastError = err;
+      await db.execute(`UPDATE email_delivery_logs SET attempt_count = $1 WHERE id = $2`, [attempt, logId]);
+      if (attempt < maxAttempts && isTransientSmtpError(err)) {
+        await new Promise((r) => setTimeout(r, attempt * 350));
+        continue;
+      }
+      break;
+    } finally {
+      try {
+        transporter.close?.();
+      } catch {
+      }
+    }
+  }
+  const cleanErr = sanitizeSmtpErrorMessage(lastError, redactions);
+  await db.execute(
+    `UPDATE email_delivery_logs SET delivery_status = 'FAILED', error_message = $1 WHERE id = $2`,
+    [cleanErr, logId]
+  );
+  return { logId, status: "FAILED", messageId: null, errorMessage: cleanErr };
+}
+async function sendTestEmail(db, params) {
+  if (!isValidEmail(params.recipientEmail)) {
+    return { ok: false, status: "FAILED", logId: null, message: "Enter a valid recipient email address." };
+  }
+  const runtime = await resolveSmtpRuntime(db, params.overrideInput);
+  if (!runtime || !runtime.host || !isValidEmail(runtime.senderEmail)) {
+    return {
+      ok: false,
+      status: "FAILED",
+      logId: null,
+      message: "Configure and save a valid SMTP host and official Sender Email before sending a test email."
+    };
+  }
+  const result = await deliverSingleEmail(db, runtime, {
+    recipientEmail: params.recipientEmail,
+    recipientName: params.actorName || "SMTP Test Recipient",
+    subject: "OHB-PCMS SMTP Configuration Test Email",
+    bodyText: `This is an automated verification email from the Oromia Health Bureau Polio Campaign Management System (OHB-PCMS).
+
+SMTP Host: ${runtime.host}:${runtime.port} (${runtime.encryption})
+Tested by: ${params.actorName || "Super Administrator"}
+Timestamp: ${(/* @__PURE__ */ new Date()).toISOString()}`,
+    notificationType: "TEST_EMAIL",
+    triggeredByUserId: params.actorUserId
+  });
+  if (result.status === "FAILED") {
+    return {
+      ok: false,
+      status: "FAILED",
+      logId: result.logId,
+      message: result.errorMessage || "Failed to deliver test email."
+    };
+  }
+  return {
+    ok: true,
+    status: result.status,
+    logId: result.logId,
+    message: result.status === "DELIVERY_CONFIRMED" ? `Test email confirmed by SMTP server for ${params.recipientEmail}.` : `Test email accepted by SMTP server (status: ${result.status}) for ${params.recipientEmail}.`
+  };
+}
+async function sendEmailNotification(db, options) {
+  const runtime = await resolveSmtpRuntime(db);
+  if (!runtime || !runtime.isEnabled || !runtime.host || !isValidEmail(runtime.senderEmail)) {
+    return { skipped: true, reason: "SMTP_DISABLED_OR_UNCONFIGURED", sentCount: 0, failedCount: 0 };
+  }
+  const setting = await db.queryOne(`SELECT event_key, is_enabled, recipient_scope FROM email_notification_settings WHERE event_key = $1`, [
+    options.eventKey
+  ]);
+  if (!setting || !setting.is_enabled) {
+    return { skipped: true, reason: "EVENT_DISABLED", sentCount: 0, failedCount: 0 };
+  }
+  const template = await db.queryOne(`SELECT subject_template, body_template, sender_name FROM email_templates WHERE event_key = $1`, [
+    options.eventKey
+  ]);
+  if (!template) {
+    return { skipped: true, reason: "TEMPLATE_NOT_FOUND", sentCount: 0, failedCount: 0 };
+  }
+  let recipientList = options.recipients ?? [];
+  if (recipientList.length === 0) {
+    if (setting.recipient_scope === "ADMINS") {
+      const rows = await db.query(
+        `SELECT u.email, u.full_name FROM users u JOIN roles r ON r.id = u.role_id
+         WHERE u.is_active = 1 AND r.code IN ('SUPER_ADMIN','REGIONAL_ADMIN')`
+      );
+      recipientList = rows.map((r) => ({ email: r.email, name: r.full_name }));
+    } else if (setting.recipient_scope === "COORDINATORS") {
+      const rows = await db.query(
+        `SELECT u.email, u.full_name FROM users u JOIN roles r ON r.id = u.role_id
+         WHERE u.is_active = 1 AND r.code IN ('SUPER_ADMIN','REGIONAL_ADMIN','REGIONAL_COORDINATOR','ZONE_COORDINATOR','WOREDA_ADMIN')`
+      );
+      recipientList = rows.map((r) => ({ email: r.email, name: r.full_name }));
+    } else if (setting.recipient_scope === "ALL_ACTIVE_USERS") {
+      const rows = await db.query(
+        `SELECT email, full_name FROM users WHERE is_active = 1`
+      );
+      recipientList = rows.map((r) => ({ email: r.email, name: r.full_name }));
+    }
+  }
+  const uniqueMap = /* @__PURE__ */ new Map();
+  for (const r of recipientList) {
+    const clean = r.email?.trim().toLowerCase();
+    if (clean && isValidEmail(clean) && !uniqueMap.has(clean)) {
+      uniqueMap.set(clean, { email: clean, name: r.name });
+    }
+  }
+  const targets = Array.from(uniqueMap.values());
+  if (targets.length === 0) {
+    return { skipped: true, reason: "NO_RECIPIENTS", sentCount: 0, failedCount: 0 };
+  }
+  let fallbackYear = "";
+  let fallbackRound = "";
+  if (!options.variables?.campaign_year || !options.variables?.campaign_round) {
+    const activeCamp = await db.queryOne(
+      `SELECT campaign_year, round_label, round_number FROM campaigns WHERE status = 'ACTIVE' ORDER BY campaign_year DESC, round_number ASC LIMIT 1`
+    );
+    if (activeCamp) {
+      fallbackYear = String(activeCamp.campaign_year);
+      fallbackRound = activeCamp.round_label || `Round ${activeCamp.round_number}`;
+    }
+  }
+  const effectiveRuntime = {
+    ...runtime,
+    senderName: sanitizeHeaderText(template.sender_name || runtime.senderName)
+  };
+  let sentCount = 0;
+  let failedCount = 0;
+  for (const recipient of targets) {
+    const perRecipientDedup = options.dedupKey ? `${options.dedupKey}::${recipient.email}` : void 0;
+    if (perRecipientDedup) {
+      const alreadyLogged = await db.queryOne(
+        `SELECT id FROM email_delivery_logs WHERE dedup_key = $1 AND delivery_status IN ('QUEUED','SENT','DELIVERY_CONFIRMED')`,
+        [perRecipientDedup]
+      );
+      if (alreadyLogged) {
+        continue;
+      }
+    }
+    const vars = {
+      system_name: "OHB-PCMS",
+      user_name: recipient.name || recipient.email,
+      campaign_year: String(options.variables?.campaign_year ?? fallbackYear),
+      campaign_round: String(options.variables?.campaign_round ?? fallbackRound),
+      submission_date: String(options.variables?.submission_date ?? (/* @__PURE__ */ new Date()).toISOString().slice(0, 16).replace("T", " ") + " UTC"),
+      reset_link: String(options.variables?.reset_link ?? "")
+    };
+    if (options.variables) {
+      for (const [k, v] of Object.entries(options.variables)) {
+        if (v !== void 0 && v !== null) vars[k] = String(v);
+      }
+    }
+    const subject = interpolateTemplate(template.subject_template, vars);
+    const bodyText = interpolateTemplate(template.body_template, vars);
+    const res = await deliverSingleEmail(db, effectiveRuntime, {
+      recipientEmail: recipient.email,
+      recipientName: recipient.name,
+      subject,
+      bodyText,
+      notificationType: options.eventKey,
+      dedupKey: perRecipientDedup,
+      triggeredByUserId: options.triggeredByUserId,
+      campaignYear: vars.campaign_year,
+      campaignRound: vars.campaign_round,
+      secretsToRedact: options.secretsToRedact
+    });
+    if (res.status === "FAILED") failedCount++;
+    else sentCount++;
+  }
+  return { skipped: false, sentCount, failedCount };
+}
+
+// server/services/brandingService.ts
+import crypto2 from "node:crypto";
+import fs3 from "node:fs";
+import path3 from "node:path";
+var BRANDING_ASSET_SLOTS = [
+  "primary_logo",
+  "secondary_logo",
+  "login_logo",
+  "sidebar_logo",
+  "footer_logo",
+  "mobile_logo",
+  "login_background",
+  "favicon_ico",
+  "favicon_png",
+  "favicon_svg",
+  "apple_touch_icon"
+];
+var OFFICIAL_OHB_BRANDING = {
+  systemName: "OHB-PCMS",
+  fullName: "Oromia Health Bureau \xB7 Polio Campaign Management System",
+  shortName: "OHB-PCMS",
+  organizationName: "Oromia Health Bureau",
+  tagline: "Polio Eradication & SIA Operations",
+  footerText: "Oromia Health Bureau \xB7 Polio Eradication & SIA Operations",
+  contactInfo: "",
+  copyrightText: "\xA9 Oromia Health Bureau",
+  loginWelcomeHeading: "Sign In to OHB-PCMS",
+  loginSubtitle: "Oromia Health Bureau \xB7 Polio Campaign Management System",
+  loginDescription: "Real-time SIA vaccination monitoring, nOPV2/bOPV cold-chain accountability, AFP/AEFI surveillance, and security-affected settlement tracking.",
+  loginFooterText: "Oromia Health Bureau \xB7 Polio Eradication & SIA Operations",
+  loginAnnouncement: "",
+  primaryColor: "#3A99CF",
+  secondaryColor: "#485EA9",
+  accentColor: "#D29441",
+  sidebarBg: "#FFFFFF",
+  headerBg: "#FFFFFF",
+  buttonBg: "#485EA9",
+  buttonTextColor: "#FFFFFF",
+  dashboardBg: "#F5F7FA",
+  cardBg: "#FFFFFF",
+  cardBorderColor: "#E2E8F0",
+  textPrimary: "#0F172A",
+  textSecondary: "#475569",
+  footerBg: "#FFFFFF",
+  footerTextColor: "#475569",
+  borderRadiusPx: 8,
+  headingFont: "Arial Bold",
+  bodyFont: "Arial Regular",
+  logoMaxHeightPx: 40,
+  showFooterBranding: true,
+  headerStyle: "light",
+  sidebarStyle: "light",
+  buttonStyle: "solid",
+  cardStyle: "bordered",
+  publishedAt: null,
+  updatedAt: null
+};
+var OFFICIAL_OHB_PRELOADER_CONFIG = {
+  enabled: true,
+  durationSec: 10,
+  animationStyle: "opv_vaccination",
+  bgStyle: "ohb_light",
+  animationSize: "standard",
+  showCampaignInfo: true,
+  welcomeTitle: "OROMIA HEALTH BUREAU",
+  welcomeSubtitle: "Polio Eradication & SIA Operations",
+  vaccinationMessage: "Protecting Every Child Against Polio",
+  campaignSlogan: "Together for a Polio-Free Oromia",
+  updatedAt: null
+};
+var CONFIGURABLE_SETTINGS_SECTIONS = [
+  {
+    key: "campaignSettings",
+    label: "Campaigns, Years, Rounds & Targets",
+    category: "Settings",
+    description: "Campaign years, rounds, doses/vial rules, reporting days, and planned targets"
+  },
+  {
+    key: "users",
+    label: "Users & Geographical Access",
+    category: "Administration",
+    description: "User directory, role governance, and geographical assignment controls"
+  },
+  {
+    key: "importExport",
+    label: "Reports, Excel/CSV Import & Export",
+    category: "Reporting",
+    description: "Structured PDF/XLSX/CSV reports and combined workbook ingestion"
+  },
+  {
+    key: "auditNotifications",
+    label: "Audit Log & Notifications",
+    category: "Governance",
+    description: "System notifications and immutable audit trail viewer"
+  },
+  {
+    key: "earlyWarnings",
+    label: "Early Warning Alerts",
+    category: "Operations",
+    description: "Automated early warning alerts and coordinator acknowledgements"
+  },
+  {
+    key: "dailyReports",
+    label: "Daily Reporting",
+    category: "Operations",
+    description: "Daily woreda and settlement reporting workflow"
+  },
+  {
+    key: "vaccines",
+    label: "Vaccine Management",
+    category: "Operations",
+    description: "nOPV2 & bOPV cold-chain accountability and wastage monitoring"
+  },
+  {
+    key: "securityAreas",
+    label: "Security-Affected Areas",
+    category: "Operations",
+    description: "Security-affected settlement accessibility and unreached population tracking"
+  },
+  {
+    key: "surveillance",
+    label: "Surveillance (AFP / AEFI)",
+    category: "Operations",
+    description: "Acute Flaccid Paralysis and AEFI alert registry"
+  },
+  {
+    key: "zeroDose",
+    label: "Zero-Dose & Under-Vaccinated",
+    category: "Operations",
+    description: "Zero-dose and under-vaccinated child identification and linkage"
+  },
+  {
+    key: "teamsAndSocMob",
+    label: "Teams & Social Mobilization",
+    category: "Operations",
+    description: "Vaccination team deployment and caregiver outreach metrics"
+  }
+];
+function getBrandingUploadDir() {
+  const dir = path3.resolve(process.cwd(), process.env.UPLOAD_DIR || "./uploads", "branding");
+  if (!fs3.existsSync(dir)) {
+    fs3.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+function resolveSafeBrandingAssetPath(relativePath) {
+  const baseDir = getBrandingUploadDir();
+  const cleanRel = relativePath.replace(/^[/\\]+/, "");
+  const resolved = path3.resolve(baseDir, path3.basename(cleanRel));
+  if (!resolved.startsWith(baseDir + path3.sep) && resolved !== baseDir) {
+    return null;
+  }
+  return resolved;
+}
+function isValidHexColor(val) {
+  return typeof val === "string" && /^#[0-9A-Fa-f]{6}$/.test(val.trim());
+}
+function sanitizeHexColor(val, fallback) {
+  return isValidHexColor(val) ? val.trim().toUpperCase() : fallback;
+}
+function sanitizeText(val, fallback, maxLen = 240) {
+  if (typeof val !== "string") return fallback;
+  return val.trim().slice(0, maxLen);
+}
+function sanitizePreloaderConfig(raw, fallback = OFFICIAL_OHB_PRELOADER_CONFIG) {
+  const input = raw && typeof raw === "object" ? raw : {};
+  const rawDuration = Number(input.durationSec ?? fallback.durationSec);
+  const durationSec = Number.isFinite(rawDuration) ? Math.min(30, Math.max(3, Math.round(rawDuration))) : OFFICIAL_OHB_PRELOADER_CONFIG.durationSec;
+  const animationStyle = ["opv_vaccination", "child_immunization", "community_outreach"].includes(
+    String(input.animationStyle)
+  ) ? String(input.animationStyle) : fallback.animationStyle;
+  const bgStyle = ["ohb_light", "soft_sky", "clean_white"].includes(String(input.bgStyle)) ? String(input.bgStyle) : fallback.bgStyle;
+  const animationSize = ["compact", "standard", "large"].includes(String(input.animationSize)) ? String(input.animationSize) : fallback.animationSize;
+  return {
+    enabled: input.enabled == null ? fallback.enabled : Boolean(input.enabled),
+    durationSec,
+    animationStyle,
+    bgStyle,
+    animationSize,
+    showCampaignInfo: input.showCampaignInfo == null ? fallback.showCampaignInfo : Boolean(input.showCampaignInfo),
+    welcomeTitle: sanitizeText(input.welcomeTitle, fallback.welcomeTitle, 120) || OFFICIAL_OHB_PRELOADER_CONFIG.welcomeTitle,
+    welcomeSubtitle: sanitizeText(input.welcomeSubtitle, fallback.welcomeSubtitle, 160) || OFFICIAL_OHB_PRELOADER_CONFIG.welcomeSubtitle,
+    vaccinationMessage: sanitizeText(input.vaccinationMessage, fallback.vaccinationMessage, 160) || OFFICIAL_OHB_PRELOADER_CONFIG.vaccinationMessage,
+    campaignSlogan: sanitizeText(input.campaignSlogan, fallback.campaignSlogan, 160) || OFFICIAL_OHB_PRELOADER_CONFIG.campaignSlogan,
+    updatedAt: fallback.updatedAt
+  };
+}
+async function getPreloaderConfig(db) {
+  const row = await db.queryOne(
+    `SELECT value_json, updated_at FROM system_settings WHERE key = 'preloader_config'`
+  );
+  if (!row) return { ...OFFICIAL_OHB_PRELOADER_CONFIG };
+  try {
+    const parsed = JSON.parse(row.value_json);
+    const sanitized = sanitizePreloaderConfig(parsed, OFFICIAL_OHB_PRELOADER_CONFIG);
+    return {
+      ...sanitized,
+      updatedAt: row.updated_at ? String(row.updated_at) : sanitized.updatedAt
+    };
+  } catch {
+    return { ...OFFICIAL_OHB_PRELOADER_CONFIG };
+  }
+}
+async function savePreloaderConfig(db, actorId, raw) {
+  const current = await getPreloaderConfig(db);
+  const sanitized = sanitizePreloaderConfig(raw, current);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const payloadToStore = {
+    ...sanitized,
+    updatedAt: now
+  };
+  const existing = await db.queryOne(
+    `SELECT key FROM system_settings WHERE key = 'preloader_config'`
+  );
+  if (existing) {
+    await db.execute(
+      `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = 'preloader_config'`,
+      [JSON.stringify(payloadToStore), actorId, now]
+    );
+  } else {
+    await db.execute(
+      `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
+       VALUES ('preloader_config', $1, $2, $3, $4)`,
+      [
+        JSON.stringify(payloadToStore),
+        "Animated 10-second OHB polio vaccination preloader configuration",
+        actorId,
+        now
+      ]
+    );
+  }
+  return payloadToStore;
+}
+function validateAndSanitizeImageUpload(buffer, originalName, slot) {
+  if (!buffer || buffer.length === 0) {
+    return { ok: false, error: "Uploaded file is empty." };
+  }
+  if (buffer.length > 5 * 1024 * 1024) {
+    return { ok: false, error: "File size exceeds 5 MB maximum limit." };
+  }
+  const ext = path3.extname(originalName).toLowerCase();
+  const isFaviconIcoSlot = slot === "favicon_ico";
+  const allowedExts = isFaviconIcoSlot ? [".ico", ".png", ".svg"] : [".png", ".svg", ".jpg", ".jpeg", ".webp"];
+  if (!allowedExts.includes(ext)) {
+    return { ok: false, error: `Unsupported file extension "${ext}". Allowed: ${allowedExts.join(", ")}` };
+  }
+  if (buffer.length >= 24 && buffer[0] === 137 && buffer[1] === 80 && buffer[2] === 78 && buffer[3] === 71 && buffer[4] === 13 && buffer[5] === 10 && buffer[6] === 26 && buffer[7] === 10) {
+    const widthPx = buffer.readUInt32BE(16);
+    const heightPx = buffer.readUInt32BE(20);
+    return { ok: true, buffer, mimeType: "image/png", ext: ".png", widthPx, heightPx };
+  }
+  if (buffer.length >= 4 && buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255) {
+    return { ok: true, buffer, mimeType: "image/jpeg", ext: ext === ".jpeg" ? ".jpeg" : ".jpg", widthPx: null, heightPx: null };
+  }
+  if (buffer.length >= 16 && buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WEBP") {
+    return { ok: true, buffer, mimeType: "image/webp", ext: ".webp", widthPx: null, heightPx: null };
+  }
+  if (buffer.length >= 6 && buffer[0] === 0 && buffer[1] === 0 && buffer[2] === 1 && buffer[3] === 0) {
+    const w = buffer[6] === 0 ? 256 : buffer[6];
+    const h = buffer[7] === 0 ? 256 : buffer[7];
+    return { ok: true, buffer, mimeType: "image/x-icon", ext: ".ico", widthPx: w || null, heightPx: h || null };
+  }
+  if (ext === ".svg") {
+    const rawSvg = buffer.toString("utf8").trim();
+    if (!/<svg[\s>]/i.test(rawSvg) || !/<\/svg>/i.test(rawSvg)) {
+      return { ok: false, error: "Invalid SVG markup: missing <svg> root element." };
+    }
+    const sanitized = rawSvg.replace(/<\?php[\s\S]*?\?>/gi, "").replace(/<script[\s\S]*?<\/script>/gi, "").replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "").replace(/<iframe[\s\S]*?<\/iframe>/gi, "").replace(/<object[\s\S]*?<\/object>/gi, "").replace(/<embed[\s\S]*?>/gi, "").replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "").replace(/(href|xlink:href|src)\s*=\s*["']\s*javascript:[^"']*["']/gi, "");
+    const vbMatch = sanitized.match(/viewBox\s*=\s*["']\s*[\d.-]+\s+[\d.-]+\s+([\d.]+)\s+([\d.]+)\s*["']/i);
+    const widthPx = vbMatch ? Math.round(Number(vbMatch[1])) : null;
+    const heightPx = vbMatch ? Math.round(Number(vbMatch[2])) : null;
+    return {
+      ok: true,
+      buffer: Buffer.from(sanitized, "utf8"),
+      mimeType: "image/svg+xml",
+      ext: ".svg",
+      widthPx: widthPx && Number.isFinite(widthPx) ? widthPx : null,
+      heightPx: heightPx && Number.isFinite(heightPx) ? heightPx : null
+    };
+  }
+  return { ok: false, error: "File contents do not match an allowed image signature (PNG, SVG, JPG, WEBP, or ICO)." };
+}
+async function seedBrandingAndVisibilityDefaults(db) {
+  const existing = await db.queryOne(`SELECT id FROM branding_settings WHERE id = 1`);
+  if (!existing) {
+    await db.execute(
+      `INSERT INTO branding_settings (
+        id, system_name, full_name, short_name, organization_name, tagline, footer_text,
+        contact_info, copyright_text, login_welcome_heading, login_subtitle, login_description,
+        login_footer_text, login_announcement, primary_color, secondary_color, accent_color,
+        sidebar_bg, header_bg, button_bg, button_text_color, dashboard_bg, card_bg, card_border_color,
+        text_primary, text_secondary, footer_bg, footer_text_color, border_radius_px,
+        heading_font, body_font, logo_max_height_px, show_footer_branding,
+        header_style, sidebar_style, button_style, card_style
+      ) VALUES (
+        1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+        $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, 1,
+        $32, $33, $34, $35
+      )`,
+      [
+        OFFICIAL_OHB_BRANDING.systemName,
+        OFFICIAL_OHB_BRANDING.fullName,
+        OFFICIAL_OHB_BRANDING.shortName,
+        OFFICIAL_OHB_BRANDING.organizationName,
+        OFFICIAL_OHB_BRANDING.tagline,
+        OFFICIAL_OHB_BRANDING.footerText,
+        OFFICIAL_OHB_BRANDING.contactInfo,
+        OFFICIAL_OHB_BRANDING.copyrightText,
+        OFFICIAL_OHB_BRANDING.loginWelcomeHeading,
+        OFFICIAL_OHB_BRANDING.loginSubtitle,
+        OFFICIAL_OHB_BRANDING.loginDescription,
+        OFFICIAL_OHB_BRANDING.loginFooterText,
+        OFFICIAL_OHB_BRANDING.loginAnnouncement,
+        OFFICIAL_OHB_BRANDING.primaryColor,
+        OFFICIAL_OHB_BRANDING.secondaryColor,
+        OFFICIAL_OHB_BRANDING.accentColor,
+        OFFICIAL_OHB_BRANDING.sidebarBg,
+        OFFICIAL_OHB_BRANDING.headerBg,
+        OFFICIAL_OHB_BRANDING.buttonBg,
+        OFFICIAL_OHB_BRANDING.buttonTextColor,
+        OFFICIAL_OHB_BRANDING.dashboardBg,
+        OFFICIAL_OHB_BRANDING.cardBg,
+        OFFICIAL_OHB_BRANDING.cardBorderColor,
+        OFFICIAL_OHB_BRANDING.textPrimary,
+        OFFICIAL_OHB_BRANDING.textSecondary,
+        OFFICIAL_OHB_BRANDING.footerBg,
+        OFFICIAL_OHB_BRANDING.footerTextColor,
+        OFFICIAL_OHB_BRANDING.borderRadiusPx,
+        OFFICIAL_OHB_BRANDING.headingFont,
+        OFFICIAL_OHB_BRANDING.bodyFont,
+        OFFICIAL_OHB_BRANDING.logoMaxHeightPx,
+        OFFICIAL_OHB_BRANDING.headerStyle,
+        OFFICIAL_OHB_BRANDING.sidebarStyle,
+        OFFICIAL_OHB_BRANDING.buttonStyle,
+        OFFICIAL_OHB_BRANDING.cardStyle
+      ]
+    );
+  }
+  const roles = await db.query(`SELECT code FROM roles`);
+  for (const r of roles) {
+    for (const s of CONFIGURABLE_SETTINGS_SECTIONS) {
+      const exists = await db.queryOne(
+        `SELECT id FROM role_settings_visibility WHERE role_code = $1 AND section_key = $2`,
+        [r.code, s.key]
+      );
+      if (!exists) {
+        await db.execute(
+          `INSERT INTO role_settings_visibility (role_code, section_key, is_visible) VALUES ($1, $2, 1)`,
+          [r.code, s.key]
+        );
+      }
+    }
+  }
+  const existingPreloader = await db.queryOne(
+    `SELECT key FROM system_settings WHERE key = 'preloader_config'`
+  );
+  if (!existingPreloader) {
+    await db.execute(
+      `INSERT INTO system_settings (key, value_json, description, updated_at)
+       VALUES ('preloader_config', $1, $2, $3)`,
+      [
+        JSON.stringify(OFFICIAL_OHB_PRELOADER_CONFIG),
+        "Animated 10-second OHB polio vaccination preloader configuration",
+        (/* @__PURE__ */ new Date()).toISOString()
+      ]
+    );
+  }
+}
+function mapBrandingRow(row) {
+  if (!row) return { ...OFFICIAL_OHB_BRANDING };
+  return {
+    systemName: String(row.system_name || OFFICIAL_OHB_BRANDING.systemName),
+    fullName: String(row.full_name || OFFICIAL_OHB_BRANDING.fullName),
+    shortName: String(row.short_name || OFFICIAL_OHB_BRANDING.shortName),
+    organizationName: String(row.organization_name || OFFICIAL_OHB_BRANDING.organizationName),
+    tagline: String(row.tagline || OFFICIAL_OHB_BRANDING.tagline),
+    footerText: String(row.footer_text || OFFICIAL_OHB_BRANDING.footerText),
+    contactInfo: String(row.contact_info || ""),
+    copyrightText: String(row.copyright_text || OFFICIAL_OHB_BRANDING.copyrightText),
+    loginWelcomeHeading: String(row.login_welcome_heading || OFFICIAL_OHB_BRANDING.loginWelcomeHeading),
+    loginSubtitle: String(row.login_subtitle || OFFICIAL_OHB_BRANDING.loginSubtitle),
+    loginDescription: String(row.login_description || OFFICIAL_OHB_BRANDING.loginDescription),
+    loginFooterText: String(row.login_footer_text || OFFICIAL_OHB_BRANDING.loginFooterText),
+    loginAnnouncement: String(row.login_announcement || ""),
+    primaryColor: String(row.primary_color || OFFICIAL_OHB_BRANDING.primaryColor),
+    secondaryColor: String(row.secondary_color || OFFICIAL_OHB_BRANDING.secondaryColor),
+    accentColor: String(row.accent_color || OFFICIAL_OHB_BRANDING.accentColor),
+    sidebarBg: String(row.sidebar_bg || OFFICIAL_OHB_BRANDING.sidebarBg),
+    headerBg: String(row.header_bg || OFFICIAL_OHB_BRANDING.headerBg),
+    buttonBg: String(row.button_bg || OFFICIAL_OHB_BRANDING.buttonBg),
+    buttonTextColor: String(row.button_text_color || OFFICIAL_OHB_BRANDING.buttonTextColor),
+    dashboardBg: String(row.dashboard_bg || OFFICIAL_OHB_BRANDING.dashboardBg),
+    cardBg: String(row.card_bg || OFFICIAL_OHB_BRANDING.cardBg),
+    cardBorderColor: String(row.card_border_color || OFFICIAL_OHB_BRANDING.cardBorderColor),
+    textPrimary: String(row.text_primary || OFFICIAL_OHB_BRANDING.textPrimary),
+    textSecondary: String(row.text_secondary || OFFICIAL_OHB_BRANDING.textSecondary),
+    footerBg: String(row.footer_bg || OFFICIAL_OHB_BRANDING.footerBg),
+    footerTextColor: String(row.footer_text_color || OFFICIAL_OHB_BRANDING.footerTextColor),
+    borderRadiusPx: Number(row.border_radius_px ?? OFFICIAL_OHB_BRANDING.borderRadiusPx),
+    headingFont: String(row.heading_font || OFFICIAL_OHB_BRANDING.headingFont),
+    bodyFont: String(row.body_font || OFFICIAL_OHB_BRANDING.bodyFont),
+    logoMaxHeightPx: Number(row.logo_max_height_px ?? OFFICIAL_OHB_BRANDING.logoMaxHeightPx),
+    showFooterBranding: row.show_footer_branding == null ? true : Boolean(row.show_footer_branding),
+    headerStyle: String(row.header_style || OFFICIAL_OHB_BRANDING.headerStyle),
+    sidebarStyle: String(row.sidebar_style || OFFICIAL_OHB_BRANDING.sidebarStyle),
+    buttonStyle: String(row.button_style || OFFICIAL_OHB_BRANDING.buttonStyle),
+    cardStyle: String(row.card_style || OFFICIAL_OHB_BRANDING.cardStyle),
+    publishedAt: row.published_at ? String(row.published_at) : null,
+    updatedAt: row.updated_at ? String(row.updated_at) : null
+  };
+}
+async function getActiveCampaignPublicSummary(db) {
+  const settingRow = await db.queryOne(
+    `SELECT value_json FROM system_settings WHERE key = 'active_campaign_selection'`
+  );
+  let targetCampaignId = null;
+  if (settingRow) {
+    try {
+      const parsed = JSON.parse(settingRow.value_json);
+      if (parsed.campaignId) targetCampaignId = Number(parsed.campaignId);
+    } catch {
+    }
+  }
+  let row = null;
+  if (targetCampaignId) {
+    row = await db.queryOne(
+      `SELECT c.id, c.code, c.name, c.campaign_year, c.round_number,
+              COALESCE(cr.round_label, c.round_label, 'Round ' || CAST(c.round_number AS TEXT)) AS effective_round_label,
+              COALESCE(cr.status, c.status) AS effective_status
+       FROM campaigns c
+       LEFT JOIN campaign_rounds cr ON cr.campaign_id = c.id
+       WHERE c.id = $1`,
+      [targetCampaignId]
+    );
+  }
+  if (!row) {
+    row = await db.queryOne(
+      `SELECT c.id, c.code, c.name, c.campaign_year, c.round_number,
+              COALESCE(cr.round_label, c.round_label, 'Round ' || CAST(c.round_number AS TEXT)) AS effective_round_label,
+              COALESCE(cr.status, c.status) AS effective_status
+       FROM campaigns c
+       LEFT JOIN campaign_years cy ON cy.id = c.campaign_year_id OR cy.year = c.campaign_year
+       LEFT JOIN campaign_rounds cr ON cr.campaign_id = c.id
+       ORDER BY COALESCE(cy.is_default, 0) DESC, c.campaign_year DESC,
+                CASE WHEN c.status = 'ACTIVE' THEN 0 ELSE 1 END ASC, c.round_number ASC
+       LIMIT 1`
+    );
+  }
+  if (!row) {
+    return {
+      campaignId: null,
+      campaignYear: null,
+      roundNumber: null,
+      roundLabel: null,
+      code: null,
+      name: null,
+      status: null
+    };
+  }
+  return {
+    campaignId: Number(row.id),
+    campaignYear: Number(row.campaign_year),
+    roundNumber: Number(row.round_number),
+    roundLabel: String(row.effective_round_label || `Round ${row.round_number}`),
+    code: String(row.code),
+    name: String(row.name),
+    status: String(row.effective_status)
+  };
+}
+async function getActiveBrandingBundle(db) {
+  const row = await db.queryOne(`SELECT * FROM branding_settings WHERE id = 1`);
+  const settings = mapBrandingRow(row);
+  const assetRows = await db.query(
+    `SELECT * FROM branding_assets WHERE is_active = 1`
+  );
+  const assets = {};
+  for (const a of assetRows) {
+    const slot = String(a.asset_slot);
+    const diskPath = resolveSafeBrandingAssetPath(String(a.relative_path || a.stored_filename));
+    if (!diskPath || !fs3.existsSync(diskPath)) continue;
+    const ver = encodeURIComponent(String(a.checksum_sha256 || "").slice(0, 10) || String(a.updated_at || "1"));
+    assets[slot] = {
+      slot,
+      url: `/api/v1/branding/assets/${slot}?v=${ver}`,
+      originalFilename: String(a.original_filename),
+      mimeType: String(a.mime_type),
+      fileSizeBytes: Number(a.file_size_bytes || 0),
+      widthPx: a.width_px != null ? Number(a.width_px) : null,
+      heightPx: a.height_px != null ? Number(a.height_px) : null,
+      checksumSha256: String(a.checksum_sha256),
+      updatedAt: String(a.updated_at)
+    };
+  }
+  const activeCampaign = await getActiveCampaignPublicSummary(db);
+  const preloader = await getPreloaderConfig(db);
+  return {
+    settings,
+    assets,
+    activeCampaign,
+    preloader,
+    defaults: OFFICIAL_OHB_BRANDING,
+    preloaderDefaults: OFFICIAL_OHB_PRELOADER_CONFIG
+  };
+}
+async function getVisibleSettingsForRole(db, roleCode) {
+  if (roleCode === "SUPER_ADMIN") {
+    return [
+      ...CONFIGURABLE_SETTINGS_SECTIONS.map((s) => s.key),
+      "brandingSettings",
+      "emailSettings",
+      "systemAdmin"
+    ];
+  }
+  const rows = await db.query(
+    `SELECT section_key, is_visible FROM role_settings_visibility WHERE role_code = $1`,
+    [roleCode]
+  );
+  if (rows.length === 0) {
+    return CONFIGURABLE_SETTINGS_SECTIONS.map((s) => s.key);
+  }
+  const hiddenSet = new Set(rows.filter((r) => !r.is_visible).map((r) => r.section_key));
+  return CONFIGURABLE_SETTINGS_SECTIONS.map((s) => s.key).filter((k) => !hiddenSet.has(k));
+}
+function sha256Buffer(buf) {
+  return crypto2.createHash("sha256").update(buf).digest("hex");
 }
 
 // server/db/seed.ts
@@ -837,7 +2739,13 @@ var PERMISSIONS_SEED = [
   ["user:read", "user", "read"],
   ["user:manage", "user", "manage"],
   ["audit:read", "audit", "read"],
-  ["settings:manage", "settings", "manage"]
+  ["settings:manage", "settings", "manage"],
+  ["alert:read", "alert", "read"],
+  ["alert:manage", "alert", "manage"],
+  ["backup:manage", "backup", "manage"],
+  ["branding:manage", "branding", "manage"],
+  ["settings:visibility", "settings", "visibility"],
+  ["data:reset", "data", "reset"]
 ];
 var ROLE_PERMISSION_MAP = {
   SUPER_ADMIN: PERMISSIONS_SEED.map(([code]) => code),
@@ -867,7 +2775,9 @@ var ROLE_PERMISSION_MAP = {
     "user:read",
     "user:manage",
     "audit:read",
-    "settings:manage"
+    "settings:manage",
+    "alert:read",
+    "alert:manage"
   ],
   REGIONAL_COORDINATOR: [
     "daily_report:read",
@@ -888,7 +2798,10 @@ var ROLE_PERMISSION_MAP = {
     "target:manage",
     "import_export:read",
     "import_export:export",
-    "user:read"
+    "user:read",
+    "user:manage",
+    "alert:read",
+    "alert:manage"
   ],
   ZONE_COORDINATOR: [
     "daily_report:read",
@@ -910,7 +2823,9 @@ var ROLE_PERMISSION_MAP = {
     "target:manage",
     "import_export:read",
     "import_export:export",
-    "user:read"
+    "user:read",
+    "alert:read",
+    "alert:manage"
   ],
   WOREDA_ADMIN: [
     "daily_report:create",
@@ -938,7 +2853,9 @@ var ROLE_PERMISSION_MAP = {
     "import_export:import",
     "import_export:export",
     "user:read",
-    "user:manage"
+    "user:manage",
+    "alert:read",
+    "alert:manage"
   ],
   DATA_ENTRY_OFFICER: [
     "daily_report:create",
@@ -960,7 +2877,8 @@ var ROLE_PERMISSION_MAP = {
     "socmob:manage",
     "campaign:read",
     "import_export:read",
-    "import_export:export"
+    "import_export:export",
+    "alert:read"
   ],
   VACCINE_LOGISTICS_OFFICER: [
     "daily_report:read",
@@ -973,7 +2891,9 @@ var ROLE_PERMISSION_MAP = {
     "socmob:read",
     "campaign:read",
     "import_export:read",
-    "import_export:export"
+    "import_export:export",
+    "alert:read",
+    "alert:manage"
   ],
   SURVEILLANCE_OFFICER: [
     "daily_report:read",
@@ -987,7 +2907,9 @@ var ROLE_PERMISSION_MAP = {
     "socmob:read",
     "campaign:read",
     "import_export:read",
-    "import_export:export"
+    "import_export:export",
+    "alert:read",
+    "alert:manage"
   ],
   SECURITY_MONITORING_OFFICER: [
     "daily_report:read",
@@ -1000,7 +2922,9 @@ var ROLE_PERMISSION_MAP = {
     "socmob:read",
     "campaign:read",
     "import_export:read",
-    "import_export:export"
+    "import_export:export",
+    "alert:read",
+    "alert:manage"
   ],
   SOCIAL_MOBILIZATION_OFFICER: [
     "daily_report:read",
@@ -1014,7 +2938,8 @@ var ROLE_PERMISSION_MAP = {
     "socmob:manage",
     "campaign:read",
     "import_export:read",
-    "import_export:export"
+    "import_export:export",
+    "alert:read"
   ],
   COMMAND_ROOM_VIEWER: [
     "daily_report:read",
@@ -1026,7 +2951,8 @@ var ROLE_PERMISSION_MAP = {
     "socmob:read",
     "campaign:read",
     "import_export:read",
-    "import_export:export"
+    "import_export:export",
+    "alert:read"
   ],
   AUDITOR: [
     "daily_report:read",
@@ -1041,7 +2967,8 @@ var ROLE_PERMISSION_MAP = {
     "import_export:read",
     "import_export:export",
     "user:read",
-    "audit:read"
+    "audit:read",
+    "alert:read"
   ]
 };
 function slugCode(prefix, name, index) {
@@ -1084,6 +3011,11 @@ async function seedDatabase(db) {
       }
     }
   }
+  await db.execute(
+    `DELETE FROM role_permissions
+     WHERE role_id IN (SELECT id FROM roles WHERE code <> 'SUPER_ADMIN')
+       AND permission_id IN (SELECT id FROM permissions WHERE code IN ('backup:manage','branding:manage','settings:visibility','data:reset'))`
+  );
   const defaultSettings = [
     ["wastage_alert_threshold_pct", 15, "Flag vaccine inventory entries exceeding this wastage rate (%)"],
     ["high_coverage_alert_pct", 110, "Soft validation warning when daily or cumulative coverage exceeds this percentage"],
@@ -1117,21 +3049,24 @@ async function seedDatabase(db) {
       );
     }
   }
+  await seedEmailSettingsAndTemplates(db);
+  await seedBrandingAndVisibilityDefaults(db);
   const regionCount = await db.queryOne("SELECT COUNT(*) AS cnt FROM regions");
   if (Number(regionCount?.cnt ?? 0) > 0) {
+    await syncExistingCampaignYearsAndRounds(db);
     return;
   }
-  const csvPath = path2.resolve(
+  const csvPath = path4.resolve(
     process.cwd(),
     "public",
     "assets",
     "aistudio",
     "Oromia_Polio_Campaign_All_Sheets_Combined_c6b1b254.csv"
   );
-  if (!fs2.existsSync(csvPath)) {
+  if (!fs4.existsSync(csvPath)) {
     throw new Error(`Missing baseline CSV dataset at ${csvPath}`);
   }
-  const rawCsv = fs2.readFileSync(csvPath, "utf-8");
+  const rawCsv = fs4.readFileSync(csvPath, "utf-8");
   const fileChecksum = sha256Hex(rawCsv);
   const records = parseCsvRecords(rawCsv);
   await db.transaction(async (tx) => {
@@ -1298,10 +3233,11 @@ async function seedDatabase(db) {
       ]
     );
   });
+  await syncExistingCampaignYearsAndRounds(db);
 }
 
 // server/routes/auth.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 import express from "express";
 
 // server/middleware/auth.ts
@@ -1358,6 +3294,7 @@ function createAuthMiddleware(db) {
          WHERE user_id = $1`,
         [userRow.id]
       );
+      const visibleSettings = await getVisibleSettingsForRole(db, userRow.role_code);
       req.authUser = {
         id: userRow.id,
         username: userRow.username,
@@ -1368,6 +3305,7 @@ function createAuthMiddleware(db) {
         roleName: userRow.role_name,
         isReadOnly: Boolean(userRow.is_read_only),
         permissions: permRows.map((p) => p.code),
+        visibleSettings,
         assignments,
         jti: payload.jti
       };
@@ -1395,6 +3333,36 @@ function requirePermission(permissionCode) {
     next();
   };
 }
+function requireSuperAdmin(req, res, next) {
+  const user = req.authUser;
+  if (!user) {
+    res.status(401).json({ detail: "Authentication required." });
+    return;
+  }
+  if (user.roleCode !== "SUPER_ADMIN") {
+    res.status(403).json({ detail: "Super Administrator privileges are required for this action." });
+    return;
+  }
+  next();
+}
+function requireSettingVisible(sectionKey) {
+  return (req, res, next) => {
+    const user = req.authUser;
+    if (!user) {
+      res.status(401).json({ detail: "Authentication required." });
+      return;
+    }
+    if (user.roleCode === "SUPER_ADMIN") {
+      next();
+      return;
+    }
+    if (!user.visibleSettings.includes(sectionKey)) {
+      res.status(403).json({ detail: `Access to section "${sectionKey}" is restricted for your role.` });
+      return;
+    }
+    next();
+  };
+}
 function isNationalOrSuper(user) {
   if (user.roleCode === "SUPER_ADMIN") return true;
   return user.assignments.some((a) => a.scope_level === "NATIONAL");
@@ -1414,6 +3382,25 @@ async function canAccessWoreda(db, user, woredaId) {
     if (a.scope_level === "REGION" && a.region_id === geo.region_id) return true;
     if (a.scope_level === "ZONE" && a.zone_id === geo.zone_id) return true;
     if (a.scope_level === "WOREDA" && a.woreda_id === geo.woreda_id) return true;
+  }
+  return false;
+}
+async function canAccessSettlement(db, user, settlementId) {
+  if (isNationalOrSuper(user)) return true;
+  const row = await db.queryOne(
+    `SELECT s.id AS settlement_id, w.id AS woreda_id, z.id AS zone_id, z.region_id AS region_id
+     FROM settlements s
+     JOIN woredas w ON w.id = s.woreda_id
+     JOIN zones z ON z.id = w.zone_id
+     WHERE s.id = $1`,
+    [settlementId]
+  );
+  if (!row) return false;
+  for (const a of user.assignments) {
+    if (a.scope_level === "REGION" && a.region_id === row.region_id) return true;
+    if (a.scope_level === "ZONE" && a.zone_id === row.zone_id) return true;
+    if (a.scope_level === "WOREDA" && a.woreda_id === row.woreda_id) return true;
+    if (a.scope_level === "SETTLEMENT" && a.settlement_id === row.settlement_id) return true;
   }
   return false;
 }
@@ -1448,6 +3435,7 @@ function buildWoredaScopeFilter(user, startParamIndex, woredaIdExpr = "w.id", zo
   return { sql: `(${parts.join(" OR ")})`, params, nextIndex: idx };
 }
 async function recordAuditLog(db, entry) {
+  if (process.env.ENABLE_AUDIT_LOG?.toLowerCase() === "false") return;
   const ip = entry.req?.ip || entry.req?.socket?.remoteAddress || null;
   const ua = entry.req?.headers["user-agent"] || null;
   await db.execute(
@@ -1533,17 +3521,26 @@ function parseCookies(cookieHeader) {
   }
   return result;
 }
-function setRefreshCookie(res, token) {
-  const maxAge = 7 * 24 * 60 * 60;
-  res.setHeader(
-    "Set-Cookie",
-    `ohb_refresh=${encodeURIComponent(token)}; Path=/api/v1/auth; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=None; Partitioned`
+function isHttpsRequest(req) {
+  const forwardedProto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
+  const origin = String(req.headers.origin || "").toLowerCase();
+  return Boolean(
+    req.secure || forwardedProto.split(",")[0].trim() === "https" || origin.startsWith("https://")
   );
 }
-function clearRefreshCookie(res) {
+function setRefreshCookie(req, res, token) {
+  const maxAge = 7 * 24 * 60 * 60;
+  const attrs = isHttpsRequest(req) ? "HttpOnly; Secure; SameSite=None; Partitioned" : "HttpOnly; SameSite=Lax";
   res.setHeader(
     "Set-Cookie",
-    "ohb_refresh=; Path=/api/v1/auth; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned"
+    `ohb_refresh=${encodeURIComponent(token)}; Path=/api; Max-Age=${maxAge}; ${attrs}`
+  );
+}
+function clearRefreshCookie(req, res) {
+  const attrs = isHttpsRequest(req) ? "HttpOnly; Secure; SameSite=None; Partitioned" : "HttpOnly; SameSite=Lax";
+  res.setHeader(
+    "Set-Cookie",
+    `ohb_refresh=; Path=/api; Max-Age=0; ${attrs}`
   );
 }
 function verifyTrustedOrigin(req) {
@@ -1588,7 +3585,7 @@ function createAuthRouter(db) {
        WHERE uga.user_id = $1`,
       [user.id]
     );
-    const jti = crypto2.randomUUID();
+    const jti = crypto3.randomUUID();
     const accessToken = signAccessToken(user.id, user.username, user.role_code, jti);
     const refreshToken = signRefreshToken(user.id, jti);
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1e3).toISOString();
@@ -1605,7 +3602,8 @@ function createAuthRouter(db) {
       ]
     );
     await db.execute(`UPDATE users SET last_login_at = $1 WHERE id = $2`, [(/* @__PURE__ */ new Date()).toISOString(), user.id]);
-    setRefreshCookie(res, refreshToken);
+    setRefreshCookie(req, res, refreshToken);
+    const visibleSettings = await getVisibleSettingsForRole(db, user.role_code);
     return {
       accessToken,
       tokenType: "Bearer",
@@ -1620,6 +3618,7 @@ function createAuthRouter(db) {
         isReadOnly: Boolean(user.is_read_only),
         mustChangePassword: Boolean(user.must_change_password),
         permissions: perms.map((p) => p.code),
+        visibleSettings,
         assignments
       }
     };
@@ -1724,7 +3723,7 @@ function createAuthRouter(db) {
     try {
       payload = verifyJwtToken(refreshToken);
     } catch {
-      clearRefreshCookie(res);
+      clearRefreshCookie(req, res);
       res.status(401).json({ detail: "Expired or invalid refresh token." });
       return;
     }
@@ -1738,7 +3737,7 @@ function createAuthRouter(db) {
       [payload.jti, Number(payload.sub)]
     );
     if (!session || session.revoked_at || session.refresh_token_hash !== sha256Hex(refreshToken) || new Date(session.expires_at).getTime() <= Date.now()) {
-      clearRefreshCookie(res);
+      clearRefreshCookie(req, res);
       res.status(401).json({ detail: "Session is no longer valid." });
       return;
     }
@@ -1749,7 +3748,7 @@ function createAuthRouter(db) {
       [session.user_id]
     );
     if (!user || !user.is_active) {
-      clearRefreshCookie(res);
+      clearRefreshCookie(req, res);
       res.status(403).json({ detail: "User account is inactive." });
       return;
     }
@@ -1768,6 +3767,7 @@ function createAuthRouter(db) {
        WHERE uga.user_id = $1`,
       [user.id]
     );
+    const visibleSettings = await getVisibleSettingsForRole(db, user.role_code);
     const newAccessToken = signAccessToken(user.id, user.username, user.role_code, payload.jti);
     res.json({
       accessToken: newAccessToken,
@@ -1783,6 +3783,7 @@ function createAuthRouter(db) {
         isReadOnly: Boolean(user.is_read_only),
         mustChangePassword: Boolean(user.must_change_password),
         permissions: perms.map((p) => p.code),
+        visibleSettings,
         assignments
       }
     });
@@ -1790,7 +3791,7 @@ function createAuthRouter(db) {
   router.post("/logout", requireAuth, async (req, res) => {
     const user = req.authUser;
     await db.execute(`UPDATE user_sessions SET revoked_at = $1 WHERE jti = $2`, [(/* @__PURE__ */ new Date()).toISOString(), user.jti]);
-    clearRefreshCookie(res);
+    clearRefreshCookie(req, res);
     await recordAuditLog(db, {
       actorUserId: user.id,
       actorUsername: user.username,
@@ -1863,6 +3864,53 @@ function createAuthRouter(db) {
     });
     res.json({ ok: true });
   });
+  router.post("/request-password-reset", async (req, res) => {
+    const { identifier } = req.body ?? {};
+    const cleanId = String(identifier || "").trim();
+    if (!cleanId) {
+      res.status(400).json({ detail: "Username or official email address is required." });
+      return;
+    }
+    const user = await db.queryOne(
+      `SELECT id, username, email, full_name, is_active
+       FROM users
+       WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($1)`,
+      [cleanId]
+    );
+    if (user && user.is_active) {
+      const rawToken = crypto3.randomBytes(24).toString("base64url");
+      const expiresAt = new Date(Date.now() + 60 * 60 * 1e3).toISOString();
+      await db.execute(
+        `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+         VALUES ($1, $2, $3)`,
+        [user.id, sha256Hex(rawToken), expiresAt]
+      );
+      await recordAuditLog(db, {
+        actorUserId: user.id,
+        actorUsername: user.username,
+        action: "PASSWORD_RESET_EMAIL_REQUESTED",
+        entityType: "users",
+        entityId: user.id,
+        req
+      });
+      const baseAppUrl = (process.env.APP_URL || `${req.protocol}://${req.get("host") || "localhost:3000"}`).replace(/\/$/, "");
+      void sendEmailNotification(db, {
+        eventKey: "PASSWORD_RESET_REQUEST",
+        recipients: [{ email: user.email, name: user.full_name }],
+        variables: {
+          user_name: user.full_name,
+          username: user.username,
+          reset_link: `${baseAppUrl}/?resetToken=${encodeURIComponent(rawToken)}`
+        },
+        secretsToRedact: [rawToken],
+        triggeredByUserId: user.id
+      }).catch(() => void 0);
+    }
+    res.json({
+      ok: true,
+      message: "If an active account matches that username or email, password reset instructions have been sent."
+    });
+  });
   router.get("/sessions", requireAuth, async (req, res) => {
     const user = req.authUser;
     const sessions = await db.query(
@@ -1900,7 +3948,23 @@ function createCampaignsRouter(db) {
   router.use(requireAuth);
   router.get("/", requirePermission("campaign:read"), async (_req, res) => {
     const campaigns = await db.query(
-      `SELECT * FROM campaigns ORDER BY campaign_year DESC, round_number DESC, id DESC`
+      `SELECT c.*,
+              cy.id AS joined_year_id,
+              cy.name AS year_name,
+              cy.status AS year_status,
+              cy.is_active AS year_is_active,
+              cy.is_default AS year_is_default,
+              cr.id AS campaign_round_id,
+              COALESCE(cr.round_label, c.round_label, 'Round ' || CAST(c.round_number AS TEXT)) AS effective_round_label,
+              COALESCE(cr.is_active, CASE WHEN c.status = 'ARCHIVED' THEN 0 ELSE 1 END) AS round_is_active,
+              COALESCE(cr.status, c.status) AS round_status
+       FROM campaigns c
+       LEFT JOIN campaign_years cy ON cy.id = c.campaign_year_id OR cy.year = c.campaign_year
+       LEFT JOIN campaign_rounds cr ON cr.campaign_id = c.id
+       ORDER BY c.campaign_year DESC, c.round_number ASC, c.id ASC`
+    );
+    const yearsRows = await db.query(
+      `SELECT * FROM campaign_years ORDER BY year DESC, id DESC`
     );
     const days = await db.query(
       `SELECT * FROM campaign_days ORDER BY campaign_id, day_number`
@@ -1912,17 +3976,398 @@ function createCampaignsRouter(db) {
       list.push(d);
       daysMap.set(cid, list);
     }
+    const enrichedCampaigns = campaigns.map((c) => ({
+      ...c,
+      campaign_year_id: Number(c.campaign_year_id || c.joined_year_id || 0) || null,
+      round_label: String(c.effective_round_label || `Round ${c.round_number}`),
+      round_is_active: Boolean(c.round_is_active),
+      year_is_active: Boolean(c.year_is_active ?? 1),
+      year_is_default: Boolean(c.year_is_default),
+      vaccines_used: JSON.parse(String(c.vaccines_used_json || '["nOPV2","bOPV"]')),
+      include_60_120m_in_total: Boolean(c.include_60_120m_in_total),
+      include_lost_in_wastage: Boolean(c.include_lost_in_wastage),
+      days: daysMap.get(Number(c.id)) ?? []
+    }));
+    const years = yearsRows.map((y) => ({
+      ...y,
+      year: Number(y.year),
+      is_active: Boolean(y.is_active),
+      is_default: Boolean(y.is_default),
+      rounds: enrichedCampaigns.filter((c) => Number(c.campaign_year) === Number(y.year)).sort((a, b) => Number(a.round_number) - Number(b.round_number)).map((c) => ({
+        campaign_id: Number(c.id),
+        round_number: Number(c.round_number),
+        round_label: String(c.round_label),
+        code: String(c.code),
+        name: String(c.name),
+        status: String(c.round_status || c.status),
+        is_active: Boolean(c.round_is_active),
+        start_date: String(c.start_date),
+        end_date: String(c.end_date),
+        total_days: Number(c.total_days)
+      }))
+    }));
+    const persistedActive = await getActiveCampaignPublicSummary(db);
+    const defaultYear = years.find((y) => y.year === persistedActive.campaignYear) || years.find((y) => y.is_default) || years.find((y) => y.is_active) || years[0];
+    const defaultCampaign = persistedActive.campaignId && enrichedCampaigns.find((c) => Number(c.id) === persistedActive.campaignId) || enrichedCampaigns.find(
+      (c) => Number(c.campaign_year) === Number(defaultYear?.year) && c.status === "ACTIVE" && Number(c.round_number) === 1
+    ) || enrichedCampaigns.find((c) => Number(c.campaign_year) === Number(defaultYear?.year) && Number(c.round_number) === 1) || enrichedCampaigns[0] || null;
     res.json({
-      campaigns: campaigns.map((c) => ({
-        ...c,
-        vaccines_used: JSON.parse(String(c.vaccines_used_json || '["nOPV2","bOPV"]')),
-        include_60_120m_in_total: Boolean(c.include_60_120m_in_total),
-        include_lost_in_wastage: Boolean(c.include_lost_in_wastage),
-        days: daysMap.get(Number(c.id)) ?? []
+      campaigns: enrichedCampaigns,
+      years,
+      defaultCampaignId: defaultCampaign ? Number(defaultCampaign.id) : null,
+      defaultYear: defaultYear ? Number(defaultYear.year) : null,
+      activeSelection: persistedActive
+    });
+  });
+  router.get("/active-selection", requirePermission("campaign:read"), async (_req, res) => {
+    const activeSelection = await getActiveCampaignPublicSummary(db);
+    res.json({ activeSelection });
+  });
+  router.put("/active-selection", requirePermission("campaign:manage"), async (req, res) => {
+    const actor = req.authUser;
+    const { campaignId } = req.body ?? {};
+    const cid = Number(campaignId);
+    if (!cid) {
+      res.status(400).json({ detail: "Valid campaignId is required." });
+      return;
+    }
+    const row = await db.queryOne(
+      `SELECT id, code, name, campaign_year, campaign_year_id, round_number, round_label FROM campaigns WHERE id = $1`,
+      [cid]
+    );
+    if (!row) {
+      res.status(404).json({ detail: "Campaign not found." });
+      return;
+    }
+    const prevSelection = await getActiveCampaignPublicSummary(db);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const payload = {
+      campaignId: row.id,
+      campaignYear: row.campaign_year,
+      roundNumber: row.round_number,
+      roundLabel: row.round_label || `Round ${row.round_number}`,
+      code: row.code
+    };
+    await db.transaction(async (tx) => {
+      const existingSetting = await tx.queryOne(
+        `SELECT key FROM system_settings WHERE key = 'active_campaign_selection'`
+      );
+      if (existingSetting) {
+        await tx.execute(
+          `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = 'active_campaign_selection'`,
+          [JSON.stringify(payload), actor.id, now]
+        );
+      } else {
+        await tx.execute(
+          `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
+           VALUES ('active_campaign_selection', $1, $2, $3, $4)`,
+          [JSON.stringify(payload), "Persisted global active campaign year and round selection", actor.id, now]
+        );
+      }
+      await tx.execute(`UPDATE campaign_years SET is_default = 0, updated_at = $1`, [now]);
+      await tx.execute(`UPDATE campaign_years SET is_default = 1, updated_at = $1 WHERE year = $2`, [
+        now,
+        row.campaign_year
+      ]);
+    });
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "ACTIVE_CAMPAIGN_SELECTION_UPDATED",
+      entityType: "campaigns",
+      entityId: row.id,
+      beforeState: prevSelection,
+      afterState: payload,
+      req
+    });
+    const activeSelection = await getActiveCampaignPublicSummary(db);
+    res.json({ ok: true, activeSelection });
+  });
+  router.get("/years", requireSettingVisible("campaignSettings"), requirePermission("campaign:read"), async (_req, res) => {
+    const years = await db.query(
+      `SELECT * FROM campaign_years ORDER BY year DESC`
+    );
+    const rounds = await db.query(
+      `SELECT cr.*, c.code, c.name, c.start_date, c.end_date, c.total_days, c.campaign_year,
+              (SELECT COALESCE(SUM(ct.total_planned_target), 0) FROM campaign_targets ct WHERE ct.campaign_id = c.id AND ct.settlement_id IS NULL) AS total_planned_target,
+              (SELECT COUNT(*) FROM daily_reports dr WHERE dr.campaign_id = c.id AND dr.settlement_id IS NULL) AS total_reports,
+              (SELECT COUNT(*) FROM daily_reports dr WHERE dr.campaign_id = c.id AND dr.settlement_id IS NULL AND dr.status = 'APPROVED') AS approved_reports
+       FROM campaign_rounds cr
+       JOIN campaigns c ON c.id = cr.campaign_id
+       ORDER BY cr.round_number ASC`
+    );
+    res.json({
+      years: years.map((y) => ({
+        ...y,
+        year: Number(y.year),
+        is_active: Boolean(y.is_active),
+        is_default: Boolean(y.is_default),
+        rounds: rounds.filter((r) => Number(r.campaign_year_id) === Number(y.id)).map((r) => ({
+          ...r,
+          round_number: Number(r.round_number),
+          is_active: Boolean(r.is_active),
+          total_planned_target: Number(r.total_planned_target || 0),
+          total_reports: Number(r.total_reports || 0),
+          approved_reports: Number(r.approved_reports || 0)
+        }))
       }))
     });
   });
-  router.post("/", requirePermission("campaign:manage"), async (req, res) => {
+  router.post("/years", requireSettingVisible("campaignSettings"), requirePermission("campaign:manage"), async (req, res) => {
+    const actor = req.authUser;
+    const {
+      year,
+      name,
+      status,
+      isDefault,
+      totalDays,
+      targetDivisorDays,
+      nopv2DosesPerVial,
+      bopvDosesPerVial,
+      round1StartDate,
+      round2StartDate
+    } = req.body ?? {};
+    const yearNum = Number(year);
+    if (!Number.isInteger(yearNum) || yearNum < 2020 || yearNum > 2100) {
+      res.status(400).json({ detail: "Valid integer campaign year (2020\u20132100) is required." });
+      return;
+    }
+    const exists = await db.queryOne(`SELECT id FROM campaign_years WHERE year = $1`, [yearNum]);
+    if (exists) {
+      res.status(409).json({ detail: `Campaign year ${yearNum} already exists.` });
+      return;
+    }
+    const validStatus = ["PLANNED", "ACTIVE", "COMPLETED", "ARCHIVED"].includes(String(status)) ? String(status) : "PLANNED";
+    const created = await db.transaction(async (tx) => {
+      const resCreated = await initializeYearAndRounds(tx, {
+        year: yearNum,
+        name: name ? String(name).trim() : `${yearNum} Polio SIA Campaign Year`,
+        status: validStatus,
+        isActive: validStatus !== "ARCHIVED",
+        isDefault: Boolean(isDefault),
+        createdBy: actor.id,
+        totalDays: totalDays ? Number(totalDays) : 6,
+        targetDivisorDays: targetDivisorDays ? Number(targetDivisorDays) : 4,
+        nopv2DosesPerVial: nopv2DosesPerVial ? Number(nopv2DosesPerVial) : 50,
+        bopvDosesPerVial: bopvDosesPerVial ? Number(bopvDosesPerVial) : 20,
+        round1StartDate: round1StartDate ? String(round1StartDate) : void 0,
+        round2StartDate: round2StartDate ? String(round2StartDate) : void 0
+      });
+      if (isDefault) {
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        const r1 = await tx.queryOne(
+          `SELECT id, code, campaign_year, round_number, round_label FROM campaigns WHERE id = $1`,
+          [resCreated.round1CampaignId]
+        );
+        if (r1) {
+          const selPayload = JSON.stringify({
+            campaignId: r1.id,
+            campaignYear: r1.campaign_year,
+            roundNumber: r1.round_number,
+            roundLabel: r1.round_label || `Round ${r1.round_number}`,
+            code: r1.code
+          });
+          const existingSel = await tx.queryOne(
+            `SELECT key FROM system_settings WHERE key = 'active_campaign_selection'`
+          );
+          if (existingSel) {
+            await tx.execute(
+              `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = 'active_campaign_selection'`,
+              [selPayload, actor.id, now]
+            );
+          } else {
+            await tx.execute(
+              `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
+               VALUES ('active_campaign_selection', $1, $2, $3, $4)`,
+              [selPayload, "Persisted global active campaign year and round selection", actor.id, now]
+            );
+          }
+        }
+      }
+      return resCreated;
+    });
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "CAMPAIGN_YEAR_CREATED",
+      entityType: "campaign_years",
+      entityId: created.campaignYearId,
+      afterState: { year: yearNum, status: validStatus, isDefault: Boolean(isDefault), ...created },
+      req
+    });
+    if (validStatus === "ACTIVE" || isDefault) {
+      void sendEmailNotification(db, {
+        eventKey: "CAMPAIGN_YEAR_ACTIVATION",
+        variables: {
+          campaign_year: String(yearNum),
+          campaign_round: "Round 1"
+        },
+        dedupKey: `year_act:${created.campaignYearId}:${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`,
+        triggeredByUserId: actor.id
+      }).catch(() => void 0);
+    }
+    res.status(201).json({
+      id: created.campaignYearId,
+      year: yearNum,
+      round1CampaignId: created.round1CampaignId,
+      round2CampaignId: created.round2CampaignId
+    });
+  });
+  router.patch("/years/:yearId", requireSettingVisible("campaignSettings"), requirePermission("campaign:manage"), async (req, res) => {
+    const actor = req.authUser;
+    const yearId = Number(req.params.yearId);
+    const existing = await db.queryOne(`SELECT * FROM campaign_years WHERE id = $1`, [yearId]);
+    if (!existing) {
+      res.status(404).json({ detail: "Campaign year not found." });
+      return;
+    }
+    const { name, status, isActive, isDefault } = req.body ?? {};
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    let syncedDefaultCampaignId = null;
+    await db.transaction(async (tx) => {
+      if (isDefault === true) {
+        await tx.execute(`UPDATE campaign_years SET is_default = 0, updated_at = $1 WHERE id <> $2`, [now, yearId]);
+      }
+      await tx.execute(
+        `UPDATE campaign_years SET
+          name = COALESCE($1, name),
+          status = COALESCE($2, status),
+          is_active = COALESCE($3, is_active),
+          is_default = COALESCE($4, is_default),
+          updated_at = $5
+         WHERE id = $6`,
+        [
+          name ? String(name).trim() : null,
+          status && ["PLANNED", "ACTIVE", "COMPLETED", "ARCHIVED"].includes(String(status)) ? String(status) : null,
+          isActive != null ? isActive ? 1 : 0 : isDefault === true ? 1 : null,
+          isDefault != null ? isDefault ? 1 : 0 : null,
+          now,
+          yearId
+        ]
+      );
+      if (isDefault === true) {
+        const defaultRound = await tx.queryOne(
+          `SELECT id, code, campaign_year, round_number, round_label
+           FROM campaigns
+           WHERE campaign_year = $1
+           ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END ASC, round_number ASC, id ASC
+           LIMIT 1`,
+          [Number(existing.year)]
+        );
+        if (defaultRound) {
+          syncedDefaultCampaignId = Number(defaultRound.id);
+          const selPayload = JSON.stringify({
+            campaignId: syncedDefaultCampaignId,
+            campaignYear: Number(defaultRound.campaign_year),
+            roundNumber: Number(defaultRound.round_number),
+            roundLabel: defaultRound.round_label || `Round ${defaultRound.round_number}`,
+            code: defaultRound.code
+          });
+          const existingSel = await tx.queryOne(
+            `SELECT key FROM system_settings WHERE key = 'active_campaign_selection'`
+          );
+          if (existingSel) {
+            await tx.execute(
+              `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = 'active_campaign_selection'`,
+              [selPayload, actor.id, now]
+            );
+          } else {
+            await tx.execute(
+              `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
+               VALUES ('active_campaign_selection', $1, $2, $3, $4)`,
+              [selPayload, "Persisted global active campaign year and round selection", actor.id, now]
+            );
+          }
+        }
+      }
+    });
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "CAMPAIGN_YEAR_UPDATED",
+      entityType: "campaign_years",
+      entityId: yearId,
+      beforeState: existing,
+      afterState: req.body,
+      req
+    });
+    if (status === "ACTIVE" || isDefault === true || isActive === true) {
+      void sendEmailNotification(db, {
+        eventKey: "CAMPAIGN_YEAR_ACTIVATION",
+        variables: {
+          campaign_year: String(existing.year),
+          campaign_round: "Round 1"
+        },
+        dedupKey: `year_act:${yearId}:${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`,
+        triggeredByUserId: actor.id
+      }).catch(() => void 0);
+    }
+    res.json({ ok: true, defaultCampaignId: syncedDefaultCampaignId });
+  });
+  router.patch("/:id/round-status", requireSettingVisible("campaignSettings"), requirePermission("campaign:manage"), async (req, res) => {
+    const actor = req.authUser;
+    const cid = Number(req.params.id);
+    const existing = await db.queryOne(`SELECT * FROM campaigns WHERE id = $1`, [cid]);
+    if (!existing) {
+      res.status(404).json({ detail: "Campaign round not found." });
+      return;
+    }
+    const { isActive, status, roundLabel, startDate, endDate } = req.body ?? {};
+    const nextStatus = status && ["PLANNED", "ACTIVE", "COMPLETED", "ARCHIVED"].includes(String(status)) ? String(status) : isActive === true ? "ACTIVE" : isActive === false ? "ARCHIVED" : String(existing.status);
+    const nextActive = isActive != null ? isActive ? 1 : 0 : nextStatus === "ARCHIVED" ? 0 : 1;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE campaigns SET
+          status = $1,
+          round_label = COALESCE($2, round_label),
+          start_date = COALESCE($3, start_date),
+          end_date = COALESCE($4, end_date),
+          updated_at = $5
+         WHERE id = $6`,
+        [
+          nextStatus,
+          roundLabel ? String(roundLabel).trim() : null,
+          startDate ? String(startDate) : null,
+          endDate ? String(endDate) : null,
+          now,
+          cid
+        ]
+      );
+      await tx.execute(
+        `UPDATE campaign_rounds SET
+          is_active = $1,
+          status = $2,
+          round_label = COALESCE($3, round_label),
+          updated_at = $4
+         WHERE campaign_id = $5`,
+        [nextActive, nextStatus, roundLabel ? String(roundLabel).trim() : null, now, cid]
+      );
+    });
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "CAMPAIGN_ROUND_STATUS_UPDATED",
+      entityType: "campaign_rounds",
+      entityId: cid,
+      beforeState: { status: existing.status, round_label: existing.round_label },
+      afterState: { isActive: Boolean(nextActive), status: nextStatus, roundLabel, startDate, endDate },
+      req
+    });
+    if (nextActive === 1 && (nextStatus === "ACTIVE" || isActive === true)) {
+      void sendEmailNotification(db, {
+        eventKey: "CAMPAIGN_ROUND_ACTIVATION",
+        variables: {
+          campaign_year: String(existing.campaign_year),
+          campaign_round: String(roundLabel || existing.round_label || `Round ${existing.round_number}`)
+        },
+        dedupKey: `round_act:${cid}:${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`,
+        triggeredByUserId: actor.id
+      }).catch(() => void 0);
+    }
+    res.json({ ok: true, status: nextStatus, isActive: Boolean(nextActive) });
+  });
+  router.post("/", requireSettingVisible("campaignSettings"), requirePermission("campaign:manage"), async (req, res) => {
     const actor = req.authUser;
     const {
       code,
@@ -1952,19 +4397,35 @@ function createCampaignsRouter(db) {
     }
     const totalDaysNum = Math.max(1, Number(totalDays || 6));
     const divisorNum = Math.max(1, Number(targetDivisorDays || 4));
+    const yrNum = Number(campaignYear);
+    const rndNum = Number(roundNumber);
+    const rndLabel = `Round ${rndNum}`;
     const campaignId = await db.transaction(async (tx) => {
+      let yrRow = await tx.queryOne(`SELECT id FROM campaign_years WHERE year = $1`, [yrNum]);
+      let campaignYearId;
+      if (!yrRow) {
+        campaignYearId = await tx.insertReturningId(
+          `INSERT INTO campaign_years (year, name, status, is_active, is_default, created_by)
+           VALUES ($1, $2, 'PLANNED', 1, 0, $3)`,
+          [yrNum, `${yrNum} Polio SIA Campaign Year`, actor.id]
+        );
+      } else {
+        campaignYearId = Number(yrRow.id);
+      }
       const cid = await tx.insertReturningId(
         `INSERT INTO campaigns (
-          code, name, campaign_year, round_number, vaccines_used_json,
+          code, name, campaign_year, campaign_year_id, round_number, round_label, vaccines_used_json,
           nopv2_doses_per_vial, bopv_doses_per_vial, total_days, target_divisor_days,
           include_60_120m_in_total, include_lost_in_wastage, wastage_alert_threshold_pct,
           start_date, end_date, status, created_by
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'PLANNED', $15)`,
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'PLANNED', $17)`,
         [
           String(code).trim(),
           String(name).trim(),
-          Number(campaignYear),
-          Number(roundNumber),
+          yrNum,
+          campaignYearId,
+          rndNum,
+          rndLabel,
           JSON.stringify(Array.isArray(vaccinesUsed) && vaccinesUsed.length ? vaccinesUsed : ["nOPV2", "bOPV"]),
           Math.max(1, Number(nopv2DosesPerVial || 50)),
           Math.max(1, Number(bopvDosesPerVial || 20)),
@@ -1978,6 +4439,19 @@ function createCampaignsRouter(db) {
           actor.id
         ]
       );
+      if (rndNum === 1 || rndNum === 2) {
+        const roundLinkExists = await tx.queryOne(
+          `SELECT id FROM campaign_rounds WHERE campaign_year_id = $1 AND round_number = $2`,
+          [campaignYearId, rndNum]
+        );
+        if (!roundLinkExists) {
+          await tx.execute(
+            `INSERT INTO campaign_rounds (campaign_year_id, round_number, campaign_id, round_label, is_active, status)
+             VALUES ($1, $2, $3, $4, 1, 'PLANNED')`,
+            [campaignYearId, rndNum, cid, rndLabel]
+          );
+        }
+      }
       if (Array.isArray(days) && days.length > 0) {
         for (const d of days) {
           await tx.execute(
@@ -1997,14 +4471,11 @@ function createCampaignsRouter(db) {
           );
         }
       }
-      const woredas = await tx.query(`SELECT id FROM woredas WHERE is_active = 1`);
-      for (const w of woredas) {
-        await tx.execute(
-          `INSERT INTO campaign_targets (campaign_id, woreda_id, total_planned_target, created_by)
-           VALUES ($1, $2, 0, $3)`,
-          [cid, w.id, actor.id]
-        );
-      }
+      await tx.execute(
+        `INSERT INTO campaign_targets (campaign_id, woreda_id, total_planned_target, created_by)
+         SELECT $1, id, 0, $2 FROM woredas WHERE is_active = 1`,
+        [cid, actor.id]
+      );
       return cid;
     });
     await recordAuditLog(db, {
@@ -2018,7 +4489,7 @@ function createCampaignsRouter(db) {
     });
     res.status(201).json({ id: campaignId });
   });
-  router.put("/:id", requirePermission("campaign:manage"), async (req, res) => {
+  router.put("/:id", requireSettingVisible("campaignSettings"), requirePermission("campaign:manage"), async (req, res) => {
     const actor = req.authUser;
     const cid = Number(req.params.id);
     const existing = await db.queryOne(`SELECT * FROM campaigns WHERE id = $1`, [cid]);
@@ -2073,7 +4544,7 @@ function createCampaignsRouter(db) {
     });
     res.json({ ok: true });
   });
-  router.put("/:id/days", requirePermission("campaign:manage"), async (req, res) => {
+  router.put("/:id/days", requireSettingVisible("campaignSettings"), requirePermission("campaign:manage"), async (req, res) => {
     const actor = req.authUser;
     const cid = Number(req.params.id);
     const { days } = req.body ?? {};
@@ -2113,7 +4584,7 @@ function createCampaignsRouter(db) {
     });
     res.json({ ok: true });
   });
-  router.get("/:id/targets", requirePermission("campaign:read"), async (req, res) => {
+  router.get("/:id/targets", requireSettingVisible("campaignSettings"), requirePermission("campaign:read"), async (req, res) => {
     const user = req.authUser;
     const cid = Number(req.params.id);
     const campaign = await db.queryOne(
@@ -2145,7 +4616,7 @@ function createCampaignsRouter(db) {
       }))
     });
   });
-  router.put("/:id/targets", requirePermission("target:manage"), async (req, res) => {
+  router.put("/:id/targets", requireSettingVisible("campaignSettings"), requirePermission("target:manage"), async (req, res) => {
     const actor = req.authUser;
     const cid = Number(req.params.id);
     const { items } = req.body ?? {};
@@ -2357,11 +4828,436 @@ function createGeographyRouter(db) {
 }
 
 // server/routes/imports.ts
+import fs5 from "node:fs";
+import path5 from "node:path";
 import express5 from "express";
+import ExcelJS2 from "exceljs";
+import multer from "multer";
+
+// server/routes/exportReports.ts
 import ExcelJS from "exceljs";
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
-import multer from "multer";
+var REPORT_CATALOG = [
+  { id: "daily_admin", title: "Daily Administrative Report", subtitle: "Day-by-day woreda vaccination, target, and workflow status" },
+  { id: "campaign_cumulative", title: "Campaign Cumulative Summary", subtitle: "Cumulative campaign performance per woreda across all days" },
+  { id: "annual_overview", title: "Combined Annual Overview (R1 + R2)", subtitle: "Combined Round 1 vs Round 2 annual performance comparison by zone" },
+  { id: "regional_performance", title: "Regional Performance Report", subtitle: "Region-level targets, coverage, and reporting completeness" },
+  { id: "zone_performance", title: "Zone Performance Report", subtitle: "Zone-by-zone targets, 0\u201359m & 60\u2013120m coverage rankings" },
+  { id: "woreda_performance", title: "Woreda Performance Report", subtitle: "Woreda targets, approved vs provisional coverage, and completeness" },
+  { id: "vaccine_accountability", title: "Vaccine Accountability Report", subtitle: "nOPV2 & bOPV opening, received, used, wastage, losses & balance" },
+  { id: "security_affected_areas", title: "Security-Affected Areas Report", subtitle: "621+ security settlements, accessibility status & unreached pop." },
+  { id: "surveillance", title: "Surveillance Report (AFP / AEFI)", subtitle: "AFP & AEFI alert counts, status, officers & follow-up notes" },
+  { id: "social_mobilization", title: "Social Mobilization & Zero-Dose Report", subtitle: "Households visited, group discussions, IPC, zero-dose & under-vacc." },
+  { id: "reporting_compliance", title: "Reporting Compliance Report", subtitle: "Expected vs submitted, approved, late, pending & missing reports" }
+];
+async function handleStructuredExport(db, req, res) {
+  const user = req.authUser;
+  const format = String(req.query.format || "xlsx").toLowerCase();
+  const reportType = String(req.query.reportType || "campaign_cumulative");
+  const campaignId = Number(req.query.campaignId || 1);
+  const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
+  const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
+  const campaignDayId = req.query.campaignDayId ? Number(req.query.campaignDayId) : null;
+  const scope = buildWoredaScopeFilter(user, 2, "w.id", "z.id", "z.region_id");
+  const clauses = [scope.sql];
+  const geoParams = [...scope.params];
+  let idx = scope.nextIndex;
+  if (zoneId) {
+    clauses.push(`z.id = $${idx++}`);
+    geoParams.push(zoneId);
+  }
+  if (woredaId) {
+    clauses.push(`w.id = $${idx++}`);
+    geoParams.push(woredaId);
+  }
+  const geoWhere = clauses.join(" AND ");
+  const campaign = await db.queryOne(`SELECT name, code, total_days FROM campaigns WHERE id = $1`, [campaignId]);
+  const generatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const catalogEntry = REPORT_CATALOG.find((c) => c.id === reportType) || REPORT_CATALOG[1];
+  let headers = [];
+  let tableRows = [];
+  if (reportType === "daily_admin") {
+    const dayFilter = campaignDayId ? ` AND dr.campaign_day_id = $${idx++}` : "";
+    const params = campaignDayId ? [campaignId, ...geoParams, campaignDayId] : [campaignId, ...geoParams];
+    const rows = await db.query(
+      `SELECT cd.day_label, cd.campaign_date, z.name AS zone_name, w.name AS woreda_name, dr.status,
+              COALESCE(ct.total_planned_target, 0) AS planned_target,
+              COALESCE(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before, 0) AS a0_11,
+              COALESCE(vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before, 0) AS a12_59,
+              COALESCE(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before, 0) AS a60_120,
+              COALESCE(vt.teams_reported, 0) AS teams_reported
+       FROM daily_reports dr
+       JOIN campaign_days cd ON cd.id = dr.campaign_day_id
+       JOIN woredas w ON w.id = dr.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN campaign_targets ct ON ct.campaign_id = dr.campaign_id AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       LEFT JOIN vaccination_teams vt ON vt.daily_report_id = dr.id
+       WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND ${geoWhere}${dayFilter}
+       ORDER BY cd.day_number, z.name, w.name`,
+      params
+    );
+    headers = ["Day", "Date", "Zone", "Woreda", "Status", "Planned Target", "0-11m", "12-59m", "Total 0-59m", "60-120m", "Teams"];
+    tableRows = rows.map((r) => {
+      const t059 = Number(r.a0_11) + Number(r.a12_59);
+      return [String(r.day_label), String(r.campaign_date), String(r.zone_name), String(r.woreda_name), String(r.status), Number(r.planned_target), Number(r.a0_11), Number(r.a12_59), t059, Number(r.a60_120), Number(r.teams_reported)];
+    });
+  } else if (reportType === "regional_performance") {
+    const rows = await db.query(
+      `SELECT r.name AS region_name, COUNT(DISTINCT z.id) AS zones_count, COUNT(DISTINCT w.id) AS woredas_count,
+              COALESCE((SELECT SUM(ct2.total_planned_target) FROM campaign_targets ct2 JOIN woredas w2 ON w2.id = ct2.woreda_id JOIN zones z2 ON z2.id = w2.zone_id WHERE ct2.campaign_id = $1 AND ct2.settlement_id IS NULL AND z2.region_id = r.id), 0) AS planned_target,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              COUNT(DISTINCT CASE WHEN dr.status = 'APPROVED' THEN dr.id END) AS approved_reports,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS v059,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS v60
+       FROM regions r JOIN zones z ON z.region_id = r.id JOIN woredas w ON w.zone_id = z.id
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${geoWhere}
+       GROUP BY r.id, r.name ORDER BY r.name`,
+      [campaignId, ...geoParams]
+    );
+    headers = ["Region", "Zones", "Woredas", "Planned Target", "Vaccinated 0-59m", "Coverage %", "Vaccinated 60-120m", "Reports Submitted", "Approved"];
+    tableRows = rows.map((r) => {
+      const t = Number(r.planned_target);
+      const v = Number(r.v059);
+      return [String(r.region_name), Number(r.zones_count), Number(r.woredas_count), t, v, t > 0 ? Number((v / t * 100).toFixed(1)) : 0, Number(r.v60), Number(r.reports_submitted), Number(r.approved_reports)];
+    });
+  } else if (reportType === "zone_performance") {
+    const rows = await db.query(
+      `SELECT z.name AS zone_name, COUNT(DISTINCT w.id) AS woredas_count,
+              COALESCE((SELECT SUM(ct2.total_planned_target) FROM campaign_targets ct2 JOIN woredas w2 ON w2.id = ct2.woreda_id WHERE ct2.campaign_id = $1 AND ct2.settlement_id IS NULL AND w2.zone_id = z.id), 0) AS planned_target,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              COUNT(DISTINCT CASE WHEN dr.status = 'APPROVED' THEN dr.id END) AS approved_reports,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS v059,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS v60
+       FROM zones z JOIN woredas w ON w.zone_id = z.id
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${geoWhere}
+       GROUP BY z.id, z.name ORDER BY z.name`,
+      [campaignId, ...geoParams]
+    );
+    headers = ["Zone", "Woredas", "Planned Target", "Vaccinated 0-59m", "Coverage %", "Vaccinated 60-120m", "Reports Submitted", "Approved"];
+    tableRows = rows.map((r) => {
+      const t = Number(r.planned_target);
+      const v = Number(r.v059);
+      return [String(r.zone_name), Number(r.woredas_count), t, v, t > 0 ? Number((v / t * 100).toFixed(1)) : 0, Number(r.v60), Number(r.reports_submitted), Number(r.approved_reports)];
+    });
+  } else if (reportType === "woreda_performance") {
+    const rows = await db.query(
+      `SELECT z.name AS zone_name, w.name AS woreda_name, COALESCE(ct.total_planned_target, 0) AS planned_target,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              COUNT(DISTINCT CASE WHEN dr.status = 'APPROVED' THEN dr.id END) AS approved_reports,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS v059,
+              COALESCE(SUM(CASE WHEN dr.status = 'APPROVED' THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS app_v059
+       FROM woredas w JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${geoWhere}
+       GROUP BY w.id, w.name, z.name, ct.total_planned_target ORDER BY z.name, w.name`,
+      [campaignId, ...geoParams]
+    );
+    headers = ["Zone", "Woreda", "Planned Target", "Reported 0-59m", "Coverage %", "Approved 0-59m", "Approved Cov %", "Submitted Days", "Approved Days"];
+    tableRows = rows.map((r) => {
+      const t = Number(r.planned_target);
+      const v = Number(r.v059);
+      const av = Number(r.app_v059);
+      return [String(r.zone_name), String(r.woreda_name), t, v, t > 0 ? Number((v / t * 100).toFixed(1)) : 0, av, t > 0 ? Number((av / t * 100).toFixed(1)) : 0, Number(r.reports_submitted), Number(r.approved_reports)];
+    });
+  } else if (reportType === "vaccine_accountability") {
+    const rows = await db.query(
+      `SELECT z.name AS zone_name, w.name AS woreda_name, cd.day_label, vi.vaccine_type, vi.doses_per_vial,
+              vi.vials_opening, vi.vials_received, vi.vials_used, vi.vials_partially_used,
+              vi.vials_returned_unused_good, vi.vials_broken, vi.vials_returned_bad_vvm, vi.vials_lost, vi.vials_closing,
+              vi.computed_wastage_rate_pct, vi.discrepancy_flag
+       FROM vaccine_inventory vi
+       JOIN daily_reports dr ON dr.id = vi.daily_report_id
+       JOIN campaign_days cd ON cd.id = dr.campaign_day_id
+       JOIN woredas w ON w.id = dr.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE dr.campaign_id = $1 AND ${geoWhere}
+       ORDER BY cd.day_number, z.name, w.name, vi.vaccine_type`,
+      [campaignId, ...geoParams]
+    );
+    headers = ["Zone", "Woreda", "Day", "Vaccine", "Opening", "Received", "Used", "Partial", "Ret Good", "Broken", "Bad VVM", "Lost", "Closing", "Wastage %", "Flag"];
+    tableRows = rows.map((r) => [
+      String(r.zone_name),
+      String(r.woreda_name),
+      String(r.day_label),
+      String(r.vaccine_type),
+      Number(r.vials_opening),
+      Number(r.vials_received),
+      Number(r.vials_used),
+      Number(r.vials_partially_used),
+      Number(r.vials_returned_unused_good),
+      Number(r.vials_broken),
+      Number(r.vials_returned_bad_vvm),
+      Number(r.vials_lost),
+      Number(r.vials_closing),
+      r.computed_wastage_rate_pct != null ? Number(r.computed_wastage_rate_pct) : 0,
+      Number(r.discrepancy_flag) ? "YES" : "NO"
+    ]);
+  } else if (reportType === "security_affected_areas") {
+    const rows = await db.query(
+      `SELECT saa.source_sn, z.name AS zone_name, w.name AS woreda_name, s.name AS settlement_name,
+              saa.security_classification, saa.accessibility_status, saa.unreached_population,
+              saa.responsible_officer_name, saa.operational_remarks
+       FROM security_affected_areas saa
+       JOIN settlements s ON s.id = saa.settlement_id
+       JOIN woredas w ON w.id = saa.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE saa.campaign_id = $1 AND ${geoWhere}
+       ORDER BY COALESCE(saa.source_sn, 99999), z.name, w.name, s.name`,
+      [campaignId, ...geoParams]
+    );
+    headers = ["S.N", "Zone", "Woreda", "Settlement", "Classification", "Accessibility Status", "Unreached Pop", "Officer", "Remarks"];
+    tableRows = rows.map((r) => [
+      r.source_sn != null ? Number(r.source_sn) : "",
+      String(r.zone_name),
+      String(r.woreda_name),
+      String(r.settlement_name),
+      String(r.security_classification),
+      String(r.accessibility_status),
+      Number(r.unreached_population),
+      String(r.responsible_officer_name || ""),
+      String(r.operational_remarks || "")
+    ]);
+  } else if (reportType === "surveillance") {
+    const rows = await db.query(
+      `SELECT sa.reporting_date, z.name AS zone_name, w.name AS woreda_name, sa.alert_type,
+              sa.alert_count, sa.status, sa.responsible_officer_name, sa.follow_up_notes
+       FROM surveillance_alerts sa
+       JOIN woredas w ON w.id = sa.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE sa.campaign_id = $1 AND ${geoWhere}
+       ORDER BY sa.reporting_date DESC, z.name, w.name`,
+      [campaignId, ...geoParams]
+    );
+    headers = ["Date", "Zone", "Woreda", "Type", "Count", "Status", "Responsible Officer", "Follow-Up Notes"];
+    tableRows = rows.map((r) => [
+      String(r.reporting_date),
+      String(r.zone_name),
+      String(r.woreda_name),
+      String(r.alert_type),
+      Number(r.alert_count),
+      String(r.status),
+      String(r.responsible_officer_name || ""),
+      String(r.follow_up_notes || "")
+    ]);
+  } else if (reportType === "social_mobilization") {
+    const rows = await db.query(
+      `SELECT z.name AS zone_name, w.name AS woreda_name,
+              COALESCE(SUM(sm.households_visited), 0) AS hh,
+              COALESCE(SUM(sm.caregivers_group_discussions), 0) AS grp,
+              COALESCE(SUM(sm.caregivers_home_ipc), 0) AS ipc,
+              COALESCE((SELECT SUM(zd.identified_count) FROM zero_dose_records zd WHERE zd.campaign_id = $1 AND zd.woreda_id = w.id), 0) AS zd_id,
+              COALESCE((SELECT SUM(zd.vaccinated_count) FROM zero_dose_records zd WHERE zd.campaign_id = $1 AND zd.woreda_id = w.id), 0) AS zd_vacc,
+              COALESCE((SELECT SUM(uv.identified_count) FROM under_vaccinated_records uv WHERE uv.campaign_id = $1 AND uv.woreda_id = w.id), 0) AS uv_id,
+              COALESCE((SELECT SUM(uv.vaccinated_count) FROM under_vaccinated_records uv WHERE uv.campaign_id = $1 AND uv.woreda_id = w.id), 0) AS uv_vacc
+       FROM woredas w JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN social_mobilization_records sm ON sm.campaign_id = $1 AND sm.woreda_id = w.id
+       WHERE w.is_active = 1 AND ${geoWhere}
+       GROUP BY w.id, w.name, z.name ORDER BY z.name, w.name`,
+      [campaignId, ...geoParams]
+    );
+    headers = ["Zone", "Woreda", "Households Visited", "Group Discussions", "Home IPC", "Zero-Dose ID", "Zero-Dose Vacc", "Under-Vacc ID", "Under-Vacc Vacc"];
+    tableRows = rows.map((r) => [
+      String(r.zone_name),
+      String(r.woreda_name),
+      Number(r.hh),
+      Number(r.grp),
+      Number(r.ipc),
+      Number(r.zd_id),
+      Number(r.zd_vacc),
+      Number(r.uv_id),
+      Number(r.uv_vacc)
+    ]);
+  } else if (reportType === "reporting_compliance") {
+    const totalDays = Math.max(1, Number(campaign?.total_days || 6));
+    const rows = await db.query(
+      `SELECT z.name AS zone_name, w.name AS woreda_name,
+              COUNT(DISTINCT dr.id) AS total_reports,
+              SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved,
+              SUM(CASE WHEN dr.status IN ('SUBMITTED','UNDER_REVIEW') THEN 1 ELSE 0 END) AS pending,
+              SUM(CASE WHEN dr.status = 'RETURNED' THEN 1 ELSE 0 END) AS returned,
+              SUM(CASE WHEN dr.status = 'DRAFT' THEN 1 ELSE 0 END) AS draft,
+              SUM(CASE WHEN dr.submitted_at IS NOT NULL AND substr(CAST(dr.submitted_at AS TEXT), 1, 10) > cd.campaign_date THEN 1 ELSE 0 END) AS late
+       FROM woredas w JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN campaign_days cd ON cd.id = dr.campaign_day_id
+       WHERE w.is_active = 1 AND ${geoWhere}
+       GROUP BY w.id, w.name, z.name ORDER BY z.name, w.name`,
+      [campaignId, ...geoParams]
+    );
+    headers = ["Zone", "Woreda", "Expected Days", "Submitted/Total", "Approved", "Pending", "Returned", "Draft", "Late", "Missing"];
+    tableRows = rows.map((r) => {
+      const sub = Number(r.total_reports) - Number(r.draft);
+      return [
+        String(r.zone_name),
+        String(r.woreda_name),
+        totalDays,
+        sub,
+        Number(r.approved),
+        Number(r.pending),
+        Number(r.returned),
+        Number(r.draft),
+        Number(r.late),
+        Math.max(0, totalDays - sub)
+      ];
+    });
+  } else if (reportType === "annual_overview") {
+    const campMeta = await db.queryOne(`SELECT campaign_year FROM campaigns WHERE id = $1`, [campaignId]);
+    const yearVal = Number(req.query.year || campMeta?.campaign_year || 2026);
+    const rounds = await db.query(
+      `SELECT id, round_number FROM campaigns WHERE campaign_year = $1 ORDER BY round_number ASC`,
+      [yearVal]
+    );
+    const r1Id = rounds.find((r) => Number(r.round_number) === 1)?.id ?? -1;
+    const r2Id = rounds.find((r) => Number(r.round_number) === 2)?.id ?? -1;
+    const annualScope = buildWoredaScopeFilter(user, 3, "w.id", "z.id", "z.region_id");
+    const annualClauses = [annualScope.sql];
+    const annualParams = [...annualScope.params];
+    let aIdx = annualScope.nextIndex;
+    if (zoneId) {
+      annualClauses.push(`z.id = $${aIdx++}`);
+      annualParams.push(zoneId);
+    }
+    if (woredaId) {
+      annualClauses.push(`w.id = $${aIdx++}`);
+      annualParams.push(woredaId);
+    }
+    const rows = await db.query(
+      `SELECT z.name AS zone_name,
+              COALESCE((SELECT SUM(ct1.total_planned_target) FROM campaign_targets ct1 JOIN woredas w1 ON w1.id = ct1.woreda_id WHERE ct1.campaign_id = $1 AND ct1.settlement_id IS NULL AND w1.zone_id = z.id), 0) AS r1_target,
+              COALESCE((SELECT SUM(ct2.total_planned_target) FROM campaign_targets ct2 JOIN woredas w2 ON w2.id = ct2.woreda_id WHERE ct2.campaign_id = $2 AND ct2.settlement_id IS NULL AND w2.zone_id = z.id), 0) AS r2_target,
+              COALESCE(SUM(CASE WHEN dr.campaign_id = $1 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r1_v059,
+              COALESCE(SUM(CASE WHEN dr.campaign_id = $2 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r2_v059
+       FROM zones z
+       JOIN woredas w ON w.zone_id = z.id
+       LEFT JOIN daily_reports dr ON dr.woreda_id = w.id AND dr.settlement_id IS NULL AND dr.campaign_id IN ($1, $2)
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${annualClauses.join(" AND ")}
+       GROUP BY z.id, z.name ORDER BY z.name`,
+      [r1Id, r2Id, ...annualParams]
+    );
+    headers = ["Zone", "R1 Target", "R1 Vacc 0-59m", "R1 Cov %", "R2 Target", "R2 Vacc 0-59m", "R2 Cov %", "Annual Combined Vacc"];
+    tableRows = rows.map((r) => {
+      const r1t = Number(r.r1_target || 0);
+      const r1v = Number(r.r1_v059 || 0);
+      const r2t = Number(r.r2_target || 0);
+      const r2v = Number(r.r2_v059 || 0);
+      return [
+        String(r.zone_name),
+        r1t,
+        r1v,
+        r1t > 0 ? Number((r1v / r1t * 100).toFixed(1)) : 0,
+        r2t,
+        r2v,
+        r2t > 0 ? Number((r2v / r2t * 100).toFixed(1)) : 0,
+        r1v + r2v
+      ];
+    });
+  } else {
+    const rows = await db.query(
+      `SELECT z.name AS zone_name, w.name AS woreda_name,
+              COALESCE(ct.total_planned_target, 0) AS planned_target,
+              COUNT(DISTINCT dr.id) AS days_reported,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before), 0) AS age_0_11m,
+              COALESCE(SUM(vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS age_12_59m,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS age_60_120m,
+              COALESCE(SUM(zd.vaccinated_count), 0) AS zero_dose_vaccinated,
+              COALESCE(SUM(uv.vaccinated_count), 0) AS under_vacc_vaccinated,
+              COALESCE(SUM(sm.households_visited), 0) AS households_visited
+       FROM woredas w
+       JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       LEFT JOIN zero_dose_records zd ON zd.daily_report_id = dr.id
+       LEFT JOIN under_vaccinated_records uv ON uv.daily_report_id = dr.id
+       LEFT JOIN social_mobilization_records sm ON sm.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${geoWhere}
+       GROUP BY w.id, w.name, z.name, ct.total_planned_target
+       ORDER BY z.name, w.name`,
+      [campaignId, ...geoParams]
+    );
+    headers = ["Zone", "Woreda", "Planned Target", "Days Reported", "0-11m", "12-59m", "Total 0-59m", "60-120m", "Zero-Dose Vacc", "Under-Vacc", "HH Visited"];
+    tableRows = rows.map((r) => [
+      String(r.zone_name),
+      String(r.woreda_name),
+      Number(r.planned_target),
+      Number(r.days_reported),
+      Number(r.age_0_11m),
+      Number(r.age_12_59m),
+      Number(r.age_0_11m) + Number(r.age_12_59m),
+      Number(r.age_60_120m),
+      Number(r.zero_dose_vaccinated),
+      Number(r.under_vacc_vaccinated),
+      Number(r.households_visited)
+    ]);
+  }
+  await recordAuditLog(db, {
+    actorUserId: user.id,
+    actorUsername: user.username,
+    action: `EXPORT_${reportType.toUpperCase()}_${format.toUpperCase()}`,
+    entityType: "campaigns",
+    entityId: campaignId,
+    afterState: { reportType, format, rowCount: tableRows.length },
+    req
+  });
+  const fileSlug = `ohb_pcms_${campaign?.code || campaignId}_${reportType}_${generatedAt.slice(0, 10)}`;
+  if (format === "csv") {
+    const escapeCell = (v) => {
+      const s = String(v ?? "");
+      return /[,"\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const metaLines = [
+      `# Oromia Health Bureau (OHB) \u2014 ${catalogEntry.title}`,
+      `# Campaign: ${campaign?.name || campaignId} | Generated: ${generatedAt}`
+    ];
+    const lines = [...metaLines, headers.map(escapeCell).join(","), ...tableRows.map((row) => row.map(escapeCell).join(","))];
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${fileSlug}.csv"`);
+    res.send(lines.join("\n"));
+    return;
+  }
+  if (format === "pdf") {
+    const doc = new jsPDF({ orientation: "landscape", unit: "pt", format: "a4" });
+    doc.setFontSize(13);
+    doc.text(`Oromia Health Bureau (OHB) \u2014 ${catalogEntry.title}`, 40, 36);
+    doc.setFontSize(8.5);
+    doc.text(`Campaign: ${campaign?.name || campaignId} | Generated: ${generatedAt} | Records: ${tableRows.length}`, 40, 52);
+    autoTable(doc, {
+      startY: 64,
+      head: [headers],
+      body: tableRows,
+      styles: { fontSize: 7 },
+      headStyles: { fillColor: [72, 94, 169] }
+    });
+    const pdfBytes = Buffer.from(doc.output("arraybuffer"));
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${fileSlug}.pdf"`);
+    res.send(pdfBytes);
+    return;
+  }
+  const wb = new ExcelJS.Workbook();
+  const safeSheetName = catalogEntry.title.replace(/[*?:\\/[\]]/g, " ").replace(/\s+/g, " ").trim().slice(0, 31) || "Report";
+  const ws = wb.addWorksheet(safeSheetName);
+  ws.addRow([`Oromia Health Bureau (OHB) \u2014 ${catalogEntry.title}`]);
+  ws.addRow([`Campaign: ${campaign?.name || campaignId}`, `Generated: ${generatedAt}`, `Rows: ${tableRows.length}`]);
+  ws.addRow([]);
+  ws.addRow(headers);
+  for (const r of tableRows) {
+    ws.addRow(r);
+  }
+  const buf = await wb.xlsx.writeBuffer();
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.setHeader("Content-Disposition", `attachment; filename="${fileSlug}.xlsx"`);
+  res.send(Buffer.from(buf));
+}
 
 // server/routes/reports.ts
 import express4 from "express";
@@ -2375,6 +5271,7 @@ function createReportsRouter(db) {
   const router = express4.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible("dailyReports"));
   async function hydrateFullReport(reportId) {
     const header = await db.queryOne(
       `SELECT dr.*, c.name AS campaign_name, c.nopv2_doses_per_vial, c.bopv_doses_per_vial,
@@ -2879,6 +5776,14 @@ function createReportsRouter(db) {
       res.status(409).json({ detail: "A daily report already exists for this campaign day and geographical unit.", existingReportId: dup.id });
       return;
     }
+    const roundState = await db.queryOne(
+      `SELECT is_active FROM campaign_rounds WHERE campaign_id = $1`,
+      [body.campaignId]
+    );
+    if (roundState && !roundState.is_active) {
+      res.status(409).json({ detail: "This campaign round is currently deactivated and cannot accept new reports." });
+      return;
+    }
     const { reportId, warnings } = await saveReportBody(user.id, null, body);
     const full = await hydrateFullReport(reportId);
     await recordAuditLog(db, {
@@ -2902,6 +5807,26 @@ function createReportsRouter(db) {
         reportId,
         user.id
       );
+      if (body.afpAlertsCount > 0) {
+        const woredaInfo = await db.queryOne(
+          `SELECT w.name AS woreda_name, c.campaign_year, c.round_label, c.round_number
+           FROM woredas w, campaigns c
+           WHERE w.id = $1 AND c.id = $2`,
+          [body.woredaId, body.campaignId]
+        );
+        void sendEmailNotification(db, {
+          eventKey: "IMPORTANT_SYSTEM_ALERT",
+          variables: {
+            campaign_year: woredaInfo ? String(woredaInfo.campaign_year) : void 0,
+            campaign_round: woredaInfo ? woredaInfo.round_label || `Round ${woredaInfo.round_number}` : void 0,
+            alert_title: `AFP Surveillance Alert Reported (${woredaInfo?.woreda_name || "Woreda"})`,
+            alert_severity: "CRITICAL",
+            error_summary: `AFP alerts: ${body.afpAlertsCount}, AEFI alerts: ${body.aefiAlertsCount} on daily report #${reportId}. Immediate field investigation required.`
+          },
+          dedupKey: `report_afp:${reportId}`,
+          triggeredByUserId: user.id
+        }).catch(() => void 0);
+      }
     }
     res.status(201).json({ report: full, warnings });
   });
@@ -2929,6 +5854,14 @@ function createReportsRouter(db) {
       return;
     }
     const body = req.body;
+    const roundState = await db.queryOne(
+      `SELECT cr.is_active FROM daily_reports dr LEFT JOIN campaign_rounds cr ON cr.campaign_id = dr.campaign_id WHERE dr.id = $1`,
+      [reportId]
+    );
+    if (roundState && roundState.is_active === 0) {
+      res.status(409).json({ detail: "This campaign round is currently deactivated and locked for edits." });
+      return;
+    }
     const { warnings } = await saveReportBody(user.id, reportId, body);
     const full = await hydrateFullReport(reportId);
     await recordAuditLog(db, {
@@ -3373,9 +6306,14 @@ function createReportsRouter(db) {
 }
 
 // server/routes/imports.ts
+var maxUploadMb = Math.max(1, Number(process.env.MAX_UPLOAD_SIZE_MB || 25));
+var uploadDir = path5.resolve(process.cwd(), process.env.UPLOAD_DIR || "./uploads");
+if (!fs5.existsSync(uploadDir)) {
+  fs5.mkdirSync(uploadDir, { recursive: true });
+}
 var upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 }
+  limits: { fileSize: maxUploadMb * 1024 * 1024 }
 });
 var stagedUploads = /* @__PURE__ */ new Map();
 function cellText(val) {
@@ -3401,6 +6339,7 @@ function createImportsRouter(db) {
   const router = express5.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible("importExport"));
   router.get("/history", requirePermission("import_export:read"), async (_req, res) => {
     const batches = await db.query(
       `SELECT ib.*, u.full_name AS uploaded_by_name, ru.full_name AS rolled_back_by_name, c.name AS campaign_name
@@ -3446,14 +6385,14 @@ function createImportsRouter(db) {
           });
         });
       } else if (ext === "xlsx") {
-        const wb = new ExcelJS.Workbook();
+        const wb = new ExcelJS2.Workbook();
         await wb.xlsx.load(file.buffer);
         wb.eachSheet((ws) => {
           sheetsSet.add(ws.name);
           const colLetters = [];
           const maxCols = Math.min(ws.columnCount || 57, 65);
           for (let c = 1; c <= maxCols; c++) {
-            const colName = `column_${ExcelJS.Workbook.prototype ? "" : ""}${ws.getColumn(c).letter}`;
+            const colName = `column_${ws.getColumn(c).letter}`;
             colLetters.push(colName);
             colsSet.add(colName);
           }
@@ -3473,6 +6412,14 @@ function createImportsRouter(db) {
         return;
       }
     } catch (err) {
+      void sendEmailNotification(db, {
+        eventKey: "DATA_UPLOAD_FAILURE",
+        variables: {
+          file_name: file.originalname,
+          error_summary: err.message
+        },
+        triggeredByUserId: user.id
+      }).catch(() => void 0);
       res.status(400).json({ detail: `Failed to parse uploaded file: ${err.message}` });
       return;
     }
@@ -3657,6 +6604,17 @@ function createImportsRouter(db) {
         batchId
       ]
     );
+    if (errors.length > 0) {
+      void sendEmailNotification(db, {
+        eventKey: "DATA_UPLOAD_FAILURE",
+        variables: {
+          file_name: staged.fileName,
+          error_summary: `${errors.length} validation error(s), ${duplicates.length} duplicate row(s). First error: ${errors[0].message}`
+        },
+        dedupKey: `upload_val_err:${batchId}`,
+        triggeredByUserId: user.id
+      }).catch(() => void 0);
+    }
     res.json({
       batchId,
       validCount: validPreview.length,
@@ -3890,6 +6848,21 @@ function createImportsRouter(db) {
       afterState: { importedCount },
       req
     });
+    const campMeta = await db.queryOne(
+      `SELECT campaign_year, round_label, round_number FROM campaigns WHERE id = $1`,
+      [campaign.id]
+    );
+    void sendEmailNotification(db, {
+      eventKey: "NEW_CAMPAIGN_DATA_UPLOAD",
+      variables: {
+        campaign_year: campMeta ? String(campMeta.campaign_year) : "",
+        campaign_round: campMeta ? campMeta.round_label || `Round ${campMeta.round_number}` : "",
+        file_name: staged.fileName,
+        imported_count: importedCount
+      },
+      dedupKey: `upload_ok:${batchId}`,
+      triggeredByUserId: user.id
+    }).catch(() => void 0);
     res.json({ ok: true, importedCount });
   });
   router.post("/:batchId/rollback", requirePermission("import_export:rollback"), async (req, res) => {
@@ -3942,133 +6915,2366 @@ function createImportsRouter(db) {
     });
     res.json({ ok: true });
   });
-  router.get("/export", requirePermission("import_export:export"), async (req, res) => {
-    const user = req.authUser;
-    const format = String(req.query.format || "xlsx").toLowerCase();
-    const campaignId = Number(req.query.campaignId || 1);
-    const scope = buildWoredaScopeFilter(user, 2, "w.id", "z.id", "z.region_id");
-    const rows = await db.query(
-      `SELECT z.name AS zone_name, w.name AS woreda_name,
-              COALESCE(ct.total_planned_target, 0) AS planned_target,
-              COUNT(DISTINCT dr.id) AS days_reported,
-              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before), 0) AS age_0_11m,
-              COALESCE(SUM(vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS age_12_59m,
-              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS age_60_120m,
-              COALESCE(SUM(zd.vaccinated_count), 0) AS zero_dose_vaccinated,
-              COALESCE(SUM(uv.vaccinated_count), 0) AS under_vacc_vaccinated,
-              COALESCE(SUM(sm.households_visited), 0) AS households_visited
-       FROM woredas w
-       JOIN zones z ON z.id = w.zone_id
-       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
-       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
-       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
-       LEFT JOIN zero_dose_records zd ON zd.daily_report_id = dr.id
-       LEFT JOIN under_vaccinated_records uv ON uv.daily_report_id = dr.id
-       LEFT JOIN social_mobilization_records sm ON sm.daily_report_id = dr.id
-       WHERE w.is_active = 1 AND ${scope.sql}
-       GROUP BY w.id, w.name, z.name, ct.total_planned_target
-       ORDER BY z.name, w.name`,
-      [campaignId, ...scope.params]
-    );
-    await recordAuditLog(db, {
-      actorUserId: user.id,
-      actorUsername: user.username,
-      action: `EXPORT_${format.toUpperCase()}`,
-      entityType: "campaigns",
-      entityId: campaignId,
-      afterState: { rowCount: rows.length },
-      req
-    });
-    if (format === "csv") {
-      const headers = ["Zone", "Woreda", "Planned Target", "Days Reported", "0-11m", "12-59m", "Total 0-59m", "60-120m", "Zero-Dose Vacc", "Under-Vacc", "HH Visited"];
-      const lines = [headers.join(",")];
-      for (const r of rows) {
-        const t059 = Number(r.age_0_11m) + Number(r.age_12_59m);
-        lines.push(
-          [
-            `"${String(r.zone_name).replace(/"/g, '""')}"`,
-            `"${String(r.woreda_name).replace(/"/g, '""')}"`,
-            r.planned_target,
-            r.days_reported,
-            r.age_0_11m,
-            r.age_12_59m,
-            t059,
-            r.age_60_120m,
-            r.zero_dose_vaccinated,
-            r.under_vacc_vaccinated,
-            r.households_visited
-          ].join(",")
-        );
-      }
-      res.setHeader("Content-Type", "text/csv; charset=utf-8");
-      res.setHeader("Content-Disposition", `attachment; filename="ohb_pcms_campaign_${campaignId}_summary.csv"`);
-      res.send(lines.join("\n"));
-      return;
+  router.get("/export-catalog", requirePermission("import_export:export"), (_req, res) => {
+    res.json({ reports: REPORT_CATALOG });
+  });
+  router.get("/export", requirePermission("import_export:export"), async (req, res, next) => {
+    try {
+      await handleStructuredExport(db, req, res);
+    } catch (err) {
+      next(err);
     }
-    if (format === "pdf") {
-      const doc = new jsPDF({ orientation: "landscape", unit: "pt", format: "a4" });
-      doc.setFontSize(14);
-      doc.text("Oromia Health Bureau (OHB) \u2014 Polio Campaign Summary Report", 40, 38);
-      doc.setFontSize(9);
-      doc.text(`Campaign ID: ${campaignId} | Generated: ${(/* @__PURE__ */ new Date()).toISOString()} | Records: ${rows.length}`, 40, 54);
-      autoTable(doc, {
-        startY: 66,
-        head: [["Zone", "Woreda", "Target", "Days", "0-11m", "12-59m", "Total 0-59m", "60-120m", "Zero-Dose", "Under-Vacc", "HH Visited"]],
-        body: rows.map((r) => [
-          String(r.zone_name),
-          String(r.woreda_name),
-          Number(r.planned_target),
-          Number(r.days_reported),
-          Number(r.age_0_11m),
-          Number(r.age_12_59m),
-          Number(r.age_0_11m) + Number(r.age_12_59m),
-          Number(r.age_60_120m),
-          Number(r.zero_dose_vaccinated),
-          Number(r.under_vacc_vaccinated),
-          Number(r.households_visited)
-        ]),
-        styles: { fontSize: 7.5 },
-        headStyles: { fillColor: [13, 110, 82] }
-      });
-      const pdfBytes = Buffer.from(doc.output("arraybuffer"));
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader("Content-Disposition", `attachment; filename="ohb_pcms_campaign_${campaignId}_summary.pdf"`);
-      res.send(pdfBytes);
-      return;
-    }
-    const wb = new ExcelJS.Workbook();
-    const ws = wb.addWorksheet("Campaign Summary");
-    ws.addRow(["Zone", "Woreda", "Planned Target", "Days Reported", "0-11m", "12-59m", "Total 0-59m", "60-120m", "Zero-Dose Vacc", "Under-Vacc", "HH Visited"]);
-    for (const r of rows) {
-      const t059 = Number(r.age_0_11m) + Number(r.age_12_59m);
-      ws.addRow([
-        String(r.zone_name),
-        String(r.woreda_name),
-        Number(r.planned_target),
-        Number(r.days_reported),
-        Number(r.age_0_11m),
-        Number(r.age_12_59m),
-        t059,
-        Number(r.age_60_120m),
-        Number(r.zero_dose_vaccinated),
-        Number(r.under_vacc_vaccinated),
-        Number(r.households_visited)
-      ]);
-    }
-    const buf = await wb.xlsx.writeBuffer();
-    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-    res.setHeader("Content-Disposition", `attachment; filename="ohb_pcms_campaign_${campaignId}_summary.xlsx"`);
-    res.send(Buffer.from(buf));
   });
   return router;
 }
 
 // server/routes/modules.ts
 import express6 from "express";
+
+// server/routes/commandCenter.ts
+function buildGeoFilterClause(user, startIdx, regionId, zoneId, woredaId) {
+  const scope = buildWoredaScopeFilter(user, startIdx, "w.id", "z.id", "z.region_id");
+  const clauses = [scope.sql];
+  const params = [...scope.params];
+  let idx = scope.nextIndex;
+  if (regionId) {
+    clauses.push(`z.region_id = $${idx++}`);
+    params.push(regionId);
+  }
+  if (zoneId) {
+    clauses.push(`z.id = $${idx++}`);
+    params.push(zoneId);
+  }
+  if (woredaId) {
+    clauses.push(`w.id = $${idx++}`);
+    params.push(woredaId);
+  }
+  return { sql: clauses.join(" AND "), params, nextIndex: idx };
+}
+async function getCampaignMeta(db, campaignId) {
+  const campaign = await db.queryOne(`SELECT * FROM campaigns WHERE id = $1`, [campaignId]);
+  const days = await db.query(
+    `SELECT id, day_number, day_label, campaign_date, day_type, is_locked
+     FROM campaign_days WHERE campaign_id = $1 ORDER BY day_number`,
+    [campaignId]
+  );
+  const latestReportedDay = await db.queryOne(
+    `SELECT dr.campaign_day_id
+     FROM daily_reports dr
+     JOIN campaign_days cd ON cd.id = dr.campaign_day_id
+     WHERE dr.campaign_id = $1
+     ORDER BY cd.day_number DESC LIMIT 1`,
+    [campaignId]
+  );
+  const todayIso = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const matchingToday = days.find((d) => d.campaign_date === todayIso);
+  const latestByReport = days.find((d) => d.id === latestReportedDay?.campaign_day_id);
+  const currentDay = matchingToday || latestByReport || days[0] || null;
+  const elapsedDays = days.filter(
+    (d) => currentDay ? d.day_number <= currentDay.day_number : d.campaign_date <= todayIso
+  );
+  return { campaign, days, currentDay, elapsedDaysCount: Math.max(1, elapsedDays.length || days.length || 1) };
+}
+function registerCommandCenterRoutes(router, db) {
+  router.get("/dashboard", async (req, res) => {
+    const user = req.authUser;
+    const campaignId = Number(req.query.campaignId || 1);
+    const regionId = req.query.regionId ? Number(req.query.regionId) : null;
+    const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
+    const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
+    const campaignDayId = req.query.campaignDayId ? Number(req.query.campaignDayId) : null;
+    const meta = await getCampaignMeta(db, campaignId);
+    const filter = buildGeoFilterClause(user, 2, regionId, zoneId, woredaId);
+    const geoTotals = await db.queryOne(
+      `SELECT COUNT(DISTINCT w.id) AS total_woredas,
+              COALESCE(SUM(ct.total_planned_target), 0) AS total_planned_target
+       FROM woredas w
+       JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+       WHERE w.is_active = 1 AND ${filter.sql}`,
+      [campaignId, ...filter.params]
+    );
+    const dayParamClause = campaignDayId ? ` AND dr.campaign_day_id = $${filter.nextIndex}` : "";
+    const dayParams = campaignDayId ? [...filter.params, campaignDayId] : filter.params;
+    const vaccTotals = await db.queryOne(
+      `SELECT COUNT(DISTINCT dr.id) AS total_reports,
+              SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_reports,
+              SUM(CASE WHEN dr.status IN ('SUBMITTED','UNDER_REVIEW') THEN 1 ELSE 0 END) AS pending_reports,
+              SUM(CASE WHEN dr.status = 'RETURNED' THEN 1 ELSE 0 END) AS returned_reports,
+              SUM(CASE WHEN dr.status = 'DRAFT' THEN 1 ELSE 0 END) AS draft_reports,
+              SUM(CASE WHEN dr.submitted_at IS NOT NULL AND substr(CAST(dr.submitted_at AS TEXT), 1, 10) > cd.campaign_date THEN 1 ELSE 0 END) AS late_reports,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before), 0) AS a0_11_vb,
+              COALESCE(SUM(vr.age_0_11m_not_vaccinated_before), 0) AS a0_11_nvb,
+              COALESCE(SUM(vr.age_12_59m_vaccinated_before), 0) AS a12_59_vb,
+              COALESCE(SUM(vr.age_12_59m_not_vaccinated_before), 0) AS a12_59_nvb,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before), 0) AS a60_120_vb,
+              COALESCE(SUM(vr.age_60_120m_not_vaccinated_before), 0) AS a60_120_nvb
+       FROM daily_reports dr
+       JOIN campaign_days cd ON cd.id = dr.campaign_day_id
+       JOIN woredas w ON w.id = dr.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND ${filter.sql}${dayParamClause}`,
+      [campaignId, ...dayParams]
+    );
+    const targetDayForDaily = campaignDayId || meta.currentDay?.id || null;
+    let dailySummary = { vaccinated_0_59m: 0, vaccinated_60_120m: 0, reports_count: 0 };
+    if (targetDayForDaily) {
+      const shifted = buildGeoFilterClause(user, 3, regionId, zoneId, woredaId);
+      const dRowSafe = await db.queryOne(
+        `SELECT COUNT(DISTINCT dr.id) AS cnt,
+                COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS v059,
+                COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS v60
+         FROM daily_reports dr
+         JOIN woredas w ON w.id = dr.woreda_id
+         JOIN zones z ON z.id = w.zone_id
+         LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+         WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND dr.campaign_day_id = $2 AND ${shifted.sql}`,
+        [campaignId, targetDayForDaily, ...shifted.params]
+      );
+      dailySummary = {
+        vaccinated_0_59m: Number(dRowSafe?.v059 || 0),
+        vaccinated_60_120m: Number(dRowSafe?.v60 || 0),
+        reports_count: Number(dRowSafe?.cnt || 0)
+      };
+    }
+    const vaccineRows = await db.query(
+      `SELECT vi.vaccine_type,
+              COALESCE(SUM(vi.vials_opening), 0) AS vials_opening,
+              COALESCE(SUM(vi.vials_received), 0) AS vials_received,
+              COALESCE(SUM(vi.vials_distributed), 0) AS vials_distributed,
+              COALESCE(SUM(vi.vials_used), 0) AS vials_used,
+              COALESCE(SUM(vi.vials_partially_used), 0) AS vials_partially_used,
+              COALESCE(SUM(vi.vials_returned_unused_good), 0) AS vials_returned_good,
+              COALESCE(SUM(vi.vials_broken), 0) AS vials_broken,
+              COALESCE(SUM(vi.vials_returned_bad_vvm), 0) AS vials_damaged_vvm,
+              COALESCE(SUM(vi.vials_lost), 0) AS vials_lost,
+              COALESCE(SUM(vi.vials_closing), 0) AS vials_closing,
+              AVG(vi.computed_wastage_rate_pct) AS avg_wastage_pct,
+              SUM(CASE WHEN vi.discrepancy_flag = 1 THEN 1 ELSE 0 END) AS discrepancy_count,
+              SUM(CASE WHEN COALESCE(vi.computed_wastage_rate_pct, 0) > $2 THEN 1 ELSE 0 END) AS high_wastage_count
+       FROM vaccine_inventory vi
+       JOIN daily_reports dr ON dr.id = vi.daily_report_id
+       JOIN woredas w ON w.id = dr.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE dr.campaign_id = $1 AND ${buildGeoFilterClause(user, 3, regionId, zoneId, woredaId).sql}
+       GROUP BY vi.vaccine_type`,
+      [
+        campaignId,
+        Number(meta.campaign?.wastage_alert_threshold_pct ?? 15),
+        ...buildGeoFilterClause(user, 3, regionId, zoneId, woredaId).params
+      ]
+    );
+    const zeroDoseTotals = await db.queryOne(
+      `SELECT COALESCE(SUM(zd.identified_count), 0) AS identified,
+              COALESCE(SUM(zd.linked_count), 0) AS linked,
+              COALESCE(SUM(zd.vaccinated_count), 0) AS vaccinated
+       FROM zero_dose_records zd
+       JOIN woredas w ON w.id = zd.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE zd.campaign_id = $1 AND ${filter.sql}`,
+      [campaignId, ...filter.params]
+    );
+    const underVaccTotals = await db.queryOne(
+      `SELECT COALESCE(SUM(uv.identified_count), 0) AS identified,
+              COALESCE(SUM(uv.linked_count), 0) AS linked,
+              COALESCE(SUM(uv.vaccinated_count), 0) AS vaccinated
+       FROM under_vaccinated_records uv
+       JOIN woredas w ON w.id = uv.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE uv.campaign_id = $1 AND ${filter.sql}`,
+      [campaignId, ...filter.params]
+    );
+    const teamsTotals = await db.queryOne(
+      `SELECT COALESCE(SUM(vt.teams_deployed), 0) AS deployed,
+              COALESCE(SUM(vt.teams_expected_to_report), 0) AS expected_to_report,
+              COALESCE(SUM(vt.teams_reported), 0) AS reported
+       FROM vaccination_teams vt
+       JOIN woredas w ON w.id = vt.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE vt.campaign_id = $1 AND ${filter.sql}`,
+      [campaignId, ...filter.params]
+    );
+    const socMobTotals = await db.queryOne(
+      `SELECT COALESCE(SUM(sm.households_visited), 0) AS hh,
+              COALESCE(SUM(sm.caregivers_group_discussions), 0) AS groups,
+              COALESCE(SUM(sm.caregivers_home_ipc), 0) AS ipc
+       FROM social_mobilization_records sm
+       JOIN woredas w ON w.id = sm.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE sm.campaign_id = $1 AND ${filter.sql}`,
+      [campaignId, ...filter.params]
+    );
+    const securitySummary = await db.query(
+      `SELECT saa.accessibility_status, COUNT(*) AS count, COALESCE(SUM(saa.unreached_population), 0) AS unreached_population
+       FROM security_affected_areas saa
+       JOIN woredas w ON w.id = saa.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE saa.campaign_id = $1 AND ${filter.sql}
+       GROUP BY saa.accessibility_status`,
+      [campaignId, ...filter.params]
+    );
+    const surveillanceSummary = await db.query(
+      `SELECT sa.alert_type, COALESCE(SUM(sa.alert_count), 0) AS total_alerts,
+              SUM(CASE WHEN sa.status IN ('OPEN','UNDER_INVESTIGATION') THEN 1 ELSE 0 END) AS open_records
+       FROM surveillance_alerts sa
+       JOIN woredas w ON w.id = sa.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE sa.campaign_id = $1 AND ${filter.sql}
+       GROUP BY sa.alert_type`,
+      [campaignId, ...filter.params]
+    );
+    const dailyTrendRaw = await db.query(
+      `SELECT cd.id AS campaign_day_id, cd.day_number, cd.day_label, cd.campaign_date, cd.day_type,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_reports,
+              COALESCE(SUM(
+                vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before +
+                vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before
+              ), 0) AS vaccinated_0_59m,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
+       FROM campaign_days cd
+       LEFT JOIN daily_reports dr ON dr.campaign_day_id = cd.id AND dr.campaign_id = $1 AND dr.settlement_id IS NULL
+       LEFT JOIN woredas w ON w.id = dr.woreda_id
+       LEFT JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE cd.campaign_id = $1 AND (dr.id IS NULL OR ${filter.sql})
+       GROUP BY cd.id, cd.day_number, cd.day_label, cd.campaign_date, cd.day_type
+       ORDER BY cd.day_number`,
+      [campaignId, ...filter.params]
+    );
+    const totalPlannedTarget = Number(geoTotals?.total_planned_target || 0);
+    const divisorDays = Math.max(1, Number(meta.campaign?.target_divisor_days || 4));
+    const dailyTarget = Number((totalPlannedTarget / divisorDays).toFixed(0));
+    let running059 = 0;
+    const dailyTrend = dailyTrendRaw.map((d) => {
+      const v059 = Number(d.vaccinated_0_59m || 0);
+      running059 += v059;
+      return {
+        ...d,
+        vaccinated_0_59m: v059,
+        vaccinated_60_120m: Number(d.vaccinated_60_120m || 0),
+        reports_submitted: Number(d.reports_submitted || 0),
+        approved_reports: Number(d.approved_reports || 0),
+        cumulative_0_59m: running059,
+        daily_target: dailyTarget,
+        daily_coverage_pct: dailyTarget > 0 ? Number((v059 / dailyTarget * 100).toFixed(1)) : 0,
+        cumulative_coverage_pct: totalPlannedTarget > 0 ? Number((running059 / totalPlannedTarget * 100).toFixed(1)) : 0
+      };
+    });
+    const zonePerformance = await db.query(
+      `SELECT z.id AS zone_id, z.name AS zone_name, COUNT(DISTINCT w.id) AS woredas_count,
+              COALESCE(SUM(ct.total_planned_target), 0) AS planned_target,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_reports,
+              COALESCE(SUM(
+                vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before +
+                vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before
+              ), 0) AS vaccinated_0_59m,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
+       FROM zones z
+       JOIN woredas w ON w.zone_id = z.id
+       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${filter.sql}
+       GROUP BY z.id, z.name
+       ORDER BY z.name`,
+      [campaignId, ...filter.params]
+    );
+    const a0_11_vb = Number(vaccTotals?.a0_11_vb || 0);
+    const a0_11_nvb = Number(vaccTotals?.a0_11_nvb || 0);
+    const a12_59_vb = Number(vaccTotals?.a12_59_vb || 0);
+    const a12_59_nvb = Number(vaccTotals?.a12_59_nvb || 0);
+    const a60_120_vb = Number(vaccTotals?.a60_120_vb || 0);
+    const a60_120_nvb = Number(vaccTotals?.a60_120_nvb || 0);
+    const total059 = a0_11_vb + a0_11_nvb + a12_59_vb + a12_59_nvb;
+    const total60120 = a60_120_vb + a60_120_nvb;
+    const totalWoredas = Number(geoTotals?.total_woredas || 0);
+    const expectedReports = totalWoredas * (campaignDayId ? 1 : meta.elapsedDaysCount);
+    const totalReports = Number(vaccTotals?.total_reports || 0);
+    const approvedReports = Number(vaccTotals?.approved_reports || 0);
+    const pendingReviewReports = Number(vaccTotals?.pending_reports || 0);
+    const returnedReports = Number(vaccTotals?.returned_reports || 0);
+    const draftReports = Number(vaccTotals?.draft_reports || 0);
+    const lateReports = Number(vaccTotals?.late_reports || 0);
+    const submittedOrApproved = totalReports - draftReports;
+    const missingReports = Math.max(0, expectedReports - submittedOrApproved);
+    const mapVaccineRow = (vType) => {
+      const row = vaccineRows.find((r) => r.vaccine_type === vType);
+      return {
+        vaccineType: vType,
+        vialsOpening: Number(row?.vials_opening || 0),
+        vialsReceived: Number(row?.vials_received || 0),
+        vialsDistributed: Number(row?.vials_distributed || 0),
+        vialsUsed: Number(row?.vials_used || 0),
+        vialsPartiallyUsed: Number(row?.vials_partially_used || 0),
+        vialsReturnedGood: Number(row?.vials_returned_good || 0),
+        vialsBroken: Number(row?.vials_broken || 0),
+        vialsDamagedVvm: Number(row?.vials_damaged_vvm || 0),
+        vialsLost: Number(row?.vials_lost || 0),
+        vialsClosing: Number(row?.vials_closing || 0),
+        avgWastagePct: row?.avg_wastage_pct != null ? Number(Number(row.avg_wastage_pct).toFixed(2)) : 0,
+        discrepancyCount: Number(row?.discrepancy_count || 0),
+        highWastageCount: Number(row?.high_wastage_count || 0)
+      };
+    };
+    const securityMap = {};
+    let secTotalSettlements = 0;
+    let secUnreachedPop = 0;
+    for (const s of securitySummary) {
+      const cnt = Number(s.count || 0);
+      secTotalSettlements += cnt;
+      secUnreachedPop += Number(s.unreached_population || 0);
+      securityMap[String(s.accessibility_status)] = cnt;
+    }
+    const afpRow = surveillanceSummary.find((s) => s.alert_type === "AFP");
+    const aefiRow = surveillanceSummary.find((s) => s.alert_type === "AEFI");
+    res.json({
+      campaignMeta: {
+        currentDayNumber: meta.currentDay?.day_number || 1,
+        currentDayLabel: meta.currentDay?.day_label || "Day 1",
+        currentReportingDate: meta.currentDay?.campaign_date || meta.campaign?.start_date || "",
+        elapsedDaysCount: meta.elapsedDaysCount
+      },
+      kpis: {
+        totalWoredas,
+        totalPlannedTarget,
+        dailyTarget,
+        totalReports,
+        approvedReports,
+        pendingReviewReports,
+        returnedReports,
+        draftReports,
+        lateReports,
+        expectedReports,
+        missingReports,
+        completenessPct: expectedReports > 0 ? Number((submittedOrApproved / expectedReports * 100).toFixed(1)) : 0,
+        approvalPct: expectedReports > 0 ? Number((approvedReports / expectedReports * 100).toFixed(1)) : 0,
+        totalVaccinated0_59m: total059,
+        totalVaccinated60_120m: total60120,
+        overallCoveragePct: totalPlannedTarget > 0 ? Number((total059 / totalPlannedTarget * 100).toFixed(1)) : 0,
+        dailyVaccinated0_59m: dailySummary.vaccinated_0_59m,
+        dailyVaccinated60_120m: dailySummary.vaccinated_60_120m,
+        dailyCoveragePct: dailyTarget > 0 ? Number((dailySummary.vaccinated_0_59m / dailyTarget * 100).toFixed(1)) : 0,
+        ageGroups: {
+          age0_11m: { vaccinatedBefore: a0_11_vb, notVaccinatedBefore: a0_11_nvb, total: a0_11_vb + a0_11_nvb },
+          age12_59m: { vaccinatedBefore: a12_59_vb, notVaccinatedBefore: a12_59_nvb, total: a12_59_vb + a12_59_nvb },
+          age60_120m: { vaccinatedBefore: a60_120_vb, notVaccinatedBefore: a60_120_nvb, total: total60120 },
+          vaccinatedBeforeTotal: a0_11_vb + a12_59_vb + a60_120_vb,
+          notVaccinatedBeforeTotal: a0_11_nvb + a12_59_nvb + a60_120_nvb
+        },
+        vaccines: {
+          nopv2: mapVaccineRow("nOPV2"),
+          bopv: mapVaccineRow("bOPV")
+        },
+        surveillance: {
+          afpTotal: Number(afpRow?.total_alerts || 0),
+          afpOpen: Number(afpRow?.open_records || 0),
+          aefiTotal: Number(aefiRow?.total_alerts || 0),
+          aefiOpen: Number(aefiRow?.open_records || 0)
+        },
+        zeroDose: {
+          identified: Number(zeroDoseTotals?.identified || 0),
+          linked: Number(zeroDoseTotals?.linked || 0),
+          vaccinated: Number(zeroDoseTotals?.vaccinated || 0)
+        },
+        underVaccinated: {
+          identified: Number(underVaccTotals?.identified || 0),
+          linked: Number(underVaccTotals?.linked || 0),
+          vaccinated: Number(underVaccTotals?.vaccinated || 0)
+        },
+        teams: {
+          deployed: Number(teamsTotals?.deployed || 0),
+          expectedToReport: Number(teamsTotals?.expected_to_report || 0),
+          reported: Number(teamsTotals?.reported || 0),
+          missingReports: Math.max(0, Number(teamsTotals?.expected_to_report || 0) - Number(teamsTotals?.reported || 0))
+        },
+        socialMobilization: {
+          householdsVisited: Number(socMobTotals?.hh || 0),
+          groupDiscussions: Number(socMobTotals?.groups || 0),
+          homeIpc: Number(socMobTotals?.ipc || 0)
+        },
+        security: {
+          totalSettlements: secTotalSettlements,
+          accessible: securityMap.ACCESSIBLE || 0,
+          partiallyAccessible: securityMap.PARTIALLY_ACCESSIBLE || 0,
+          inaccessible: securityMap.INACCESSIBLE || 0,
+          accessRestored: securityMap.ACCESS_RESTORED || 0,
+          underAssessment: securityMap.UNDER_ASSESSMENT || 0,
+          unreachedPopulation: secUnreachedPop
+        }
+      },
+      dailyTrend,
+      securitySummary,
+      surveillanceSummary,
+      zonePerformance
+    });
+  });
+  router.get("/analytics", async (req, res) => {
+    const user = req.authUser;
+    const campaignId = Number(req.query.campaignId || 1);
+    const regionId = req.query.regionId ? Number(req.query.regionId) : null;
+    const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
+    const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
+    const meta = await getCampaignMeta(db, campaignId);
+    const filter = buildGeoFilterClause(user, 2, regionId, zoneId, woredaId);
+    const regionalRows = await db.query(
+      `SELECT r.id AS region_id, r.name AS region_name,
+              COUNT(DISTINCT z.id) AS zones_count,
+              COUNT(DISTINCT w.id) AS woredas_count,
+              COALESCE((
+                SELECT SUM(ct2.total_planned_target)
+                FROM campaign_targets ct2
+                JOIN woredas w2 ON w2.id = ct2.woreda_id
+                JOIN zones z2 ON z2.id = w2.zone_id
+                WHERE ct2.campaign_id = $1 AND ct2.settlement_id IS NULL AND z2.region_id = r.id
+              ), 0) AS planned_target,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              COUNT(DISTINCT CASE WHEN dr.status = 'APPROVED' THEN dr.id END) AS approved_reports,
+              COUNT(DISTINCT CASE WHEN dr.status <> 'APPROVED' AND dr.id IS NOT NULL THEN dr.id END) AS unapproved_reports,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS vaccinated_0_59m,
+              COALESCE(SUM(CASE WHEN dr.status = 'APPROVED' THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS approved_vaccinated_0_59m,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
+       FROM regions r
+       JOIN zones z ON z.region_id = r.id
+       JOIN woredas w ON w.zone_id = z.id
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${filter.sql}
+       GROUP BY r.id, r.name
+       ORDER BY r.name`,
+      [campaignId, ...filter.params]
+    );
+    const zoneRows = await db.query(
+      `SELECT z.id AS zone_id, z.name AS zone_name, r.name AS region_name,
+              COUNT(DISTINCT w.id) AS woredas_count,
+              COALESCE((
+                SELECT SUM(ct2.total_planned_target)
+                FROM campaign_targets ct2
+                JOIN woredas w2 ON w2.id = ct2.woreda_id
+                WHERE ct2.campaign_id = $1 AND ct2.settlement_id IS NULL AND w2.zone_id = z.id
+              ), 0) AS planned_target,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              COUNT(DISTINCT CASE WHEN dr.status = 'APPROVED' THEN dr.id END) AS approved_reports,
+              COUNT(DISTINCT CASE WHEN dr.status <> 'APPROVED' AND dr.id IS NOT NULL THEN dr.id END) AS unapproved_reports,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS vaccinated_0_59m,
+              COALESCE(SUM(CASE WHEN dr.status = 'APPROVED' THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS approved_vaccinated_0_59m,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
+       FROM zones z
+       JOIN regions r ON r.id = z.region_id
+       JOIN woredas w ON w.zone_id = z.id
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${filter.sql}
+       GROUP BY z.id, z.name, r.name
+       ORDER BY z.name`,
+      [campaignId, ...filter.params]
+    );
+    const woredaRows = await db.query(
+      `SELECT w.id AS woreda_id, w.name AS woreda_name, z.id AS zone_id, z.name AS zone_name,
+              COALESCE(ct.total_planned_target, 0) AS planned_target,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              COUNT(DISTINCT CASE WHEN dr.status = 'APPROVED' THEN dr.id END) AS approved_reports,
+              COUNT(DISTINCT CASE WHEN dr.status <> 'APPROVED' AND dr.id IS NOT NULL THEN dr.id END) AS unapproved_reports,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS vaccinated_0_59m,
+              COALESCE(SUM(CASE WHEN dr.status = 'APPROVED' THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS approved_vaccinated_0_59m,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
+       FROM woredas w
+       JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${filter.sql}
+       GROUP BY w.id, w.name, z.id, z.name, ct.total_planned_target
+       ORDER BY z.name, w.name`,
+      [campaignId, ...filter.params]
+    );
+    const elapsed = meta.elapsedDaysCount;
+    const enrichZone = zoneRows.map((z) => {
+      const target = Number(z.planned_target || 0);
+      const vacc = Number(z.vaccinated_0_59m || 0);
+      const appVacc = Number(z.approved_vaccinated_0_59m || 0);
+      const wCount = Number(z.woredas_count || 0);
+      const expected = wCount * elapsed;
+      const submitted = Number(z.reports_submitted || 0);
+      const approved = Number(z.approved_reports || 0);
+      const unapproved = Number(z.unapproved_reports || 0);
+      const completenessPct = expected > 0 ? Number((submitted / expected * 100).toFixed(1)) : 0;
+      const warnings = [];
+      if (target <= 0) warnings.push("Missing campaign target");
+      if (unapproved > 0) warnings.push(`${unapproved} unapproved report(s)`);
+      if (submitted < expected) warnings.push(`${expected - submitted} missing report(s)`);
+      return {
+        zone_id: Number(z.zone_id),
+        zone_name: String(z.zone_name),
+        region_name: String(z.region_name),
+        woredas_count: wCount,
+        planned_target: target,
+        vaccinated_0_59m: vacc,
+        approved_vaccinated_0_59m: appVacc,
+        vaccinated_60_120m: Number(z.vaccinated_60_120m || 0),
+        coverage_pct: target > 0 ? Number((vacc / target * 100).toFixed(1)) : 0,
+        approved_coverage_pct: target > 0 ? Number((appVacc / target * 100).toFixed(1)) : 0,
+        expected_reports: expected,
+        reports_submitted: submitted,
+        approved_reports: approved,
+        unapproved_reports: unapproved,
+        completeness_pct: completenessPct,
+        ranking_reliable: target > 0 && unapproved === 0 && submitted >= expected,
+        warning_reason: warnings.join("; ")
+      };
+    });
+    const zoneRankings = [...enrichZone].sort((a, b) => b.approved_coverage_pct - a.approved_coverage_pct || b.coverage_pct - a.coverage_pct).map((z, idx) => ({ rank: idx + 1, ...z }));
+    const enrichWoredas = woredaRows.map((w) => {
+      const target = Number(w.planned_target || 0);
+      const vacc = Number(w.vaccinated_0_59m || 0);
+      const appVacc = Number(w.approved_vaccinated_0_59m || 0);
+      const submitted = Number(w.reports_submitted || 0);
+      const approved = Number(w.approved_reports || 0);
+      const unapproved = Number(w.unapproved_reports || 0);
+      const warnings = [];
+      if (target <= 0) warnings.push("Missing target");
+      if (unapproved > 0) warnings.push(`${unapproved} unapproved`);
+      if (submitted < elapsed) warnings.push(`${elapsed - submitted} missing day(s)`);
+      return {
+        woreda_id: Number(w.woreda_id),
+        woreda_name: String(w.woreda_name),
+        zone_id: Number(w.zone_id),
+        zone_name: String(w.zone_name),
+        planned_target: target,
+        vaccinated_0_59m: vacc,
+        approved_vaccinated_0_59m: appVacc,
+        vaccinated_60_120m: Number(w.vaccinated_60_120m || 0),
+        coverage_pct: target > 0 ? Number((vacc / target * 100).toFixed(1)) : 0,
+        approved_coverage_pct: target > 0 ? Number((appVacc / target * 100).toFixed(1)) : 0,
+        expected_reports: elapsed,
+        reports_submitted: submitted,
+        approved_reports: approved,
+        unapproved_reports: unapproved,
+        ranking_reliable: target > 0 && unapproved === 0 && submitted >= elapsed,
+        warning_reason: warnings.join("; ")
+      };
+    });
+    const woredaRankings = [...enrichWoredas].sort((a, b) => b.approved_coverage_pct - a.approved_coverage_pct || b.coverage_pct - a.coverage_pct).map((w, idx) => ({ rank: idx + 1, ...w }));
+    const underperformingAreas = enrichWoredas.filter((w) => w.planned_target > 0 && w.coverage_pct < 80 || w.reports_submitted < elapsed).sort((a, b) => a.coverage_pct - b.coverage_pct).slice(0, 60);
+    const ageDist = await db.queryOne(
+      `SELECT COALESCE(SUM(vr.age_0_11m_vaccinated_before), 0) AS a0_11_vb,
+              COALESCE(SUM(vr.age_0_11m_not_vaccinated_before), 0) AS a0_11_nvb,
+              COALESCE(SUM(vr.age_12_59m_vaccinated_before), 0) AS a12_59_vb,
+              COALESCE(SUM(vr.age_12_59m_not_vaccinated_before), 0) AS a12_59_nvb,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before), 0) AS a60_120_vb,
+              COALESCE(SUM(vr.age_60_120m_not_vaccinated_before), 0) AS a60_120_nvb
+       FROM daily_reports dr
+       JOIN woredas w ON w.id = dr.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND ${filter.sql}`,
+      [campaignId, ...filter.params]
+    );
+    const dailyTrendsRaw = await db.query(
+      `SELECT cd.id AS campaign_day_id, cd.day_number, cd.day_label, cd.campaign_date,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS vaccinated_0_59m,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
+       FROM campaign_days cd
+       LEFT JOIN daily_reports dr ON dr.campaign_day_id = cd.id AND dr.campaign_id = $1 AND dr.settlement_id IS NULL
+       LEFT JOIN woredas w ON w.id = dr.woreda_id
+       LEFT JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE cd.campaign_id = $1 AND (dr.id IS NULL OR ${filter.sql})
+       GROUP BY cd.id, cd.day_number, cd.day_label, cd.campaign_date
+       ORDER BY cd.day_number`,
+      [campaignId, ...filter.params]
+    );
+    let cumulative = 0;
+    const totalTargetAll = enrichZone.reduce((s, z) => s + z.planned_target, 0);
+    const dailyTrends = dailyTrendsRaw.map((d) => {
+      const v059 = Number(d.vaccinated_0_59m || 0);
+      cumulative += v059;
+      return {
+        ...d,
+        vaccinated_0_59m: v059,
+        vaccinated_60_120m: Number(d.vaccinated_60_120m || 0),
+        cumulative_0_59m: cumulative,
+        cumulative_coverage_pct: totalTargetAll > 0 ? Number((cumulative / totalTargetAll * 100).toFixed(1)) : 0
+      };
+    });
+    const unapprovedTotal = enrichWoredas.reduce((s, w) => s + w.unapproved_reports, 0);
+    const missingTotal = enrichWoredas.filter((w) => w.reports_submitted < elapsed).length;
+    const zeroTargetCount = enrichWoredas.filter((w) => w.planned_target <= 0).length;
+    const regionalComparison = regionalRows.map((r) => {
+      const target = Number(r.planned_target || 0);
+      const vacc = Number(r.vaccinated_0_59m || 0);
+      const appVacc = Number(r.approved_vaccinated_0_59m || 0);
+      const wCnt = Number(r.woredas_count || 0);
+      const expected = wCnt * elapsed;
+      const submitted = Number(r.reports_submitted || 0);
+      return {
+        region_id: Number(r.region_id),
+        region_name: String(r.region_name),
+        zones_count: Number(r.zones_count || 0),
+        woredas_count: wCnt,
+        planned_target: target,
+        vaccinated_0_59m: vacc,
+        approved_vaccinated_0_59m: appVacc,
+        vaccinated_60_120m: Number(r.vaccinated_60_120m || 0),
+        coverage_pct: target > 0 ? Number((vacc / target * 100).toFixed(1)) : 0,
+        approved_coverage_pct: target > 0 ? Number((appVacc / target * 100).toFixed(1)) : 0,
+        expected_reports: expected,
+        reports_submitted: submitted,
+        approved_reports: Number(r.approved_reports || 0),
+        unapproved_reports: Number(r.unapproved_reports || 0),
+        completeness_pct: expected > 0 ? Number((submitted / expected * 100).toFixed(1)) : 0
+      };
+    });
+    res.json({
+      dataQualityWarning: {
+        hasUnapprovedOrIncompleteData: unapprovedTotal > 0 || missingTotal > 0 || zeroTargetCount > 0,
+        unapprovedReportCount: unapprovedTotal,
+        incompleteWoredasCount: missingTotal,
+        zeroTargetWoredaCount: zeroTargetCount,
+        message: unapprovedTotal > 0 || missingTotal > 0 || zeroTargetCount > 0 ? `Caution: Rankings include provisional data \u2014 ${unapprovedTotal} unapproved report(s), ${missingTotal} woreda(s) with incomplete days, and ${zeroTargetCount} woreda(s) without planned targets.` : "All reports and targets in scope are approved and complete."
+      },
+      regionalComparison,
+      zoneRankings,
+      woredaRankings,
+      underperformingAreas,
+      ageGroupDistribution: {
+        age0_11m: Number(ageDist?.a0_11_vb || 0) + Number(ageDist?.a0_11_nvb || 0),
+        age12_59m: Number(ageDist?.a12_59_vb || 0) + Number(ageDist?.a12_59_nvb || 0),
+        age60_120m: Number(ageDist?.a60_120_vb || 0) + Number(ageDist?.a60_120_nvb || 0),
+        vaccinatedBefore: Number(ageDist?.a0_11_vb || 0) + Number(ageDist?.a12_59_vb || 0) + Number(ageDist?.a60_120_vb || 0),
+        notVaccinatedBefore: Number(ageDist?.a0_11_nvb || 0) + Number(ageDist?.a12_59_nvb || 0) + Number(ageDist?.a60_120_nvb || 0)
+      },
+      dailyTrends
+    });
+  });
+  router.get("/command-room", async (req, res) => {
+    const user = req.authUser;
+    const campaignId = Number(req.query.campaignId || 1);
+    const regionId = req.query.regionId ? Number(req.query.regionId) : null;
+    const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
+    const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
+    const meta = await getCampaignMeta(db, campaignId);
+    const filter = buildGeoFilterClause(user, 2, regionId, zoneId, woredaId);
+    const elapsed = meta.elapsedDaysCount;
+    const geoTotals = await db.queryOne(
+      `SELECT COUNT(DISTINCT w.id) AS total_woredas,
+              COALESCE(SUM(ct.total_planned_target), 0) AS total_planned_target
+       FROM woredas w JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+       WHERE w.is_active = 1 AND ${filter.sql}`,
+      [campaignId, ...filter.params]
+    );
+    const vaccSummary = await db.queryOne(
+      `SELECT COUNT(DISTINCT dr.id) AS total_reports,
+              SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_reports,
+              SUM(CASE WHEN dr.status IN ('SUBMITTED','UNDER_REVIEW') THEN 1 ELSE 0 END) AS pending_reports,
+              SUM(CASE WHEN dr.status = 'RETURNED' THEN 1 ELSE 0 END) AS returned_reports,
+              SUM(CASE WHEN dr.status = 'DRAFT' THEN 1 ELSE 0 END) AS draft_reports,
+              SUM(CASE WHEN dr.submitted_at IS NOT NULL AND substr(dr.submitted_at, 1, 10) > cd.campaign_date THEN 1 ELSE 0 END) AS late_reports,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before), 0) AS a0_11,
+              COALESCE(SUM(vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS a12_59,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS a60_120,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_12_59m_vaccinated_before), 0) AS vb_0_59,
+              COALESCE(SUM(vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS nvb_0_59
+       FROM daily_reports dr
+       JOIN campaign_days cd ON cd.id = dr.campaign_day_id
+       JOIN woredas w ON w.id = dr.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND ${filter.sql}`,
+      [campaignId, ...filter.params]
+    );
+    const zoneOverview = await db.query(
+      `SELECT z.id AS zone_id, z.name AS zone_name, COUNT(DISTINCT w.id) AS woredas_count,
+              COALESCE((
+                SELECT SUM(ct2.total_planned_target) FROM campaign_targets ct2
+                JOIN woredas w2 ON w2.id = ct2.woreda_id
+                WHERE ct2.campaign_id = $1 AND ct2.settlement_id IS NULL AND w2.zone_id = z.id
+              ), 0) AS planned_target,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_reports,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS vaccinated_0_59m,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
+       FROM zones z
+       JOIN woredas w ON w.zone_id = z.id
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${filter.sql}
+       GROUP BY z.id, z.name
+       ORDER BY z.name`,
+      [campaignId, ...filter.params]
+    );
+    const rankedZones = zoneOverview.map((z) => {
+      const target = Number(z.planned_target || 0);
+      const vacc = Number(z.vaccinated_0_59m || 0);
+      return {
+        zone_id: Number(z.zone_id),
+        zone_name: String(z.zone_name || ""),
+        woredas_count: Number(z.woredas_count || 0),
+        planned_target: target,
+        vaccinated_0_59m: vacc,
+        vaccinated_60_120m: Number(z.vaccinated_60_120m || 0),
+        reports_submitted: Number(z.reports_submitted || 0),
+        approved_reports: Number(z.approved_reports || 0),
+        expected_reports: Number(z.woredas_count || 0) * elapsed,
+        coverage_pct: target > 0 ? Number((vacc / target * 100).toFixed(1)) : 0
+      };
+    }).sort((a, b) => b.coverage_pct - a.coverage_pct);
+    const dailySeriesRaw = await db.query(
+      `SELECT cd.day_number, cd.day_label, cd.campaign_date, cd.day_type,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS vaccinated_0_59m,
+              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
+       FROM campaign_days cd
+       LEFT JOIN daily_reports dr ON dr.campaign_day_id = cd.id AND dr.campaign_id = $1 AND dr.settlement_id IS NULL
+       LEFT JOIN woredas w ON w.id = dr.woreda_id
+       LEFT JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE cd.campaign_id = $1 AND (dr.id IS NULL OR ${filter.sql})
+       GROUP BY cd.day_number, cd.day_label, cd.campaign_date, cd.day_type
+       ORDER BY cd.day_number`,
+      [campaignId, ...filter.params]
+    );
+    let cum059 = 0;
+    const dailySeries = dailySeriesRaw.map((d) => {
+      const v059 = Number(d.vaccinated_0_59m || 0);
+      cum059 += v059;
+      return { ...d, vaccinated_0_59m: v059, vaccinated_60_120m: Number(d.vaccinated_60_120m || 0), cumulative_0_59m: cum059 };
+    });
+    const woredaPerf = await db.query(
+      `SELECT w.id AS woreda_id, w.name AS woreda_name, z.name AS zone_name,
+              COALESCE(ct.total_planned_target, 0) AS planned_target,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS vaccinated_0_59m
+       FROM woredas w
+       JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${filter.sql}
+       GROUP BY w.id, w.name, z.name, ct.total_planned_target`,
+      [campaignId, ...filter.params]
+    );
+    const sortedWoredas = woredaPerf.map((w) => {
+      const target = Number(w.planned_target || 0);
+      const vacc = Number(w.vaccinated_0_59m || 0);
+      return {
+        ...w,
+        planned_target: target,
+        vaccinated_0_59m: vacc,
+        coverage_pct: target > 0 ? Number((vacc / target * 100).toFixed(1)) : 0
+      };
+    }).sort((a, b) => b.coverage_pct - a.coverage_pct);
+    const vaccineStocks = await db.query(
+      `SELECT vi.vaccine_type,
+              COALESCE(SUM(vi.vials_opening), 0) AS opening,
+              COALESCE(SUM(vi.vials_received), 0) AS received,
+              COALESCE(SUM(vi.vials_distributed), 0) AS distributed,
+              COALESCE(SUM(vi.vials_used), 0) AS used,
+              COALESCE(SUM(vi.vials_partially_used), 0) AS partially_used,
+              COALESCE(SUM(vi.vials_returned_unused_good), 0) AS returned_good,
+              COALESCE(SUM(vi.vials_broken), 0) AS broken,
+              COALESCE(SUM(vi.vials_returned_bad_vvm), 0) AS damaged_vvm,
+              COALESCE(SUM(vi.vials_lost), 0) AS lost,
+              COALESCE(SUM(vi.vials_closing), 0) AS closing,
+              AVG(vi.computed_wastage_rate_pct) AS avg_wastage_pct
+       FROM vaccine_inventory vi
+       JOIN daily_reports dr ON dr.id = vi.daily_report_id
+       JOIN woredas w ON w.id = dr.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE dr.campaign_id = $1 AND ${filter.sql}
+       GROUP BY vi.vaccine_type`,
+      [campaignId, ...filter.params]
+    );
+    const vaccineAlerts = await db.query(
+      `SELECT z.name AS zone_name, w.name AS woreda_name, cd.day_label, vi.vaccine_type,
+              vi.computed_wastage_rate_pct, vi.vials_lost, vi.vials_broken, vi.discrepancy_flag, vi.discrepancy_note
+       FROM vaccine_inventory vi
+       JOIN daily_reports dr ON dr.id = vi.daily_report_id
+       JOIN campaign_days cd ON cd.id = dr.campaign_day_id
+       JOIN woredas w ON w.id = dr.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE dr.campaign_id = $1 AND ${filter.sql}
+         AND (vi.discrepancy_flag = 1 OR COALESCE(vi.computed_wastage_rate_pct, 0) > ${Number(meta.campaign?.wastage_alert_threshold_pct ?? 15)} OR vi.vials_lost > 0)
+       ORDER BY vi.discrepancy_flag DESC, COALESCE(vi.computed_wastage_rate_pct, 0) DESC
+       LIMIT 15`,
+      [campaignId, ...filter.params]
+    );
+    const survAlerts = await db.query(
+      `SELECT sa.id, sa.alert_type, sa.alert_count, sa.reporting_date, sa.status, sa.responsible_officer_name,
+              w.name AS woreda_name, z.name AS zone_name
+       FROM surveillance_alerts sa
+       JOIN woredas w ON w.id = sa.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE sa.campaign_id = $1 AND ${filter.sql}
+       ORDER BY CASE WHEN sa.status = 'OPEN' THEN 0 ELSE 1 END, sa.reporting_date DESC
+       LIMIT 20`,
+      [campaignId, ...filter.params]
+    );
+    const secBreakdown = await db.query(
+      `SELECT saa.accessibility_status, COUNT(*) AS settlements_count, COALESCE(SUM(saa.unreached_population), 0) AS unreached_population
+       FROM security_affected_areas saa
+       JOIN woredas w ON w.id = saa.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE saa.campaign_id = $1 AND ${filter.sql}
+       GROUP BY saa.accessibility_status`,
+      [campaignId, ...filter.params]
+    );
+    const inaccessibleAreas = await db.query(
+      `SELECT saa.id, s.name AS settlement_name, w.name AS woreda_name, z.name AS zone_name,
+              saa.accessibility_status, saa.unreached_population, saa.operational_remarks
+       FROM security_affected_areas saa
+       JOIN settlements s ON s.id = saa.settlement_id
+       JOIN woredas w ON w.id = saa.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE saa.campaign_id = $1 AND saa.accessibility_status IN ('INACCESSIBLE','PARTIALLY_ACCESSIBLE') AND ${filter.sql}
+       ORDER BY saa.unreached_population DESC, z.name, w.name
+       LIMIT 15`,
+      [campaignId, ...filter.params]
+    );
+    const teamsTotals = await db.queryOne(
+      `SELECT COALESCE(SUM(vt.teams_deployed), 0) AS deployed,
+              COALESCE(SUM(vt.teams_expected_to_report), 0) AS expected,
+              COALESCE(SUM(vt.teams_reported), 0) AS reported
+       FROM vaccination_teams vt
+       JOIN woredas w ON w.id = vt.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE vt.campaign_id = $1 AND ${filter.sql}`,
+      [campaignId, ...filter.params]
+    );
+    const totalPlannedTarget = Number(geoTotals?.total_planned_target || 0);
+    const totalWoredas = Number(geoTotals?.total_woredas || 0);
+    const total059 = Number(vaccSummary?.a0_11 || 0) + Number(vaccSummary?.a12_59 || 0);
+    const total60120 = Number(vaccSummary?.a60_120 || 0);
+    const expectedReports = totalWoredas * elapsed;
+    const totalReports = Number(vaccSummary?.total_reports || 0);
+    const approvedReports = Number(vaccSummary?.approved_reports || 0);
+    const pendingReports = Number(vaccSummary?.pending_reports || 0);
+    const returnedReports = Number(vaccSummary?.returned_reports || 0);
+    const draftReports = Number(vaccSummary?.draft_reports || 0);
+    const lateReports = Number(vaccSummary?.late_reports || 0);
+    const submittedTotal = totalReports - draftReports;
+    const missingReports = Math.max(0, expectedReports - submittedTotal);
+    const warnings = [];
+    if (totalPlannedTarget <= 0) warnings.push("Campaign planned targets are not populated for all woredas in scope.");
+    if (approvedReports < submittedTotal) warnings.push(`${submittedTotal - approvedReports} submitted report(s) are still awaiting approval.`);
+    if (missingReports > 0) warnings.push(`${missingReports} expected woreda daily report(s) have not been submitted.`);
+    if (vaccineAlerts.length > 0) warnings.push(`${vaccineAlerts.length} vaccine accountability or high-wastage alert(s) detected.`);
+    res.json({
+      meta: {
+        campaignName: meta.campaign?.name || "OHB Polio SIA Campaign",
+        campaignCode: meta.campaign?.code || "",
+        currentReportingDate: meta.currentDay?.campaign_date || meta.campaign?.start_date || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+        currentCampaignDayNumber: meta.currentDay?.day_number || 1,
+        currentCampaignDayLabel: meta.currentDay?.day_label || "Day 1",
+        currentDayType: meta.currentDay?.day_type || "REGULAR",
+        generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        warnings
+      },
+      screen1RegionalOverview: {
+        totalWoredas,
+        totalPlannedTarget,
+        totalVaccinated0_59m: total059,
+        totalVaccinated60_120m: total60120,
+        coveragePct: totalPlannedTarget > 0 ? Number((total059 / totalPlannedTarget * 100).toFixed(1)) : 0,
+        zoneRankings: rankedZones
+      },
+      screen2VaccinationPerformance: {
+        dailySeries,
+        ageGroups: {
+          age0_11m: Number(vaccSummary?.a0_11 || 0),
+          age12_59m: Number(vaccSummary?.a12_59 || 0),
+          age60_120m: total60120,
+          vaccinatedBefore0_59m: Number(vaccSummary?.vb_0_59 || 0),
+          notVaccinatedBefore0_59m: Number(vaccSummary?.nvb_0_59 || 0)
+        },
+        topWoredas: sortedWoredas.slice(0, 8),
+        bottomWoredas: [...sortedWoredas].reverse().slice(0, 8)
+      },
+      screen3VaccineManagement: {
+        stocks: vaccineStocks,
+        accountabilityAlerts: vaccineAlerts,
+        wastageThresholdPct: Number(meta.campaign?.wastage_alert_threshold_pct ?? 15)
+      },
+      screen4SurveillanceAndSecurity: {
+        surveillanceAlerts: survAlerts,
+        securityBreakdown: secBreakdown,
+        inaccessibleAreas
+      },
+      screen5ReportingCompliance: {
+        expectedReports,
+        submittedReports: submittedTotal,
+        approvedReports,
+        pendingReports,
+        returnedReports,
+        draftReports,
+        lateReports,
+        missingReports,
+        completenessPct: expectedReports > 0 ? Number((submittedTotal / expectedReports * 100).toFixed(1)) : 0,
+        approvalPct: expectedReports > 0 ? Number((approvedReports / expectedReports * 100).toFixed(1)) : 0,
+        teamsCompliance: {
+          deployed: Number(teamsTotals?.deployed || 0),
+          expected: Number(teamsTotals?.expected || 0),
+          reported: Number(teamsTotals?.reported || 0),
+          missing: Math.max(0, Number(teamsTotals?.expected || 0) - Number(teamsTotals?.reported || 0))
+        },
+        zoneCompliance: rankedZones.map((z) => ({
+          zone_id: z.zone_id,
+          zone_name: z.zone_name,
+          expected_reports: z.expected_reports,
+          reports_submitted: z.reports_submitted,
+          approved_reports: z.approved_reports,
+          missing_reports: Math.max(0, z.expected_reports - z.reports_submitted),
+          completeness_pct: z.expected_reports > 0 ? Number((z.reports_submitted / z.expected_reports * 100).toFixed(1)) : 0
+        }))
+      }
+    });
+  });
+  async function runEarlyWarningScan(campaignId) {
+    const meta = await getCampaignMeta(db, campaignId);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const wastageLimit = Number(meta.campaign?.wastage_alert_threshold_pct ?? 15);
+    const divisor = Math.max(1, Number(meta.campaign?.target_divisor_days || 4));
+    const detected = [];
+    const activeDayIds = await db.query(
+      `SELECT DISTINCT cd.id, cd.day_label, cd.campaign_date
+       FROM campaign_days cd
+       JOIN daily_reports dr ON dr.campaign_day_id = cd.id AND dr.campaign_id = $1
+       ORDER BY cd.day_number`,
+      [campaignId]
+    );
+    const daysToEvaluate = activeDayIds.length > 0 ? activeDayIds : meta.currentDay ? [meta.currentDay] : [];
+    for (const day of daysToEvaluate) {
+      const missingWoredas = await db.query(
+        `SELECT w.id, w.name, z.name AS zone_name
+         FROM woredas w
+         JOIN zones z ON z.id = w.zone_id
+         LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.campaign_day_id = $2 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+         WHERE w.is_active = 1 AND dr.id IS NULL
+         LIMIT 80`,
+        [campaignId, day.id]
+      );
+      for (const mw of missingWoredas) {
+        detected.push({
+          campaignDayId: day.id,
+          woredaId: mw.id,
+          settlementId: null,
+          alertCode: "MISSING_DAILY_REPORT",
+          category: "REPORTING",
+          severity: "HIGH",
+          title: `Missing Daily Report: ${mw.name} (${day.day_label})`,
+          description: `${mw.zone_name} / ${mw.name} has not submitted a daily administrative report for ${day.day_label} (${day.campaign_date}).`,
+          metricValue: "0 submitted",
+          thresholdValue: "1 expected",
+          dedupKey: `c${campaignId}:d${day.id}:w${mw.id}:MISSING_DAILY_REPORT`
+        });
+      }
+    }
+    const lateRows = await db.query(
+      `SELECT dr.id, dr.woreda_id, w.name AS woreda_name, dr.campaign_day_id, cd.day_label, cd.campaign_date, dr.submitted_at
+       FROM daily_reports dr
+       JOIN woredas w ON w.id = dr.woreda_id
+       JOIN campaign_days cd ON cd.id = dr.campaign_day_id
+       WHERE dr.campaign_id = $1 AND dr.submitted_at IS NOT NULL AND substr(dr.submitted_at, 1, 10) > cd.campaign_date`,
+      [campaignId]
+    );
+    for (const lr of lateRows) {
+      detected.push({
+        campaignDayId: lr.campaign_day_id,
+        woredaId: lr.woreda_id,
+        settlementId: null,
+        alertCode: "LATE_SUBMISSION",
+        category: "REPORTING",
+        severity: "MEDIUM",
+        title: `Late Report Submission: ${lr.woreda_name} (${lr.day_label})`,
+        description: `Report #${lr.id} for ${lr.day_label} (${lr.campaign_date}) was submitted late on ${String(lr.submitted_at).slice(0, 10)}.`,
+        metricValue: String(lr.submitted_at).slice(0, 10),
+        thresholdValue: lr.campaign_date,
+        dedupKey: `c${campaignId}:d${lr.campaign_day_id}:w${lr.woreda_id}:LATE_SUBMISSION`
+      });
+    }
+    const covRows = await db.query(
+      `SELECT w.id AS woreda_id, w.name AS woreda_name, z.name AS zone_name,
+              ct.total_planned_target AS planned_target,
+              COUNT(DISTINCT dr.id) AS days_reported,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS vacc_0_59
+       FROM woredas w
+       JOIN zones z ON z.id = w.zone_id
+       JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+       JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ct.total_planned_target > 0
+       GROUP BY w.id, w.name, z.name, ct.total_planned_target`,
+      [campaignId]
+    );
+    for (const cr of covRows) {
+      const pct = Number(cr.vacc_0_59) / Number(cr.planned_target) * 100;
+      const expectedByNowPct = Math.min(100, Number(cr.days_reported) / divisor * 100);
+      if (pct < expectedByNowPct * 0.75 && Number(cr.days_reported) >= 1) {
+        detected.push({
+          campaignDayId: null,
+          woredaId: cr.woreda_id,
+          settlementId: null,
+          alertCode: "LOW_COVERAGE",
+          category: "COVERAGE",
+          severity: pct < 50 ? "CRITICAL" : "HIGH",
+          title: `Low Vaccination Coverage: ${cr.woreda_name}`,
+          description: `${cr.zone_name} / ${cr.woreda_name} reached ${pct.toFixed(1)}% (${cr.vacc_0_59.toLocaleString()} / ${cr.planned_target.toLocaleString()}) across ${cr.days_reported} reported day(s).`,
+          metricValue: `${pct.toFixed(1)}%`,
+          thresholdValue: `${(expectedByNowPct * 0.75).toFixed(1)}%`,
+          dedupKey: `c${campaignId}:w${cr.woreda_id}:LOW_COVERAGE`
+        });
+      }
+      if (pct > 110) {
+        detected.push({
+          campaignDayId: null,
+          woredaId: cr.woreda_id,
+          settlementId: null,
+          alertCode: "ABOVE_TARGET_VACCINATION",
+          category: "COVERAGE",
+          severity: "MEDIUM",
+          title: `Vaccination Above Target: ${cr.woreda_name}`,
+          description: `${cr.zone_name} / ${cr.woreda_name} reported ${pct.toFixed(1)}% coverage (${cr.vacc_0_59.toLocaleString()} vs target ${cr.planned_target.toLocaleString()}), exceeding 110% validation threshold.`,
+          metricValue: `${pct.toFixed(1)}%`,
+          thresholdValue: "110.0%",
+          dedupKey: `c${campaignId}:w${cr.woreda_id}:ABOVE_TARGET_VACCINATION`
+        });
+      }
+    }
+    const vacIssues = await db.query(
+      `SELECT dr.woreda_id, w.name AS woreda_name, dr.campaign_day_id, cd.day_label,
+              vi.vaccine_type, vi.vials_lost, vi.vials_broken, vi.computed_wastage_rate_pct,
+              vi.discrepancy_flag, vi.discrepancy_note
+       FROM vaccine_inventory vi
+       JOIN daily_reports dr ON dr.id = vi.daily_report_id
+       JOIN woredas w ON w.id = dr.woreda_id
+       JOIN campaign_days cd ON cd.id = dr.campaign_day_id
+       WHERE dr.campaign_id = $1
+         AND (vi.vials_lost > 0 OR vi.vials_broken > 2 OR COALESCE(vi.computed_wastage_rate_pct, 0) > $2 OR vi.discrepancy_flag = 1)`,
+      [campaignId, wastageLimit]
+    );
+    for (const vi of vacIssues) {
+      if (Number(vi.vials_lost) > 0 || Number(vi.vials_broken) > 2) {
+        detected.push({
+          campaignDayId: vi.campaign_day_id,
+          woredaId: vi.woreda_id,
+          settlementId: null,
+          alertCode: "UNEXPECTED_VACCINE_LOSS",
+          category: "VACCINE",
+          severity: Number(vi.vials_lost) > 0 ? "CRITICAL" : "HIGH",
+          title: `Unexpected ${vi.vaccine_type} Loss/Breakage: ${vi.woreda_name}`,
+          description: `${vi.woreda_name} (${vi.day_label}) reported ${vi.vials_lost} lost and ${vi.vials_broken} broken ${vi.vaccine_type} vials.`,
+          metricValue: `${vi.vials_lost} lost, ${vi.vials_broken} broken`,
+          thresholdValue: "0 lost",
+          dedupKey: `c${campaignId}:d${vi.campaign_day_id}:w${vi.woreda_id}:${vi.vaccine_type}:UNEXPECTED_VACCINE_LOSS`
+        });
+      }
+      if (vi.computed_wastage_rate_pct != null && Number(vi.computed_wastage_rate_pct) > wastageLimit) {
+        detected.push({
+          campaignDayId: vi.campaign_day_id,
+          woredaId: vi.woreda_id,
+          settlementId: null,
+          alertCode: "HIGH_WASTAGE",
+          category: "VACCINE",
+          severity: Number(vi.computed_wastage_rate_pct) > wastageLimit * 1.5 ? "CRITICAL" : "HIGH",
+          title: `High ${vi.vaccine_type} Wastage (${Number(vi.computed_wastage_rate_pct).toFixed(1)}%): ${vi.woreda_name}`,
+          description: `${vi.woreda_name} (${vi.day_label}) wastage rate reached ${Number(vi.computed_wastage_rate_pct).toFixed(1)}%, above campaign threshold (${wastageLimit}%).`,
+          metricValue: `${Number(vi.computed_wastage_rate_pct).toFixed(1)}%`,
+          thresholdValue: `${wastageLimit}%`,
+          dedupKey: `c${campaignId}:d${vi.campaign_day_id}:w${vi.woreda_id}:${vi.vaccine_type}:HIGH_WASTAGE`
+        });
+      }
+      if (Number(vi.discrepancy_flag) === 1) {
+        detected.push({
+          campaignDayId: vi.campaign_day_id,
+          woredaId: vi.woreda_id,
+          settlementId: null,
+          alertCode: "STOCK_DISCREPANCY",
+          category: "VACCINE",
+          severity: "CRITICAL",
+          title: `${vi.vaccine_type} Stock Balance Discrepancy: ${vi.woreda_name}`,
+          description: vi.discrepancy_note || `Stock accountability equation mismatch detected in ${vi.woreda_name} (${vi.day_label}).`,
+          metricValue: "Discrepancy Flagged",
+          thresholdValue: "0 discrepancy",
+          dedupKey: `c${campaignId}:d${vi.campaign_day_id}:w${vi.woreda_id}:${vi.vaccine_type}:STOCK_DISCREPANCY`
+        });
+      }
+    }
+    const secIssues = await db.query(
+      `SELECT saa.woreda_id, w.name AS woreda_name, saa.settlement_id, s.name AS settlement_name,
+              saa.accessibility_status, saa.unreached_population,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS vacc_count
+       FROM security_affected_areas saa
+       JOIN settlements s ON s.id = saa.settlement_id
+       JOIN woredas w ON w.id = saa.woreda_id
+       LEFT JOIN daily_reports dr ON dr.campaign_id = saa.campaign_id AND dr.settlement_id = saa.settlement_id
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE saa.campaign_id = $1
+         AND (saa.accessibility_status = 'INACCESSIBLE' OR saa.unreached_population > 0)
+       GROUP BY saa.id, saa.woreda_id, w.name, saa.settlement_id, s.name, saa.accessibility_status, saa.unreached_population
+       LIMIT 100`,
+      [campaignId]
+    );
+    for (const si of secIssues) {
+      if (si.accessibility_status === "INACCESSIBLE") {
+        detected.push({
+          campaignDayId: null,
+          woredaId: si.woreda_id,
+          settlementId: si.settlement_id,
+          alertCode: "INACCESSIBLE_SETTLEMENT",
+          category: "SECURITY",
+          severity: "CRITICAL",
+          title: `Inaccessible Settlement: ${si.settlement_name} (${si.woreda_name})`,
+          description: `${si.settlement_name} is marked INACCESSIBLE with ${Number(si.unreached_population || 0).toLocaleString()} estimated unreached children.`,
+          metricValue: `${Number(si.unreached_population || 0)} unreached`,
+          thresholdValue: "Accessible",
+          dedupKey: `c${campaignId}:s${si.settlement_id}:INACCESSIBLE_SETTLEMENT`
+        });
+      } else if (Number(si.vacc_count) === 0 && Number(si.unreached_population) > 0) {
+        detected.push({
+          campaignDayId: null,
+          woredaId: si.woreda_id,
+          settlementId: si.settlement_id,
+          alertCode: "SECURITY_AREA_NO_PROGRESS",
+          category: "SECURITY",
+          severity: "HIGH",
+          title: `No Vaccination Progress in Security Area: ${si.settlement_name}`,
+          description: `Security-affected settlement ${si.settlement_name} (${si.woreda_name}) has 0 settlement vaccination records logged.`,
+          metricValue: "0 vaccinated",
+          thresholdValue: ">0 progress",
+          dedupKey: `c${campaignId}:s${si.settlement_id}:SECURITY_AREA_NO_PROGRESS`
+        });
+      }
+    }
+    const teamIssues = await db.query(
+      `SELECT vt.woreda_id, w.name AS woreda_name, vt.campaign_day_id, cd.day_label,
+              vt.teams_expected_to_report, vt.teams_reported
+       FROM vaccination_teams vt
+       JOIN woredas w ON w.id = vt.woreda_id
+       JOIN campaign_days cd ON cd.id = vt.campaign_day_id
+       WHERE vt.campaign_id = $1 AND vt.teams_expected_to_report > vt.teams_reported`,
+      [campaignId]
+    );
+    for (const ti of teamIssues) {
+      const diff = Number(ti.teams_expected_to_report) - Number(ti.teams_reported);
+      detected.push({
+        campaignDayId: ti.campaign_day_id,
+        woredaId: ti.woreda_id,
+        settlementId: null,
+        alertCode: "MISSING_TEAM_REPORTS",
+        category: "TEAMS",
+        severity: diff >= 5 ? "HIGH" : "MEDIUM",
+        title: `Missing Team Reports (${diff}): ${ti.woreda_name} (${ti.day_label})`,
+        description: `${ti.teams_reported} of ${ti.teams_expected_to_report} expected vaccination teams reported in ${ti.woreda_name} on ${ti.day_label}.`,
+        metricValue: `${ti.teams_reported}/${ti.teams_expected_to_report}`,
+        thresholdValue: `${ti.teams_expected_to_report}/${ti.teams_expected_to_report}`,
+        dedupKey: `c${campaignId}:d${ti.campaign_day_id}:w${ti.woreda_id}:MISSING_TEAM_REPORTS`
+      });
+    }
+    const survIssues = await db.query(
+      `SELECT sa.id, sa.woreda_id, w.name AS woreda_name, sa.campaign_day_id, sa.alert_type, sa.alert_count, sa.status, sa.reporting_date
+       FROM surveillance_alerts sa
+       JOIN woredas w ON w.id = sa.woreda_id
+       WHERE sa.campaign_id = $1 AND sa.status IN ('OPEN','UNDER_INVESTIGATION') AND sa.alert_count > 0`,
+      [campaignId]
+    );
+    for (const si of survIssues) {
+      detected.push({
+        campaignDayId: si.campaign_day_id,
+        woredaId: si.woreda_id,
+        settlementId: null,
+        alertCode: "UNRESOLVED_SURVEILLANCE",
+        category: "SURVEILLANCE",
+        severity: si.alert_type === "AFP" ? "CRITICAL" : "HIGH",
+        title: `Unresolved ${si.alert_type} Alert (${si.alert_count}): ${si.woreda_name}`,
+        description: `${si.alert_count} ${si.alert_type} alert(s) reported on ${si.reporting_date} in ${si.woreda_name} remain ${si.status}.`,
+        metricValue: `${si.alert_count} (${si.status})`,
+        thresholdValue: "VERIFIED/CLOSED",
+        dedupKey: `c${campaignId}:sa${si.id}:UNRESOLVED_SURVEILLANCE`
+      });
+    }
+    let newlyInserted = 0;
+    for (const a of detected) {
+      const existing = await db.queryOne(
+        `SELECT id, status FROM operational_alerts WHERE dedup_key = $1`,
+        [a.dedupKey]
+      );
+      if (!existing) {
+        const alertId = await db.insertReturningId(
+          `INSERT INTO operational_alerts (
+            campaign_id, campaign_day_id, woreda_id, settlement_id, alert_code, category,
+            severity, title, description, metric_value, threshold_value, dedup_key, status,
+            first_detected_at, last_detected_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'OPEN',$13,$14)`,
+          [
+            campaignId,
+            a.campaignDayId,
+            a.woredaId,
+            a.settlementId,
+            a.alertCode,
+            a.category,
+            a.severity,
+            a.title,
+            a.description,
+            a.metricValue,
+            a.thresholdValue,
+            a.dedupKey,
+            now,
+            now
+          ]
+        );
+        newlyInserted++;
+        if (a.woredaId && (a.severity === "CRITICAL" || a.severity === "HIGH")) {
+          await notifyScopedReviewers(
+            db,
+            a.woredaId,
+            ["SUPER_ADMIN", "REGIONAL_ADMIN", "REGIONAL_COORDINATOR", "ZONE_COORDINATOR", "WOREDA_ADMIN"],
+            a.title,
+            a.description,
+            "EARLY_WARNING",
+            "operational_alerts",
+            alertId
+          );
+        }
+        if (a.severity === "CRITICAL") {
+          void sendEmailNotification(db, {
+            eventKey: "IMPORTANT_SYSTEM_ALERT",
+            variables: {
+              campaign_year: meta.campaign ? String(meta.campaign.campaign_year) : "",
+              campaign_round: meta.campaign ? meta.campaign.round_label || `Round ${meta.campaign.round_number}` : "",
+              alert_title: a.title,
+              alert_severity: a.severity,
+              error_summary: a.description
+            },
+            dedupKey: `sys_alert:${a.dedupKey}`
+          }).catch(() => void 0);
+        }
+      } else {
+        await db.execute(
+          `UPDATE operational_alerts SET title = $1, description = $2, metric_value = $3, severity = $4, last_detected_at = $5 WHERE id = $6`,
+          [a.title, a.description, a.metricValue, a.severity, now, existing.id]
+        );
+      }
+    }
+    return { detectedCount: detected.length, newlyInserted };
+  }
+  router.post("/early-warnings/scan", requirePermission("alert:manage"), async (req, res) => {
+    const actor = req.authUser;
+    const campaignId = Number(req.body?.campaignId || req.query.campaignId || 1);
+    const result = await runEarlyWarningScan(campaignId);
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "EARLY_WARNING_SCAN",
+      entityType: "operational_alerts",
+      afterState: { campaignId, ...result },
+      req
+    });
+    res.json(result);
+  });
+  router.get("/early-warnings", requireSettingVisible("earlyWarnings"), requirePermission("alert:read"), async (req, res) => {
+    const user = req.authUser;
+    const campaignId = Number(req.query.campaignId || 1);
+    const runScan = req.query.scan !== "false";
+    const status = req.query.status ? String(req.query.status) : null;
+    const severity = req.query.severity ? String(req.query.severity) : null;
+    const category = req.query.category ? String(req.query.category) : null;
+    if (runScan) {
+      await runEarlyWarningScan(campaignId);
+    }
+    const params = [campaignId];
+    let idx = 2;
+    let where = "oa.campaign_id = $1";
+    if (status) {
+      where += ` AND oa.status = $${idx++}`;
+      params.push(status);
+    }
+    if (severity) {
+      where += ` AND oa.severity = $${idx++}`;
+      params.push(severity);
+    }
+    if (category) {
+      where += ` AND oa.category = $${idx++}`;
+      params.push(category);
+    }
+    const scope = buildWoredaScopeFilter(user, idx, "w.id", "z.id", "z.region_id");
+    const scopeClause = scope.sql === "1=1" ? "1=1" : `(oa.woreda_id IS NULL OR ${scope.sql})`;
+    const alerts = await db.query(
+      `SELECT oa.*, w.name AS woreda_name, z.name AS zone_name, s.name AS settlement_name,
+              cd.day_label, au.full_name AS acknowledged_by_name, ru.full_name AS resolved_by_name
+       FROM operational_alerts oa
+       LEFT JOIN woredas w ON w.id = oa.woreda_id
+       LEFT JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN settlements s ON s.id = oa.settlement_id
+       LEFT JOIN campaign_days cd ON cd.id = oa.campaign_day_id
+       LEFT JOIN users au ON au.id = oa.acknowledged_by
+       LEFT JOIN users ru ON ru.id = oa.resolved_by
+       WHERE ${where} AND ${scopeClause}
+       ORDER BY CASE oa.status WHEN 'OPEN' THEN 0 WHEN 'ACKNOWLEDGED' THEN 1 ELSE 2 END,
+                CASE oa.severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END,
+                oa.last_detected_at DESC
+       LIMIT 300`,
+      [...params, ...scope.params]
+    );
+    const counts = {
+      total: alerts.length,
+      open: alerts.filter((a) => a.status === "OPEN").length,
+      acknowledged: alerts.filter((a) => a.status === "ACKNOWLEDGED").length,
+      resolved: alerts.filter((a) => a.status === "RESOLVED").length,
+      critical: alerts.filter((a) => a.severity === "CRITICAL" && a.status !== "RESOLVED").length,
+      high: alerts.filter((a) => a.severity === "HIGH" && a.status !== "RESOLVED").length
+    };
+    res.json({ alerts, counts });
+  });
+  router.post("/early-warnings/:id/acknowledge", requireSettingVisible("earlyWarnings"), requirePermission("alert:manage"), async (req, res) => {
+    const actor = req.authUser;
+    const alertId = Number(req.params.id);
+    const note = String(req.body?.note || "").trim();
+    const alert = await db.queryOne(
+      `SELECT id, woreda_id, status FROM operational_alerts WHERE id = $1`,
+      [alertId]
+    );
+    if (!alert) {
+      res.status(404).json({ detail: "Operational alert not found." });
+      return;
+    }
+    if (alert.woreda_id && !await canAccessWoreda(db, actor, alert.woreda_id)) {
+      res.status(403).json({ detail: "Geographical access denied." });
+      return;
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await db.execute(
+      `UPDATE operational_alerts SET status = 'ACKNOWLEDGED', acknowledged_by = $1, acknowledged_at = $2, acknowledgement_note = $3 WHERE id = $4`,
+      [actor.id, now, note || "Acknowledged by coordinator", alertId]
+    );
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "EARLY_WARNING_ACKNOWLEDGED",
+      entityType: "operational_alerts",
+      entityId: alertId,
+      afterState: { note },
+      req
+    });
+    res.json({ ok: true });
+  });
+  router.post("/early-warnings/:id/resolve", requireSettingVisible("earlyWarnings"), requirePermission("alert:manage"), async (req, res) => {
+    const actor = req.authUser;
+    const alertId = Number(req.params.id);
+    const note = String(req.body?.note || "").trim();
+    if (note.length < 3) {
+      res.status(400).json({ detail: "A resolution note (at least 3 characters) is required." });
+      return;
+    }
+    const alert = await db.queryOne(
+      `SELECT id, woreda_id FROM operational_alerts WHERE id = $1`,
+      [alertId]
+    );
+    if (!alert) {
+      res.status(404).json({ detail: "Operational alert not found." });
+      return;
+    }
+    if (alert.woreda_id && !await canAccessWoreda(db, actor, alert.woreda_id)) {
+      res.status(403).json({ detail: "Geographical access denied." });
+      return;
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await db.execute(
+      `UPDATE operational_alerts SET status = 'RESOLVED', resolved_by = $1, resolved_at = $2, resolution_note = $3 WHERE id = $4`,
+      [actor.id, now, note, alertId]
+    );
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "EARLY_WARNING_RESOLVED",
+      entityType: "operational_alerts",
+      entityId: alertId,
+      afterState: { note },
+      req
+    });
+    res.json({ ok: true });
+  });
+  router.get("/gis-monitoring", async (req, res) => {
+    const user = req.authUser;
+    const campaignId = Number(req.query.campaignId || 1);
+    const regionId = req.query.regionId ? Number(req.query.regionId) : null;
+    const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
+    const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
+    const filter = buildGeoFilterClause(user, 2, regionId, zoneId, woredaId);
+    const settlements = await db.query(
+      `SELECT s.id AS settlement_id, s.name AS settlement_name, s.kebele_name,
+              s.latitude, s.longitude, s.coords_verified, s.is_security_affected,
+              w.id AS woreda_id, w.name AS woreda_name, z.id AS zone_id, z.name AS zone_name, r.name AS region_name,
+              saa.accessibility_status, COALESCE(saa.unreached_population, 0) AS unreached_population,
+              saa.security_classification, saa.operational_remarks,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS vaccinated_0_59m
+       FROM settlements s
+       JOIN woredas w ON w.id = s.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       JOIN regions r ON r.id = z.region_id
+       LEFT JOIN security_affected_areas saa ON saa.settlement_id = s.id AND saa.campaign_id = $1
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.settlement_id = s.id
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE s.is_active = 1 AND ${filter.sql}
+       GROUP BY s.id, w.id, z.id, r.id, saa.accessibility_status, saa.unreached_population, saa.security_classification, saa.operational_remarks
+       ORDER BY s.coords_verified DESC, z.name, w.name, s.name`,
+      [campaignId, ...filter.params]
+    );
+    const woredas = await db.query(
+      `SELECT w.id AS woreda_id, w.name AS woreda_name, z.id AS zone_id, z.name AS zone_name, r.name AS region_name,
+              COALESCE(ct.total_planned_target, 0) AS planned_target,
+              COUNT(DISTINCT dr.id) AS reports_submitted,
+              COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS vaccinated_0_59m,
+              (SELECT COUNT(*) FROM security_affected_areas saa2 WHERE saa2.campaign_id = $1 AND saa2.woreda_id = w.id) AS security_settlements_count,
+              (SELECT COUNT(*) FROM security_affected_areas saa3 WHERE saa3.campaign_id = $1 AND saa3.woreda_id = w.id AND saa3.accessibility_status = 'INACCESSIBLE') AS inaccessible_count
+       FROM woredas w
+       JOIN zones z ON z.id = w.zone_id
+       JOIN regions r ON r.id = z.region_id
+       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${filter.sql}
+       GROUP BY w.id, w.name, z.id, z.name, r.name, ct.total_planned_target
+       ORDER BY z.name, w.name`,
+      [campaignId, ...filter.params]
+    );
+    const verifiedSettlements = settlements.filter(
+      (s) => Boolean(s.coords_verified) && s.latitude != null && s.longitude != null
+    );
+    const unverifiedCount = settlements.length - verifiedSettlements.length;
+    res.json({
+      coordinatesAudit: {
+        totalSettlements: settlements.length,
+        verifiedCoordinatesCount: verifiedSettlements.length,
+        unverifiedCoordinatesCount: unverifiedCount,
+        boundariesVerified: false,
+        notice: unverifiedCount > 0 ? `${unverifiedCount} settlement(s) do not yet have verified field GPS coordinates and are listed in the pending registry below rather than plotted at synthetic coordinates.` : "All settlements in scope have verified field GPS coordinates."
+      },
+      mappedPoints: verifiedSettlements.map((s) => ({
+        ...s,
+        coords_verified: true,
+        latitude: Number(s.latitude),
+        longitude: Number(s.longitude)
+      })),
+      unmappedSettlements: settlements.filter((s) => !Boolean(s.coords_verified) || s.latitude == null || s.longitude == null),
+      woredas: woredas.map((w) => {
+        const target = Number(w.planned_target || 0);
+        const vacc = Number(w.vaccinated_0_59m || 0);
+        return {
+          ...w,
+          planned_target: target,
+          vaccinated_0_59m: vacc,
+          coverage_pct: target > 0 ? Number((vacc / target * 100).toFixed(1)) : 0
+        };
+      })
+    });
+  });
+  router.get("/annual-overview", async (req, res) => {
+    const user = req.authUser;
+    const requestedYear = req.query.year ? Number(req.query.year) : null;
+    const regionId = req.query.regionId ? Number(req.query.regionId) : null;
+    const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
+    const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
+    const yearRow = requestedYear ? await db.queryOne(`SELECT * FROM campaign_years WHERE year = $1`, [requestedYear]) : await db.queryOne(
+      `SELECT * FROM campaign_years ORDER BY is_default DESC, is_active DESC, year DESC LIMIT 1`
+    );
+    const targetYear = Number(yearRow?.year || requestedYear || (/* @__PURE__ */ new Date()).getFullYear());
+    const yearCampaigns = await db.query(
+      `SELECT c.*, COALESCE(cr.round_label, c.round_label, 'Round ' || CAST(c.round_number AS TEXT)) AS effective_round_label,
+              COALESCE(cr.is_active, CASE WHEN c.status = 'ARCHIVED' THEN 0 ELSE 1 END) AS round_is_active
+       FROM campaigns c
+       LEFT JOIN campaign_rounds cr ON cr.campaign_id = c.id
+       WHERE c.campaign_year = $1
+       ORDER BY c.round_number ASC, c.id ASC`,
+      [targetYear]
+    );
+    const computeRoundStats = async (c) => {
+      const cid = Number(c.id);
+      const filter = buildGeoFilterClause(user, 2, regionId, zoneId, woredaId);
+      const meta = await getCampaignMeta(db, cid);
+      const geoTotals = await db.queryOne(
+        `SELECT COUNT(DISTINCT w.id) AS total_woredas,
+                COALESCE(SUM(ct.total_planned_target), 0) AS total_planned_target
+         FROM woredas w
+         JOIN zones z ON z.id = w.zone_id
+         LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+         WHERE w.is_active = 1 AND ${filter.sql}`,
+        [cid, ...filter.params]
+      );
+      const vaccRow = await db.queryOne(
+        `SELECT COUNT(DISTINCT dr.id) AS total_reports,
+                SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_reports,
+                SUM(CASE WHEN dr.status IN ('SUBMITTED','UNDER_REVIEW') THEN 1 ELSE 0 END) AS pending_reports,
+                SUM(CASE WHEN dr.status = 'DRAFT' THEN 1 ELSE 0 END) AS draft_reports,
+                COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before), 0) AS v0_11,
+                COALESCE(SUM(vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS v12_59,
+                COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS v60_120,
+                COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_60_120m_vaccinated_before), 0) AS vb_total,
+                COALESCE(SUM(vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_not_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS nvb_total
+         FROM daily_reports dr
+         JOIN woredas w ON w.id = dr.woreda_id
+         JOIN zones z ON z.id = w.zone_id
+         LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+         WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND ${filter.sql}`,
+        [cid, ...filter.params]
+      );
+      const vacRows = await db.query(
+        `SELECT vi.vaccine_type, COALESCE(SUM(vi.vials_used), 0) AS vials_used, AVG(vi.computed_wastage_rate_pct) AS avg_wastage
+         FROM vaccine_inventory vi
+         JOIN daily_reports dr ON dr.id = vi.daily_report_id
+         JOIN woredas w ON w.id = dr.woreda_id
+         JOIN zones z ON z.id = w.zone_id
+         WHERE dr.campaign_id = $1 AND ${filter.sql}
+         GROUP BY vi.vaccine_type`,
+        [cid, ...filter.params]
+      );
+      const survRows = await db.query(
+        `SELECT sa.alert_type, COALESCE(SUM(sa.alert_count), 0) AS total_alerts
+         FROM surveillance_alerts sa
+         JOIN woredas w ON w.id = sa.woreda_id
+         JOIN zones z ON z.id = w.zone_id
+         WHERE sa.campaign_id = $1 AND ${filter.sql}
+         GROUP BY sa.alert_type`,
+        [cid, ...filter.params]
+      );
+      const zdRow = await db.queryOne(
+        `SELECT COALESCE(SUM(zd.identified_count), 0) AS id_cnt, COALESCE(SUM(zd.vaccinated_count), 0) AS vacc_cnt
+         FROM zero_dose_records zd JOIN woredas w ON w.id = zd.woreda_id JOIN zones z ON z.id = w.zone_id
+         WHERE zd.campaign_id = $1 AND ${filter.sql}`,
+        [cid, ...filter.params]
+      );
+      const socRow = await db.queryOne(
+        `SELECT COALESCE(SUM(sm.households_visited), 0) AS hh
+         FROM social_mobilization_records sm JOIN woredas w ON w.id = sm.woreda_id JOIN zones z ON z.id = w.zone_id
+         WHERE sm.campaign_id = $1 AND ${filter.sql}`,
+        [cid, ...filter.params]
+      );
+      const secRow = await db.queryOne(
+        `SELECT SUM(CASE WHEN saa.accessibility_status = 'INACCESSIBLE' THEN 1 ELSE 0 END) AS inacc,
+                COALESCE(SUM(saa.unreached_population), 0) AS unreached
+         FROM security_affected_areas saa JOIN woredas w ON w.id = saa.woreda_id JOIN zones z ON z.id = w.zone_id
+         WHERE saa.campaign_id = $1 AND ${filter.sql}`,
+        [cid, ...filter.params]
+      );
+      const totalWoredas = Number(geoTotals?.total_woredas || 0);
+      const plannedTarget = Number(geoTotals?.total_planned_target || 0);
+      const v059 = Number(vaccRow?.v0_11 || 0) + Number(vaccRow?.v12_59 || 0);
+      const v60120 = Number(vaccRow?.v60_120 || 0);
+      const totalReports = Number(vaccRow?.total_reports || 0);
+      const draftReports = Number(vaccRow?.draft_reports || 0);
+      const submittedReports = Math.max(0, totalReports - draftReports);
+      const approvedReports = Number(vaccRow?.approved_reports || 0);
+      const expectedReports = totalWoredas * meta.elapsedDaysCount;
+      const nopv2 = vacRows.find((r) => r.vaccine_type === "nOPV2");
+      const bopv = vacRows.find((r) => r.vaccine_type === "bOPV");
+      const afp = survRows.find((r) => r.alert_type === "AFP");
+      const aefi = survRows.find((r) => r.alert_type === "AEFI");
+      return {
+        campaignId: cid,
+        code: String(c.code),
+        name: String(c.name),
+        roundNumber: Number(c.round_number),
+        roundLabel: String(c.effective_round_label || `Round ${c.round_number}`),
+        status: String(c.status),
+        isActive: Boolean(c.round_is_active),
+        startDate: String(c.start_date),
+        endDate: String(c.end_date),
+        totalWoredas,
+        plannedTarget,
+        vaccinated0_11m: Number(vaccRow?.v0_11 || 0),
+        vaccinated12_59m: Number(vaccRow?.v12_59 || 0),
+        vaccinated0_59m: v059,
+        vaccinated60_120m: v60120,
+        coveragePct: plannedTarget > 0 ? Number((v059 / plannedTarget * 100).toFixed(1)) : 0,
+        vaccinatedBeforeTotal: Number(vaccRow?.vb_total || 0),
+        notVaccinatedBeforeTotal: Number(vaccRow?.nvb_total || 0),
+        expectedReports,
+        submittedReports,
+        approvedReports,
+        completenessPct: expectedReports > 0 ? Number((submittedReports / expectedReports * 100).toFixed(1)) : 0,
+        nopv2UsedVials: Number(nopv2?.vials_used || 0),
+        nopv2WastagePct: nopv2?.avg_wastage != null ? Number(Number(nopv2.avg_wastage).toFixed(2)) : 0,
+        bopvUsedVials: Number(bopv?.vials_used || 0),
+        bopvWastagePct: bopv?.avg_wastage != null ? Number(Number(bopv.avg_wastage).toFixed(2)) : 0,
+        afpTotal: Number(afp?.total_alerts || 0),
+        aefiTotal: Number(aefi?.total_alerts || 0),
+        zeroDoseIdentified: Number(zdRow?.id_cnt || 0),
+        zeroDoseVaccinated: Number(zdRow?.vacc_cnt || 0),
+        householdsVisited: Number(socRow?.hh || 0),
+        inaccessibleSettlements: Number(secRow?.inacc || 0),
+        unreachedPopulation: Number(secRow?.unreached || 0)
+      };
+    };
+    const r1Camp = yearCampaigns.find((c) => Number(c.round_number) === 1) || null;
+    const r2Camp = yearCampaigns.find((c) => Number(c.round_number) === 2) || null;
+    const round1 = r1Camp ? await computeRoundStats(r1Camp) : null;
+    const round2 = r2Camp ? await computeRoundStats(r2Camp) : null;
+    const r1Id = round1?.campaignId || -1;
+    const r2Id = round2?.campaignId || -1;
+    const zoneFilter = buildGeoFilterClause(user, 3, regionId, zoneId, woredaId);
+    const zoneRows = await db.query(
+      `SELECT z.id AS zone_id, z.name AS zone_name,
+              COALESCE((SELECT SUM(ct1.total_planned_target) FROM campaign_targets ct1 JOIN woredas w1 ON w1.id = ct1.woreda_id WHERE ct1.campaign_id = $1 AND ct1.settlement_id IS NULL AND w1.zone_id = z.id), 0) AS r1_target,
+              COALESCE((SELECT SUM(ct2.total_planned_target) FROM campaign_targets ct2 JOIN woredas w2 ON w2.id = ct2.woreda_id WHERE ct2.campaign_id = $2 AND ct2.settlement_id IS NULL AND w2.zone_id = z.id), 0) AS r2_target,
+              COALESCE(SUM(CASE WHEN dr.campaign_id = $1 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r1_v059,
+              COALESCE(SUM(CASE WHEN dr.campaign_id = $2 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r2_v059
+       FROM zones z
+       JOIN woredas w ON w.zone_id = z.id
+       LEFT JOIN daily_reports dr ON dr.woreda_id = w.id AND dr.settlement_id IS NULL AND dr.campaign_id IN ($1, $2)
+       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+       WHERE w.is_active = 1 AND ${zoneFilter.sql}
+       GROUP BY z.id, z.name
+       ORDER BY z.name`,
+      [r1Id, r2Id, ...zoneFilter.params]
+    );
+    const r1Target = round1?.plannedTarget || 0;
+    const r2Target = round2?.plannedTarget || 0;
+    const r1Vacc = round1?.vaccinated0_59m || 0;
+    const r2Vacc = round2?.vaccinated0_59m || 0;
+    const totalTargetSum = r1Target + r2Target;
+    const totalDoses0_59m = r1Vacc + r2Vacc;
+    const totalExpected = (round1?.expectedReports || 0) + (round2?.expectedReports || 0);
+    const totalSubmitted = (round1?.submittedReports || 0) + (round2?.submittedReports || 0);
+    const totalApproved = (round1?.approvedReports || 0) + (round2?.approvedReports || 0);
+    res.json({
+      year: targetYear,
+      yearMeta: yearRow ? {
+        id: Number(yearRow.id),
+        year: Number(yearRow.year),
+        name: String(yearRow.name),
+        status: String(yearRow.status),
+        isActive: Boolean(yearRow.is_active),
+        isDefault: Boolean(yearRow.is_default)
+      } : null,
+      round1,
+      round2,
+      combined: {
+        totalTargetSum,
+        maxRoundTarget: Math.max(r1Target, r2Target),
+        totalDoses0_59m,
+        totalDoses60_120m: (round1?.vaccinated60_120m || 0) + (round2?.vaccinated60_120m || 0),
+        combinedCoveragePct: totalTargetSum > 0 ? Number((totalDoses0_59m / totalTargetSum * 100).toFixed(1)) : 0,
+        expectedReports: totalExpected,
+        submittedReports: totalSubmitted,
+        approvedReports: totalApproved,
+        completenessPct: totalExpected > 0 ? Number((totalSubmitted / totalExpected * 100).toFixed(1)) : 0,
+        nopv2UsedVials: (round1?.nopv2UsedVials || 0) + (round2?.nopv2UsedVials || 0),
+        bopvUsedVials: (round1?.bopvUsedVials || 0) + (round2?.bopvUsedVials || 0),
+        afpTotal: (round1?.afpTotal || 0) + (round2?.afpTotal || 0),
+        aefiTotal: (round1?.aefiTotal || 0) + (round2?.aefiTotal || 0),
+        zeroDoseVaccinated: (round1?.zeroDoseVaccinated || 0) + (round2?.zeroDoseVaccinated || 0),
+        householdsVisited: (round1?.householdsVisited || 0) + (round2?.householdsVisited || 0)
+      },
+      zoneComparison: zoneRows.map((zr) => {
+        const zR1Target = Number(zr.r1_target || 0);
+        const zR2Target = Number(zr.r2_target || 0);
+        const zR1V = Number(zr.r1_v059 || 0);
+        const zR2V = Number(zr.r2_v059 || 0);
+        return {
+          zoneId: Number(zr.zone_id),
+          zoneName: String(zr.zone_name),
+          r1Target: zR1Target,
+          r1Vaccinated0_59m: zR1V,
+          r1CoveragePct: zR1Target > 0 ? Number((zR1V / zR1Target * 100).toFixed(1)) : 0,
+          r2Target: zR2Target,
+          r2Vaccinated0_59m: zR2V,
+          r2CoveragePct: zR2Target > 0 ? Number((zR2V / zR2Target * 100).toFixed(1)) : 0,
+          combinedTarget: zR1Target + zR2Target,
+          combinedVaccinated0_59m: zR1V + zR2V
+        };
+      })
+    });
+  });
+}
+
+// server/routes/systemAdmin.ts
+import crypto4 from "node:crypto";
+import fs6 from "node:fs";
+import path6 from "node:path";
+import zlib from "node:zlib";
+import multer2 from "multer";
+var restoreUpload = multer2({
+  storage: multer2.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 }
+});
+var CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+function crc32(buf) {
+  let c = 4294967295;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 255] ^ c >>> 8;
+  }
+  return (c ^ 4294967295) >>> 0;
+}
+function buildZipBuffer(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const compressed = zlib.deflateRawSync(entry.data);
+    const crc = crc32(entry.data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(67324752, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(entry.data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    localParts.push(local, nameBuf, compressed);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(33639248, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(entry.data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, nameBuf);
+    offset += 30 + nameBuf.length + compressed.length;
+  }
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(101010256, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+function rowsToCsv(rows) {
+  if (!rows || rows.length === 0) return "";
+  const cols = Object.keys(rows[0]);
+  const esc = (v) => {
+    const s = v == null ? "" : String(v);
+    return /[,"\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\n");
+}
+async function buildCompleteSnapshotPayload(db, actorUsername) {
+  return {
+    metadata: {
+      app: "OHB-PCMS",
+      schemaVersion: 2,
+      dialect: db.dialect,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      createdBy: actorUsername,
+      note: "Complete OHB-PCMS backup including administrative reports, vaccination data, teams, vaccines, surveillance, security areas, geography, campaigns, roles, user accounts, branding, and system configurations."
+    },
+    regions: await db.query(`SELECT * FROM regions ORDER BY id`),
+    zones: await db.query(`SELECT * FROM zones ORDER BY id`),
+    woredas: await db.query(`SELECT * FROM woredas ORDER BY id`),
+    settlements: await db.query(`SELECT * FROM settlements ORDER BY id`),
+    roles: await db.query(`SELECT * FROM roles ORDER BY id`),
+    permissions: await db.query(`SELECT * FROM permissions ORDER BY id`),
+    role_permissions: await db.query(`SELECT * FROM role_permissions`),
+    users: await db.query(
+      `SELECT id, username, email, full_name, phone_number, password_hash, role_id, is_active, must_change_password, last_login_at, created_at, updated_at FROM users ORDER BY id`
+    ),
+    user_geographical_assignments: await db.query(`SELECT * FROM user_geographical_assignments ORDER BY id`),
+    campaign_years: await db.query(`SELECT * FROM campaign_years ORDER BY id`),
+    campaigns: await db.query(`SELECT * FROM campaigns ORDER BY id`),
+    campaign_rounds: await db.query(`SELECT * FROM campaign_rounds ORDER BY id`),
+    campaign_days: await db.query(`SELECT * FROM campaign_days ORDER BY id`),
+    campaign_targets: await db.query(`SELECT * FROM campaign_targets ORDER BY id`),
+    import_batches: await db.query(`SELECT * FROM import_batches ORDER BY id`),
+    excel_sync_jobs: await db.query(`SELECT * FROM excel_sync_jobs ORDER BY id`),
+    excel_sync_changes: await db.query(`SELECT * FROM excel_sync_changes ORDER BY id`),
+    daily_reports: await db.query(`SELECT * FROM daily_reports ORDER BY id`),
+    vaccination_records: await db.query(`SELECT * FROM vaccination_records ORDER BY id`),
+    report_submissions: await db.query(`SELECT * FROM report_submissions ORDER BY id`),
+    report_approvals: await db.query(`SELECT * FROM report_approvals ORDER BY id`),
+    report_correction_requests: await db.query(`SELECT * FROM report_correction_requests ORDER BY id`),
+    vaccine_inventory: await db.query(`SELECT * FROM vaccine_inventory ORDER BY id`),
+    vaccine_transactions: await db.query(`SELECT * FROM vaccine_transactions ORDER BY id`),
+    surveillance_alerts: await db.query(`SELECT * FROM surveillance_alerts ORDER BY id`),
+    security_affected_areas: await db.query(`SELECT * FROM security_affected_areas ORDER BY id`),
+    zero_dose_records: await db.query(`SELECT * FROM zero_dose_records ORDER BY id`),
+    under_vaccinated_records: await db.query(`SELECT * FROM under_vaccinated_records ORDER BY id`),
+    vaccination_teams: await db.query(`SELECT * FROM vaccination_teams ORDER BY id`),
+    social_mobilization_records: await db.query(`SELECT * FROM social_mobilization_records ORDER BY id`),
+    operational_alerts: await db.query(`SELECT * FROM operational_alerts ORDER BY id`),
+    system_settings: await db.query(`SELECT * FROM system_settings ORDER BY key`),
+    branding_settings: await db.query(`SELECT * FROM branding_settings ORDER BY id`),
+    branding_assets: await db.query(`SELECT * FROM branding_assets ORDER BY id`),
+    branding_history: await db.query(`SELECT * FROM branding_history ORDER BY id`),
+    role_settings_visibility: await db.query(`SELECT * FROM role_settings_visibility ORDER BY id`),
+    smtp_configurations: await db.query(`SELECT * FROM smtp_configurations ORDER BY id`),
+    email_notification_settings: await db.query(`SELECT * FROM email_notification_settings ORDER BY event_key`),
+    email_templates: await db.query(`SELECT * FROM email_templates ORDER BY event_key`),
+    notifications: await db.query(`SELECT * FROM notifications ORDER BY id`),
+    audit_logs: await db.query(`SELECT * FROM audit_logs ORDER BY id`)
+  };
+}
+async function createSnapshotFile(db, actorId, actorUsername, backupType, notes) {
+  const backupDir = getBackupDir();
+  fs6.mkdirSync(backupDir, { recursive: true });
+  const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+  const fileName = `ohb_pcms_full_backup_${stamp}.json`;
+  const filePath = path6.join(backupDir, fileName);
+  const snapshot = await buildCompleteSnapshotPayload(db, actorUsername);
+  const payloadText = JSON.stringify(snapshot, null, 2);
+  fs6.writeFileSync(filePath, payloadText, "utf8");
+  const checksum = crypto4.createHash("sha256").update(payloadText).digest("hex");
+  const sizeBytes = Buffer.byteLength(payloadText, "utf8");
+  const id = await db.insertReturningId(
+    `INSERT INTO backup_records (backup_type, file_name, checksum_sha256, size_bytes, status, triggered_by, notes)
+     VALUES ($1, $2, $3, $4, 'COMPLETED', $5, $6)`,
+    [backupType, fileName, checksum, sizeBytes, actorId, notes]
+  );
+  return { id, fileName, filePath, checksum, sizeBytes, snapshot };
+}
+var RESTORE_DELETE_ORDER = [
+  "report_approvals",
+  "report_correction_requests",
+  "report_submissions",
+  "vaccination_records",
+  "vaccine_inventory",
+  "vaccine_transactions",
+  "surveillance_alerts",
+  "zero_dose_records",
+  "under_vaccinated_records",
+  "vaccination_teams",
+  "social_mobilization_records",
+  "operational_alerts",
+  "security_affected_areas",
+  "daily_reports",
+  "excel_sync_changes",
+  "excel_sync_jobs",
+  "import_batches",
+  "campaign_targets",
+  "campaign_days",
+  "campaign_rounds",
+  "campaigns",
+  "campaign_years",
+  "settlements",
+  "woredas",
+  "zones",
+  "regions",
+  "role_settings_visibility",
+  "branding_history",
+  "branding_assets",
+  "branding_settings",
+  "smtp_configurations",
+  "email_templates",
+  "email_notification_settings",
+  "notifications",
+  "system_settings"
+];
+var RESTORE_INSERT_ORDER = [
+  "system_settings",
+  "email_notification_settings",
+  "email_templates",
+  "smtp_configurations",
+  "branding_settings",
+  "branding_assets",
+  "role_settings_visibility",
+  "regions",
+  "zones",
+  "woredas",
+  "settlements",
+  "campaign_years",
+  "campaigns",
+  "campaign_rounds",
+  "campaign_days",
+  "campaign_targets",
+  "import_batches",
+  "excel_sync_jobs",
+  "excel_sync_changes",
+  "daily_reports",
+  "security_affected_areas",
+  "operational_alerts",
+  "social_mobilization_records",
+  "vaccination_teams",
+  "under_vaccinated_records",
+  "zero_dose_records",
+  "surveillance_alerts",
+  "vaccine_transactions",
+  "vaccine_inventory",
+  "vaccination_records",
+  "report_submissions",
+  "report_correction_requests",
+  "report_approvals"
+];
+async function insertRowsIntoTable(tx, tableName, rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return 0;
+  let inserted = 0;
+  for (const row of rows) {
+    const keys = Object.keys(row).filter((k) => /^[a-zA-Z0-9_]+$/.test(k));
+    if (keys.length === 0) continue;
+    const colsSql = keys.join(", ");
+    const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(", ");
+    const values = keys.map((k) => row[k] === void 0 ? null : row[k]);
+    await tx.execute(`INSERT INTO ${tableName} (${colsSql}) VALUES (${placeholders})`, values);
+    inserted++;
+  }
+  return inserted;
+}
+async function applySnapshotRestore(db, snapshot, actorId, actorUsername) {
+  const meta = snapshot.metadata;
+  if (!meta || meta.app !== "OHB-PCMS") {
+    throw new Error("Invalid backup archive: missing OHB-PCMS metadata header.");
+  }
+  if (!Array.isArray(snapshot.regions) || !Array.isArray(snapshot.campaigns)) {
+    throw new Error("Backup snapshot is incomplete: missing core regions or campaigns datasets.");
+  }
+  const preBackup = await createSnapshotFile(
+    db,
+    actorId,
+    actorUsername,
+    "PRE_RESTORE_SAFETY",
+    "Automatic pre-restore safety snapshot"
+  );
+  let tablesRestored = 0;
+  let rowsRestored = 0;
+  await db.transaction(async (tx) => {
+    for (const tbl of RESTORE_DELETE_ORDER) {
+      if (Array.isArray(snapshot[tbl])) {
+        await tx.execute(`DELETE FROM ${tbl}`);
+      }
+    }
+    for (const tbl of RESTORE_INSERT_ORDER) {
+      const rows = snapshot[tbl];
+      if (Array.isArray(rows)) {
+        const count = await insertRowsIntoTable(tx, tbl, rows);
+        tablesRestored++;
+        rowsRestored += count;
+      }
+    }
+    if (Array.isArray(snapshot.users) && Array.isArray(snapshot.user_geographical_assignments)) {
+      const existingUsers = await tx.query(`SELECT id, username FROM users`);
+      const existingById = new Set(existingUsers.map((u) => Number(u.id)));
+      const existingByName = new Set(existingUsers.map((u) => u.username.toLowerCase()));
+      for (const u of snapshot.users) {
+        const uid = Number(u.id);
+        const uname = String(u.username || "").toLowerCase();
+        if (existingById.has(uid) || existingByName.has(uname)) continue;
+        if (!u.password_hash) continue;
+        await insertRowsIntoTable(tx, "users", [u]);
+        rowsRestored++;
+      }
+      for (const ga of snapshot.user_geographical_assignments) {
+        const uid = Number(ga.user_id);
+        if (existingById.has(uid)) continue;
+        const userExists = await tx.queryOne(`SELECT id FROM users WHERE id = $1`, [uid]);
+        if (userExists) {
+          await insertRowsIntoTable(tx, "user_geographical_assignments", [ga]);
+          rowsRestored++;
+        }
+      }
+    }
+    if (Array.isArray(snapshot.branding_history)) {
+      const validUserIds = new Set(
+        (await tx.query(`SELECT id FROM users`)).map((u) => Number(u.id))
+      );
+      const safeHistory = snapshot.branding_history.map((row) => ({
+        ...row,
+        actor_user_id: row.actor_user_id != null && validUserIds.has(Number(row.actor_user_id)) ? row.actor_user_id : actorId
+      }));
+      rowsRestored += await insertRowsIntoTable(tx, "branding_history", safeHistory);
+      tablesRestored++;
+    }
+    if (Array.isArray(snapshot.notifications)) {
+      const validUserIds = new Set(
+        (await tx.query(`SELECT id FROM users`)).map((u) => Number(u.id))
+      );
+      const safeNotes = snapshot.notifications.filter(
+        (row) => row.recipient_user_id != null && validUserIds.has(Number(row.recipient_user_id))
+      );
+      rowsRestored += await insertRowsIntoTable(tx, "notifications", safeNotes);
+      tablesRestored++;
+    }
+    if (tx.dialect === "postgres") {
+      for (const tbl of [...RESTORE_INSERT_ORDER, "users", "user_geographical_assignments", "branding_history", "notifications"]) {
+        if (["system_settings", "email_notification_settings", "email_templates"].includes(tbl)) continue;
+        await tx.execute(
+          `SELECT setval(pg_get_serial_sequence('${tbl}', 'id'), COALESCE((SELECT MAX(id) FROM ${tbl}), 1), true)`
+        ).catch(() => void 0);
+      }
+    }
+  });
+  return { tablesRestored, rowsRestored, preRestoreBackupFile: preBackup.fileName };
+}
+function registerSystemAdminRoutes(router, db) {
+  router.get("/settings-visibility", requireSuperAdmin, async (_req, res) => {
+    const roles = await db.query(
+      `SELECT id, code, name, description FROM roles ORDER BY id`
+    );
+    const rows = await db.query(
+      `SELECT role_code, section_key, is_visible FROM role_settings_visibility`
+    );
+    const matrix = {};
+    for (const r of roles) {
+      matrix[r.code] = {};
+      for (const s of CONFIGURABLE_SETTINGS_SECTIONS) {
+        matrix[r.code][s.key] = true;
+      }
+    }
+    for (const row of rows) {
+      if (row.role_code === "SUPER_ADMIN") continue;
+      if (!matrix[row.role_code]) matrix[row.role_code] = {};
+      matrix[row.role_code][row.section_key] = Boolean(row.is_visible);
+    }
+    res.json({
+      roles,
+      sections: CONFIGURABLE_SETTINGS_SECTIONS,
+      matrix
+    });
+  });
+  router.put("/settings-visibility", requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const { updates } = req.body ?? {};
+    if (!Array.isArray(updates) || updates.length === 0) {
+      res.status(400).json({ detail: "updates array is required." });
+      return;
+    }
+    const validSectionKeys = new Set(CONFIGURABLE_SETTINGS_SECTIONS.map((s) => s.key));
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    let applied = 0;
+    await db.transaction(async (tx) => {
+      for (const item of updates) {
+        const roleCode = String(item.roleCode || "").trim();
+        const sectionKey = String(item.sectionKey || "").trim();
+        if (!roleCode || roleCode === "SUPER_ADMIN") continue;
+        if (!validSectionKeys.has(sectionKey)) continue;
+        const visibleInt = item.isVisible ? 1 : 0;
+        const existing = await tx.queryOne(
+          `SELECT id FROM role_settings_visibility WHERE role_code = $1 AND section_key = $2`,
+          [roleCode, sectionKey]
+        );
+        if (existing) {
+          await tx.execute(
+            `UPDATE role_settings_visibility SET is_visible = $1, updated_by = $2, updated_at = $3 WHERE id = $4`,
+            [visibleInt, actor.id, now, existing.id]
+          );
+        } else {
+          await tx.execute(
+            `INSERT INTO role_settings_visibility (role_code, section_key, is_visible, updated_by, updated_at)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [roleCode, sectionKey, visibleInt, actor.id, now]
+          );
+        }
+        applied++;
+      }
+    });
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "ROLE_SETTINGS_VISIBILITY_UPDATED",
+      entityType: "role_settings_visibility",
+      afterState: { applied, updates: updates.filter((u) => u.roleCode !== "SUPER_ADMIN") },
+      req
+    });
+    res.json({ ok: true, applied });
+  });
+  router.get("/backups", requireSuperAdmin, async (_req, res) => {
+    const backups = await db.query(
+      `SELECT br.*, u.full_name AS triggered_by_name
+       FROM backup_records br
+       LEFT JOIN users u ON u.id = br.triggered_by
+       ORDER BY br.created_at DESC, br.id DESC LIMIT 50`
+    );
+    res.json({
+      backups,
+      backupEnabled: process.env.ENABLE_BACKUP?.toLowerCase() !== "false",
+      dialect: db.dialect
+    });
+  });
+  router.post("/backups/snapshot", requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    if (process.env.ENABLE_BACKUP?.toLowerCase() === "false") {
+      res.status(400).json({ detail: "Manual backups are disabled via ENABLE_BACKUP=false." });
+      return;
+    }
+    const notes = String(req.body?.notes || "Complete Super Administrator system & campaign backup");
+    const created = await createSnapshotFile(db, actor.id, actor.username, "COMPLETE_FULL_BACKUP", notes);
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "DATABASE_BACKUP_CREATED",
+      entityType: "backup_records",
+      entityId: created.id,
+      afterState: { fileName: created.fileName, checksum: created.checksum, sizeBytes: created.sizeBytes },
+      req
+    });
+    res.status(201).json({
+      id: created.id,
+      fileName: created.fileName,
+      checksum: created.checksum,
+      sizeBytes: created.sizeBytes
+    });
+  });
+  router.get("/backups/:id/download", requireSuperAdmin, async (req, res) => {
+    const backup = await db.queryOne(
+      `SELECT id, file_name FROM backup_records WHERE id = $1`,
+      [Number(req.params.id)]
+    );
+    if (!backup) {
+      res.status(404).json({ detail: "Backup record not found." });
+      return;
+    }
+    const format = String(req.query.format || "json").toLowerCase();
+    const safeName = path6.basename(backup.file_name);
+    const fullPath = path6.resolve(getBackupDir(), safeName);
+    if (!fs6.existsSync(fullPath)) {
+      res.status(404).json({ detail: "Backup file no longer exists on disk." });
+      return;
+    }
+    if (format === "zip") {
+      const jsonRaw = fs6.readFileSync(fullPath, "utf8");
+      const parsed = JSON.parse(jsonRaw);
+      const zipEntries = [
+        { name: safeName, data: Buffer.from(jsonRaw, "utf8") }
+      ];
+      const csvTables = [
+        "daily_reports",
+        "vaccination_records",
+        "vaccine_inventory",
+        "surveillance_alerts",
+        "security_affected_areas",
+        "campaign_targets",
+        "vaccination_teams",
+        "social_mobilization_records",
+        "zero_dose_records",
+        "campaigns"
+      ];
+      for (const t of csvTables) {
+        if (Array.isArray(parsed[t])) {
+          const csvText = rowsToCsv(parsed[t]);
+          zipEntries.push({ name: `csv/${t}.csv`, data: Buffer.from(csvText, "utf8") });
+        }
+      }
+      const zipBuf = buildZipBuffer(zipEntries);
+      const zipName = safeName.replace(/\.json$/i, ".zip");
+      res.setHeader("Content-Type", "application/zip");
+      res.setHeader("Content-Disposition", `attachment; filename="${zipName}"`);
+      res.send(zipBuf);
+      return;
+    }
+    if (format === "db" && db.dialect === "sqlite") {
+      const sqlitePath = resolveSqliteDbPath();
+      if (!fs6.existsSync(sqlitePath)) {
+        res.status(404).json({ detail: "Embedded SQLite database file unavailable." });
+        return;
+      }
+      res.setHeader("Content-Type", "application/x-sqlite3");
+      res.setHeader("Content-Disposition", `attachment; filename="${safeName.replace(/\.json$/i, ".db")}"`);
+      res.sendFile(sqlitePath);
+      return;
+    }
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+    res.sendFile(fullPath);
+  });
+  router.post("/backups/:id/restore", requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const { confirmationText } = req.body ?? {};
+    if (String(confirmationText || "").trim() !== "RESTORE_CONFIRMED") {
+      res.status(400).json({ detail: 'Explicit confirmation phrase "RESTORE_CONFIRMED" is required.' });
+      return;
+    }
+    const backup = await db.queryOne(
+      `SELECT id, file_name, checksum_sha256 FROM backup_records WHERE id = $1`,
+      [Number(req.params.id)]
+    );
+    if (!backup) {
+      res.status(404).json({ detail: "Backup record not found." });
+      return;
+    }
+    const safeName = path6.basename(backup.file_name);
+    const fullPath = path6.resolve(getBackupDir(), safeName);
+    if (!fs6.existsSync(fullPath)) {
+      res.status(404).json({ detail: "Backup file missing on disk." });
+      return;
+    }
+    const raw = fs6.readFileSync(fullPath, "utf8");
+    const actualChecksum = crypto4.createHash("sha256").update(raw).digest("hex");
+    if (backup.checksum_sha256 && actualChecksum !== backup.checksum_sha256) {
+      res.status(400).json({ detail: "Backup integrity verification failed (SHA-256 mismatch)." });
+      return;
+    }
+    let snapshot;
+    try {
+      snapshot = JSON.parse(raw);
+    } catch {
+      res.status(400).json({ detail: "Corrupted backup JSON archive." });
+      return;
+    }
+    try {
+      const outcome = await applySnapshotRestore(db, snapshot, actor.id, actor.username);
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: "DATABASE_RESTORED_FROM_BACKUP",
+        entityType: "backup_records",
+        entityId: backup.id,
+        afterState: { fileName: backup.file_name, ...outcome },
+        req
+      });
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : "Restore failed." });
+    }
+  });
+  router.post(
+    "/backups/restore-upload",
+    requireSuperAdmin,
+    restoreUpload.single("file"),
+    async (req, res) => {
+      const actor = req.authUser;
+      const confirmationText = String(req.body?.confirmationText || "").trim();
+      if (confirmationText !== "RESTORE_CONFIRMED") {
+        res.status(400).json({ detail: 'Explicit confirmation phrase "RESTORE_CONFIRMED" is required.' });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ detail: "Backup JSON file is required." });
+        return;
+      }
+      let snapshot;
+      try {
+        snapshot = JSON.parse(req.file.buffer.toString("utf8"));
+      } catch {
+        res.status(400).json({ detail: "Uploaded file is not valid JSON." });
+        return;
+      }
+      try {
+        const outcome = await applySnapshotRestore(db, snapshot, actor.id, actor.username);
+        await recordAuditLog(db, {
+          actorUserId: actor.id,
+          actorUsername: actor.username,
+          action: "DATABASE_RESTORED_FROM_UPLOAD",
+          entityType: "backup_records",
+          afterState: { uploadedFilename: req.file.originalname, ...outcome },
+          req
+        });
+        res.json({ ok: true, ...outcome });
+      } catch (err) {
+        res.status(400).json({ detail: err instanceof Error ? err.message : "Backup restore failed." });
+      }
+    }
+  );
+  router.post("/data-reset", requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const { confirmationText, campaignId } = req.body ?? {};
+    if (String(confirmationText || "").trim() !== "RESET SUBMITTED DATA") {
+      res.status(400).json({ detail: 'Explicit confirmation phrase "RESET SUBMITTED DATA" is required.' });
+      return;
+    }
+    const targetCampaignId = campaignId ? Number(campaignId) : null;
+    if (targetCampaignId) {
+      const cExists = await db.queryOne(`SELECT id FROM campaigns WHERE id = $1`, [targetCampaignId]);
+      if (!cExists) {
+        res.status(404).json({ detail: "Specified campaign not found." });
+        return;
+      }
+    }
+    const safetyBackup = await createSnapshotFile(
+      db,
+      actor.id,
+      actor.username,
+      "PRE_RESET_SAFETY",
+      `Automatic safety backup before submitted data reset (${targetCampaignId ? `campaignId=${targetCampaignId}` : "ALL"})`
+    );
+    const deletedCounts = {};
+    await db.transaction(async (tx) => {
+      if (targetCampaignId) {
+        const reportFilter = `daily_report_id IN (SELECT id FROM daily_reports WHERE campaign_id = $1)`;
+        deletedCounts.report_approvals = (await tx.execute(`DELETE FROM report_approvals WHERE ${reportFilter}`, [targetCampaignId])).rowCount;
+        deletedCounts.report_correction_requests = (await tx.execute(`DELETE FROM report_correction_requests WHERE ${reportFilter}`, [targetCampaignId])).rowCount;
+        deletedCounts.report_submissions = (await tx.execute(`DELETE FROM report_submissions WHERE ${reportFilter}`, [targetCampaignId])).rowCount;
+        deletedCounts.vaccination_records = (await tx.execute(`DELETE FROM vaccination_records WHERE ${reportFilter}`, [targetCampaignId])).rowCount;
+        deletedCounts.vaccine_inventory = (await tx.execute(`DELETE FROM vaccine_inventory WHERE ${reportFilter}`, [targetCampaignId])).rowCount;
+        deletedCounts.vaccine_transactions = (await tx.execute(`DELETE FROM vaccine_transactions WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
+        deletedCounts.surveillance_alerts = (await tx.execute(`DELETE FROM surveillance_alerts WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
+        deletedCounts.zero_dose_records = (await tx.execute(`DELETE FROM zero_dose_records WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
+        deletedCounts.under_vaccinated_records = (await tx.execute(`DELETE FROM under_vaccinated_records WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
+        deletedCounts.vaccination_teams = (await tx.execute(`DELETE FROM vaccination_teams WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
+        deletedCounts.social_mobilization_records = (await tx.execute(`DELETE FROM social_mobilization_records WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
+        deletedCounts.operational_alerts = (await tx.execute(`DELETE FROM operational_alerts WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
+        deletedCounts.daily_reports = (await tx.execute(`DELETE FROM daily_reports WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
+        deletedCounts.import_batches = (await tx.execute(`DELETE FROM import_batches WHERE campaign_id = $1 AND import_type <> 'BASELINE_MASTER_SEED'`, [targetCampaignId])).rowCount;
+        deletedCounts.security_areas_reset = (await tx.execute(
+          `UPDATE security_affected_areas SET accessibility_status = 'UNDER_ASSESSMENT', unreached_population = 0, responsible_officer_id = NULL, responsible_officer_name = NULL WHERE campaign_id = $1`,
+          [targetCampaignId]
+        )).rowCount;
+      } else {
+        deletedCounts.report_approvals = (await tx.execute(`DELETE FROM report_approvals`)).rowCount;
+        deletedCounts.report_correction_requests = (await tx.execute(`DELETE FROM report_correction_requests`)).rowCount;
+        deletedCounts.report_submissions = (await tx.execute(`DELETE FROM report_submissions`)).rowCount;
+        deletedCounts.vaccination_records = (await tx.execute(`DELETE FROM vaccination_records`)).rowCount;
+        deletedCounts.vaccine_inventory = (await tx.execute(`DELETE FROM vaccine_inventory`)).rowCount;
+        deletedCounts.vaccine_transactions = (await tx.execute(`DELETE FROM vaccine_transactions`)).rowCount;
+        deletedCounts.surveillance_alerts = (await tx.execute(`DELETE FROM surveillance_alerts`)).rowCount;
+        deletedCounts.zero_dose_records = (await tx.execute(`DELETE FROM zero_dose_records`)).rowCount;
+        deletedCounts.under_vaccinated_records = (await tx.execute(`DELETE FROM under_vaccinated_records`)).rowCount;
+        deletedCounts.vaccination_teams = (await tx.execute(`DELETE FROM vaccination_teams`)).rowCount;
+        deletedCounts.social_mobilization_records = (await tx.execute(`DELETE FROM social_mobilization_records`)).rowCount;
+        deletedCounts.operational_alerts = (await tx.execute(`DELETE FROM operational_alerts`)).rowCount;
+        deletedCounts.daily_reports = (await tx.execute(`DELETE FROM daily_reports`)).rowCount;
+        deletedCounts.import_batches = (await tx.execute(`DELETE FROM import_batches WHERE import_type <> 'BASELINE_MASTER_SEED'`)).rowCount;
+        deletedCounts.security_areas_reset = (await tx.execute(
+          `UPDATE security_affected_areas SET accessibility_status = 'UNDER_ASSESSMENT', unreached_population = 0, responsible_officer_id = NULL, responsible_officer_name = NULL`
+        )).rowCount;
+      }
+    });
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "SUBMITTED_CAMPAIGN_DATA_RESET",
+      entityType: "campaigns",
+      entityId: targetCampaignId,
+      afterState: {
+        scope: targetCampaignId ? `campaign:${targetCampaignId}` : "ALL_OPERATIONAL",
+        safetyBackupFile: safetyBackup.fileName,
+        deletedCounts,
+        retained: ["users", "roles", "geography", "campaigns", "campaign_years", "campaign_rounds", "campaign_targets", "branding_settings", "system_settings", "smtp_configurations"]
+      },
+      req
+    });
+    res.json({
+      ok: true,
+      safetyBackupFile: safetyBackup.fileName,
+      deletedCounts
+    });
+  });
+}
+
+// server/routes/modules.ts
 function createZeroDoseRouter(db) {
   const router = express6.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible("zeroDose"));
   router.get("/", requirePermission("zero_dose:read"), async (req, res) => {
     const user = req.authUser;
     const campaignId = Number(req.query.campaignId || 1);
@@ -4168,6 +9374,7 @@ function createTeamsAndSocMobRouter(db) {
   const router = express6.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible("teamsAndSocMob"));
   router.get("/teams", requirePermission("teams:read"), async (req, res) => {
     const user = req.authUser;
     const campaignId = Number(req.query.campaignId || 1);
@@ -4367,105 +9574,8 @@ function createAdminRouter(db) {
   const router = express6.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
-  router.get("/dashboard", async (req, res) => {
-    const user = req.authUser;
-    const campaignId = Number(req.query.campaignId || 1);
-    const scope = buildWoredaScopeFilter(user, 2, "w.id", "z.id", "z.region_id");
-    const geoTotals = await db.queryOne(
-      `SELECT COUNT(DISTINCT w.id) AS total_woredas,
-              COALESCE(SUM(ct.total_planned_target), 0) AS total_planned_target
-       FROM woredas w
-       JOIN zones z ON z.id = w.zone_id
-       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
-       WHERE w.is_active = 1 AND ${scope.sql}`,
-      [campaignId, ...scope.params]
-    );
-    const vaccTotals = await db.queryOne(
-      `SELECT COUNT(DISTINCT dr.id) AS total_reports,
-              SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_reports,
-              SUM(CASE WHEN dr.status IN ('SUBMITTED', 'UNDER_REVIEW') THEN 1 ELSE 0 END) AS submitted_reports,
-              COALESCE(SUM(
-                vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before +
-                vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before
-              ), 0) AS total_0_59m,
-              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS total_60_120m
-       FROM daily_reports dr
-       JOIN woredas w ON w.id = dr.woreda_id
-       JOIN zones z ON z.id = w.zone_id
-       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
-       WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND ${scope.sql}`,
-      [campaignId, ...scope.params]
-    );
-    const dailyTrend = await db.query(
-      `SELECT cd.id AS campaign_day_id, cd.day_number, cd.day_label, cd.campaign_date, cd.day_type,
-              COUNT(DISTINCT dr.id) AS reports_submitted,
-              COALESCE(SUM(
-                vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before +
-                vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before
-              ), 0) AS vaccinated_0_59m,
-              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
-       FROM campaign_days cd
-       LEFT JOIN daily_reports dr ON dr.campaign_day_id = cd.id AND dr.campaign_id = $1 AND dr.settlement_id IS NULL
-       LEFT JOIN woredas w ON w.id = dr.woreda_id
-       LEFT JOIN zones z ON z.id = w.zone_id
-       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
-       WHERE cd.campaign_id = $1 AND (dr.id IS NULL OR ${scope.sql})
-       GROUP BY cd.id, cd.day_number, cd.day_label, cd.campaign_date, cd.day_type
-       ORDER BY cd.day_number`,
-      [campaignId, ...scope.params]
-    );
-    const securitySummary = await db.query(
-      `SELECT saa.accessibility_status, COUNT(*) AS count, COALESCE(SUM(saa.unreached_population), 0) AS unreached_population
-       FROM security_affected_areas saa
-       JOIN woredas w ON w.id = saa.woreda_id
-       JOIN zones z ON z.id = w.zone_id
-       WHERE saa.campaign_id = $1 AND ${scope.sql}
-       GROUP BY saa.accessibility_status`,
-      [campaignId, ...scope.params]
-    );
-    const surveillanceSummary = await db.query(
-      `SELECT sa.alert_type, COALESCE(SUM(sa.alert_count), 0) AS total_alerts,
-              SUM(CASE WHEN sa.status = 'OPEN' THEN 1 ELSE 0 END) AS open_records
-       FROM surveillance_alerts sa
-       JOIN woredas w ON w.id = sa.woreda_id
-       JOIN zones z ON z.id = w.zone_id
-       WHERE sa.campaign_id = $1 AND ${scope.sql}
-       GROUP BY sa.alert_type`,
-      [campaignId, ...scope.params]
-    );
-    const zonePerformance = await db.query(
-      `SELECT z.id AS zone_id, z.name AS zone_name, COUNT(DISTINCT w.id) AS woredas_count,
-              COALESCE(SUM(ct.total_planned_target), 0) AS planned_target,
-              COALESCE(SUM(
-                vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before +
-                vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before
-              ), 0) AS vaccinated_0_59m
-       FROM zones z
-       JOIN woredas w ON w.zone_id = z.id
-       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
-       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
-       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
-       WHERE w.is_active = 1 AND ${scope.sql}
-       GROUP BY z.id, z.name
-       ORDER BY z.name`,
-      [campaignId, ...scope.params]
-    );
-    res.json({
-      kpis: {
-        totalWoredas: Number(geoTotals?.total_woredas || 0),
-        totalPlannedTarget: Number(geoTotals?.total_planned_target || 0),
-        totalReports: Number(vaccTotals?.total_reports || 0),
-        approvedReports: Number(vaccTotals?.approved_reports || 0),
-        pendingReviewReports: Number(vaccTotals?.submitted_reports || 0),
-        totalVaccinated0_59m: Number(vaccTotals?.total_0_59m || 0),
-        totalVaccinated60_120m: Number(vaccTotals?.total_60_120m || 0)
-      },
-      dailyTrend,
-      securitySummary,
-      surveillanceSummary,
-      zonePerformance
-    });
-  });
+  registerCommandCenterRoutes(router, db);
+  registerSystemAdminRoutes(router, db);
   router.get("/notifications", async (req, res) => {
     const user = req.authUser;
     const notifications = await db.query(
@@ -4482,16 +9592,16 @@ function createAdminRouter(db) {
     );
     res.json({ ok: true });
   });
-  router.get("/audit-logs", requirePermission("audit:read"), async (req, res) => {
+  router.get("/audit-logs", requireSettingVisible("auditNotifications"), requirePermission("audit:read"), async (req, res) => {
     const actionFilter = req.query.action ? String(req.query.action) : null;
     const logs = actionFilter ? await db.query(`SELECT * FROM audit_logs WHERE action = $1 ORDER BY created_at DESC LIMIT 200`, [actionFilter]) : await db.query(`SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 200`);
     res.json({ logs });
   });
-  router.get("/settings", requirePermission("campaign:read"), async (_req, res) => {
+  router.get("/settings", requireSettingVisible("campaignSettings"), requirePermission("campaign:read"), async (_req, res) => {
     const settings = await db.query(`SELECT * FROM system_settings ORDER BY key`);
     res.json({ settings });
   });
-  router.put("/settings", requirePermission("settings:manage"), async (req, res) => {
+  router.put("/settings", requireSettingVisible("campaignSettings"), requirePermission("settings:manage"), async (req, res) => {
     const actor = req.authUser;
     const { updates } = req.body ?? {};
     if (!Array.isArray(updates)) {
@@ -4499,12 +9609,29 @@ function createAdminRouter(db) {
       return;
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    for (const u of updates) {
-      await db.execute(
-        `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = $4`,
-        [JSON.stringify(u.value), actor.id, now, String(u.key)]
-      );
-    }
+    await db.transaction(async (tx) => {
+      for (const u of updates) {
+        const key = String(u?.key || "").trim();
+        if (!key || !/^[a-zA-Z0-9_.:-]+$/.test(key)) continue;
+        const valJson = JSON.stringify(u.value ?? null);
+        const existing = await tx.queryOne(
+          `SELECT key FROM system_settings WHERE key = $1`,
+          [key]
+        );
+        if (existing) {
+          await tx.execute(
+            `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = $4`,
+            [valJson, actor.id, now, key]
+          );
+        } else {
+          await tx.execute(
+            `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [key, valJson, u?.description ? String(u.description) : "Administrator configured setting", actor.id, now]
+          );
+        }
+      }
+    });
     await recordAuditLog(db, {
       actorUserId: actor.id,
       actorUsername: actor.username,
@@ -4518,12 +9645,3105 @@ function createAdminRouter(db) {
   return router;
 }
 
-// server/routes/securityAreas.ts
+// server/routes/branding.ts
+import fs7 from "node:fs";
+import path7 from "node:path";
 import express7 from "express";
-function createSecurityAreasRouter(db) {
+import multer3 from "multer";
+var upload2 = multer3({
+  storage: multer3.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 }
+});
+function isValidSlot(val) {
+  return BRANDING_ASSET_SLOTS.includes(val);
+}
+function createBrandingRouter(db) {
   const router = express7.Router();
   const requireAuth = createAuthMiddleware(db);
+  router.get("/active", async (_req, res) => {
+    const bundle = await getActiveBrandingBundle(db);
+    res.json(bundle);
+  });
+  router.get("/manifest.webmanifest", async (_req, res) => {
+    const bundle = await getActiveBrandingBundle(db);
+    const icons = [];
+    if (bundle.assets.favicon_png) {
+      icons.push({
+        src: bundle.assets.favicon_png.url,
+        sizes: "192x192",
+        type: bundle.assets.favicon_png.mimeType
+      });
+    }
+    if (bundle.assets.apple_touch_icon) {
+      icons.push({
+        src: bundle.assets.apple_touch_icon.url,
+        sizes: "512x512",
+        type: bundle.assets.apple_touch_icon.mimeType
+      });
+    }
+    if (icons.length === 0) {
+      icons.push({
+        src: "/assets/ohb-logo.svg",
+        sizes: "any",
+        type: "image/svg+xml"
+      });
+    }
+    res.type("application/manifest+json").json({
+      name: bundle.settings.fullName,
+      short_name: bundle.settings.shortName,
+      description: bundle.settings.tagline,
+      start_url: "/",
+      display: "standalone",
+      background_color: bundle.settings.dashboardBg,
+      theme_color: bundle.settings.secondaryColor,
+      icons
+    });
+  });
+  router.get("/assets/:slot", async (req, res) => {
+    const rawSlot = String(req.params.slot || "").trim();
+    if (!isValidSlot(rawSlot)) {
+      res.status(404).json({ detail: "Unknown branding asset slot." });
+      return;
+    }
+    const row = await db.queryOne(`SELECT stored_filename, relative_path, mime_type, checksum_sha256 FROM branding_assets WHERE asset_slot = $1 AND is_active = 1`, [
+      rawSlot
+    ]);
+    if (!row) {
+      res.status(404).json({ detail: "No custom asset configured for this slot." });
+      return;
+    }
+    const safePath = resolveSafeBrandingAssetPath(row.relative_path || row.stored_filename);
+    if (!safePath || !fs7.existsSync(safePath)) {
+      res.status(404).json({ detail: "Branding asset file missing on disk." });
+      return;
+    }
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Type", row.mime_type);
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.setHeader("ETag", `"${row.checksum_sha256.slice(0, 16)}"`);
+    res.sendFile(safePath);
+  });
+  async function saveBrandingFields(actorId, actorUsername, body, publish, req) {
+    const prevRow = await db.queryOne(`SELECT * FROM branding_settings WHERE id = 1`);
+    const prev = mapBrandingRow(prevRow);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (!prevRow) {
+      await db.execute(
+        `INSERT INTO branding_settings (id, system_name, full_name, short_name, organization_name)
+         VALUES (1, $1, $2, $3, $4)`,
+        [OFFICIAL_OHB_BRANDING.systemName, OFFICIAL_OHB_BRANDING.fullName, OFFICIAL_OHB_BRANDING.shortName, OFFICIAL_OHB_BRANDING.organizationName]
+      );
+    }
+    const next = {
+      systemName: sanitizeText(body.systemName, prev.systemName, 80) || OFFICIAL_OHB_BRANDING.systemName,
+      fullName: sanitizeText(body.fullName, prev.fullName, 160) || OFFICIAL_OHB_BRANDING.fullName,
+      shortName: sanitizeText(body.shortName, prev.shortName, 40) || OFFICIAL_OHB_BRANDING.shortName,
+      organizationName: sanitizeText(body.organizationName, prev.organizationName, 120) || OFFICIAL_OHB_BRANDING.organizationName,
+      tagline: sanitizeText(body.tagline, prev.tagline, 160) || OFFICIAL_OHB_BRANDING.tagline,
+      footerText: sanitizeText(body.footerText, prev.footerText, 180) || OFFICIAL_OHB_BRANDING.footerText,
+      contactInfo: sanitizeText(body.contactInfo, prev.contactInfo, 200),
+      copyrightText: sanitizeText(body.copyrightText, prev.copyrightText, 120),
+      loginWelcomeHeading: sanitizeText(body.loginWelcomeHeading, prev.loginWelcomeHeading, 120) || OFFICIAL_OHB_BRANDING.loginWelcomeHeading,
+      loginSubtitle: sanitizeText(body.loginSubtitle, prev.loginSubtitle, 180) || OFFICIAL_OHB_BRANDING.loginSubtitle,
+      loginDescription: sanitizeText(body.loginDescription, prev.loginDescription, 400),
+      loginFooterText: sanitizeText(body.loginFooterText, prev.loginFooterText, 180) || OFFICIAL_OHB_BRANDING.loginFooterText,
+      loginAnnouncement: sanitizeText(body.loginAnnouncement, prev.loginAnnouncement, 300),
+      primaryColor: sanitizeHexColor(body.primaryColor, prev.primaryColor),
+      secondaryColor: sanitizeHexColor(body.secondaryColor, prev.secondaryColor),
+      accentColor: sanitizeHexColor(body.accentColor, prev.accentColor),
+      sidebarBg: sanitizeHexColor(body.sidebarBg, prev.sidebarBg),
+      headerBg: sanitizeHexColor(body.headerBg, prev.headerBg),
+      buttonBg: sanitizeHexColor(body.buttonBg, prev.buttonBg),
+      buttonTextColor: sanitizeHexColor(body.buttonTextColor, prev.buttonTextColor),
+      dashboardBg: sanitizeHexColor(body.dashboardBg, prev.dashboardBg),
+      cardBg: sanitizeHexColor(body.cardBg, prev.cardBg),
+      cardBorderColor: sanitizeHexColor(body.cardBorderColor, prev.cardBorderColor),
+      textPrimary: sanitizeHexColor(body.textPrimary, prev.textPrimary),
+      textSecondary: sanitizeHexColor(body.textSecondary, prev.textSecondary),
+      footerBg: sanitizeHexColor(body.footerBg, prev.footerBg),
+      footerTextColor: sanitizeHexColor(body.footerTextColor, prev.footerTextColor),
+      borderRadiusPx: Math.min(24, Math.max(0, Number(body.borderRadiusPx ?? prev.borderRadiusPx) || 0)),
+      headingFont: sanitizeText(body.headingFont, prev.headingFont, 80) || OFFICIAL_OHB_BRANDING.headingFont,
+      bodyFont: sanitizeText(body.bodyFont, prev.bodyFont, 80) || OFFICIAL_OHB_BRANDING.bodyFont,
+      logoMaxHeightPx: Math.min(120, Math.max(20, Number(body.logoMaxHeightPx ?? prev.logoMaxHeightPx) || 40)),
+      showFooterBranding: body.showFooterBranding == null ? prev.showFooterBranding : Boolean(body.showFooterBranding),
+      headerStyle: ["light", "tinted", "bordered"].includes(String(body.headerStyle)) ? String(body.headerStyle) : prev.headerStyle,
+      sidebarStyle: ["light", "tinted", "bordered"].includes(String(body.sidebarStyle)) ? String(body.sidebarStyle) : prev.sidebarStyle,
+      buttonStyle: ["solid", "rounded", "sharp"].includes(String(body.buttonStyle)) ? String(body.buttonStyle) : prev.buttonStyle,
+      cardStyle: ["bordered", "elevated", "flat"].includes(String(body.cardStyle)) ? String(body.cardStyle) : prev.cardStyle
+    };
+    await db.execute(
+      `UPDATE branding_settings SET
+        system_name = $1, full_name = $2, short_name = $3, organization_name = $4,
+        tagline = $5, footer_text = $6, contact_info = $7, copyright_text = $8,
+        login_welcome_heading = $9, login_subtitle = $10, login_description = $11,
+        login_footer_text = $12, login_announcement = $13,
+        primary_color = $14, secondary_color = $15, accent_color = $16,
+        sidebar_bg = $17, header_bg = $18, button_bg = $19, button_text_color = $20,
+        dashboard_bg = $21, card_bg = $22, card_border_color = $23,
+        text_primary = $24, text_secondary = $25, footer_bg = $26, footer_text_color = $27,
+        border_radius_px = $28, heading_font = $29, body_font = $30,
+        logo_max_height_px = $31, show_footer_branding = $32,
+        header_style = $33, sidebar_style = $34, button_style = $35, card_style = $36,
+        updated_by = $37,
+        published_at = COALESCE($38, published_at),
+        updated_at = $39
+       WHERE id = 1`,
+      [
+        next.systemName,
+        next.fullName,
+        next.shortName,
+        next.organizationName,
+        next.tagline,
+        next.footerText,
+        next.contactInfo,
+        next.copyrightText,
+        next.loginWelcomeHeading,
+        next.loginSubtitle,
+        next.loginDescription,
+        next.loginFooterText,
+        next.loginAnnouncement,
+        next.primaryColor,
+        next.secondaryColor,
+        next.accentColor,
+        next.sidebarBg,
+        next.headerBg,
+        next.buttonBg,
+        next.buttonTextColor,
+        next.dashboardBg,
+        next.cardBg,
+        next.cardBorderColor,
+        next.textPrimary,
+        next.textSecondary,
+        next.footerBg,
+        next.footerTextColor,
+        next.borderRadiusPx,
+        next.headingFont,
+        next.bodyFont,
+        next.logoMaxHeightPx,
+        next.showFooterBranding ? 1 : 0,
+        next.headerStyle,
+        next.sidebarStyle,
+        next.buttonStyle,
+        next.cardStyle,
+        actorId,
+        publish ? now : null,
+        now
+      ]
+    );
+    const nextPreloader = body.preloader && typeof body.preloader === "object" ? await savePreloaderConfig(db, actorId, body.preloader) : await getPreloaderConfig(db);
+    const actionName = publish ? "PUBLISHED" : "SETTINGS_SAVED";
+    await db.execute(
+      `INSERT INTO branding_history (action, previous_state_json, new_state_json, actor_user_id, actor_username)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [actionName, JSON.stringify(prev), JSON.stringify({ ...next, preloader: nextPreloader }), actorId, actorUsername]
+    );
+    await recordAuditLog(db, {
+      actorUserId: actorId,
+      actorUsername,
+      action: publish ? "BRANDING_PUBLISHED" : "BRANDING_SETTINGS_UPDATED",
+      entityType: "branding_settings",
+      entityId: 1,
+      beforeState: prev,
+      afterState: { ...next, preloader: nextPreloader },
+      req
+    });
+    return getActiveBrandingBundle(db);
+  }
+  router.put("/settings", requireAuth, requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const bundle = await saveBrandingFields(actor.id, actor.username, req.body ?? {}, false, req);
+    res.json(bundle);
+  });
+  router.post("/publish", requireAuth, requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const bundle = await saveBrandingFields(actor.id, actor.username, req.body ?? {}, true, req);
+    res.json(bundle);
+  });
+  router.put("/preloader", requireAuth, requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const prevPreloader = await getPreloaderConfig(db);
+    const nextPreloader = await savePreloaderConfig(db, actor.id, req.body ?? {});
+    await db.execute(
+      `INSERT INTO branding_history (action, previous_state_json, new_state_json, actor_user_id, actor_username)
+       VALUES ('PRELOADER_UPDATED', $1, $2, $3, $4)`,
+      [JSON.stringify(prevPreloader), JSON.stringify(nextPreloader), actor.id, actor.username]
+    );
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "PRELOADER_SETTINGS_UPDATED",
+      entityType: "system_settings",
+      beforeState: prevPreloader,
+      afterState: nextPreloader,
+      req
+    });
+    const bundle = await getActiveBrandingBundle(db);
+    res.json(bundle);
+  });
+  router.post("/preloader/reset", requireAuth, requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const prevPreloader = await getPreloaderConfig(db);
+    const nextPreloader = await savePreloaderConfig(db, actor.id, OFFICIAL_OHB_PRELOADER_CONFIG);
+    await db.execute(
+      `INSERT INTO branding_history (action, previous_state_json, new_state_json, actor_user_id, actor_username)
+       VALUES ('PRELOADER_RESET', $1, $2, $3, $4)`,
+      [JSON.stringify(prevPreloader), JSON.stringify(nextPreloader), actor.id, actor.username]
+    );
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "PRELOADER_RESTORED_DEFAULT",
+      entityType: "system_settings",
+      beforeState: prevPreloader,
+      afterState: nextPreloader,
+      req
+    });
+    const bundle = await getActiveBrandingBundle(db);
+    res.json(bundle);
+  });
+  router.post(
+    "/assets/:slot",
+    requireAuth,
+    requireSuperAdmin,
+    upload2.single("file"),
+    async (req, res) => {
+      const actor = req.authUser;
+      const rawSlot = String(req.params.slot || "").trim();
+      if (!isValidSlot(rawSlot)) {
+        res.status(400).json({ detail: `Invalid asset slot "${rawSlot}".` });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ detail: "Image or favicon file is required." });
+        return;
+      }
+      const validated = validateAndSanitizeImageUpload(req.file.buffer, req.file.originalname, rawSlot);
+      if (!validated.ok) {
+        res.status(400).json({ detail: validated.error });
+        return;
+      }
+      const dir = getBrandingUploadDir();
+      const checksum = sha256Buffer(validated.buffer);
+      const storedFilename = `${rawSlot}_${checksum.slice(0, 12)}${validated.ext}`;
+      const diskPath = path7.resolve(dir, storedFilename);
+      if (!diskPath.startsWith(dir + path7.sep)) {
+        res.status(400).json({ detail: "Invalid destination path." });
+        return;
+      }
+      const prevAsset = await db.queryOne(
+        `SELECT stored_filename, relative_path, original_filename FROM branding_assets WHERE asset_slot = $1`,
+        [rawSlot]
+      );
+      fs7.writeFileSync(diskPath, validated.buffer);
+      if (prevAsset && prevAsset.stored_filename !== storedFilename) {
+        const oldPath = resolveSafeBrandingAssetPath(prevAsset.relative_path || prevAsset.stored_filename);
+        if (oldPath && fs7.existsSync(oldPath)) {
+          fs7.unlinkSync(oldPath);
+        }
+      }
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      if (prevAsset) {
+        await db.execute(
+          `UPDATE branding_assets SET
+            original_filename = $1, stored_filename = $2, relative_path = $3, mime_type = $4,
+            file_size_bytes = $5, width_px = $6, height_px = $7, checksum_sha256 = $8,
+            is_active = 1, uploaded_by = $9, updated_at = $10
+           WHERE asset_slot = $11`,
+          [
+            req.file.originalname.slice(0, 180),
+            storedFilename,
+            storedFilename,
+            validated.mimeType,
+            validated.buffer.length,
+            validated.widthPx,
+            validated.heightPx,
+            checksum,
+            actor.id,
+            now,
+            rawSlot
+          ]
+        );
+      } else {
+        await db.execute(
+          `INSERT INTO branding_assets (
+            asset_slot, original_filename, stored_filename, relative_path, mime_type,
+            file_size_bytes, width_px, height_px, checksum_sha256, is_active, uploaded_by, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11)`,
+          [
+            rawSlot,
+            req.file.originalname.slice(0, 180),
+            storedFilename,
+            storedFilename,
+            validated.mimeType,
+            validated.buffer.length,
+            validated.widthPx,
+            validated.heightPx,
+            checksum,
+            actor.id,
+            now
+          ]
+        );
+      }
+      await db.execute(
+        `INSERT INTO branding_history (action, previous_state_json, new_state_json, actor_user_id, actor_username)
+         VALUES ('ASSET_UPLOADED', $1, $2, $3, $4)`,
+        [
+          prevAsset ? JSON.stringify(prevAsset) : null,
+          JSON.stringify({ slot: rawSlot, filename: req.file.originalname, mimeType: validated.mimeType, sizeBytes: validated.buffer.length }),
+          actor.id,
+          actor.username
+        ]
+      );
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: "BRANDING_ASSET_UPLOADED",
+        entityType: "branding_assets",
+        afterState: { slot: rawSlot, filename: req.file.originalname, mimeType: validated.mimeType, sizeBytes: validated.buffer.length },
+        req
+      });
+      const bundle = await getActiveBrandingBundle(db);
+      res.status(201).json(bundle);
+    }
+  );
+  router.delete("/assets/:slot", requireAuth, requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const rawSlot = String(req.params.slot || "").trim();
+    if (!isValidSlot(rawSlot)) {
+      res.status(400).json({ detail: `Invalid asset slot "${rawSlot}".` });
+      return;
+    }
+    const prevAsset = await db.queryOne(
+      `SELECT id, stored_filename, relative_path, original_filename FROM branding_assets WHERE asset_slot = $1`,
+      [rawSlot]
+    );
+    if (prevAsset) {
+      const diskPath = resolveSafeBrandingAssetPath(prevAsset.relative_path || prevAsset.stored_filename);
+      if (diskPath && fs7.existsSync(diskPath)) {
+        fs7.unlinkSync(diskPath);
+      }
+      await db.execute(`DELETE FROM branding_assets WHERE asset_slot = $1`, [rawSlot]);
+      await db.execute(
+        `INSERT INTO branding_history (action, previous_state_json, new_state_json, actor_user_id, actor_username)
+         VALUES ('ASSET_DELETED', $1, $2, $3, $4)`,
+        [JSON.stringify(prevAsset), JSON.stringify({ slot: rawSlot, restoredDefault: true }), actor.id, actor.username]
+      );
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: "BRANDING_ASSET_DELETED",
+        entityType: "branding_assets",
+        entityId: prevAsset.id,
+        beforeState: prevAsset,
+        req
+      });
+    }
+    const bundle = await getActiveBrandingBundle(db);
+    res.json(bundle);
+  });
+  router.post("/restore-default", requireAuth, requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const resetAssets = req.body?.resetAssets !== false;
+    const prevRow = await db.queryOne(`SELECT * FROM branding_settings WHERE id = 1`);
+    const prev = mapBrandingRow(prevRow);
+    if (resetAssets) {
+      const assets = await db.query(
+        `SELECT stored_filename, relative_path FROM branding_assets`
+      );
+      for (const a of assets) {
+        const diskPath = resolveSafeBrandingAssetPath(a.relative_path || a.stored_filename);
+        if (diskPath && fs7.existsSync(diskPath)) {
+          fs7.unlinkSync(diskPath);
+        }
+      }
+      await db.execute(`DELETE FROM branding_assets`);
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await db.execute(
+      `UPDATE branding_settings SET
+        system_name = $1, full_name = $2, short_name = $3, organization_name = $4,
+        tagline = $5, footer_text = $6, contact_info = $7, copyright_text = $8,
+        login_welcome_heading = $9, login_subtitle = $10, login_description = $11,
+        login_footer_text = $12, login_announcement = $13,
+        primary_color = $14, secondary_color = $15, accent_color = $16,
+        sidebar_bg = $17, header_bg = $18, button_bg = $19, button_text_color = $20,
+        dashboard_bg = $21, card_bg = $22, card_border_color = $23,
+        text_primary = $24, text_secondary = $25, footer_bg = $26, footer_text_color = $27,
+        border_radius_px = $28, heading_font = $29, body_font = $30,
+        logo_max_height_px = $31, show_footer_branding = 1,
+        header_style = $32, sidebar_style = $33, button_style = $34, card_style = $35,
+        updated_by = $36, published_at = $37, updated_at = $38
+       WHERE id = 1`,
+      [
+        OFFICIAL_OHB_BRANDING.systemName,
+        OFFICIAL_OHB_BRANDING.fullName,
+        OFFICIAL_OHB_BRANDING.shortName,
+        OFFICIAL_OHB_BRANDING.organizationName,
+        OFFICIAL_OHB_BRANDING.tagline,
+        OFFICIAL_OHB_BRANDING.footerText,
+        OFFICIAL_OHB_BRANDING.contactInfo,
+        OFFICIAL_OHB_BRANDING.copyrightText,
+        OFFICIAL_OHB_BRANDING.loginWelcomeHeading,
+        OFFICIAL_OHB_BRANDING.loginSubtitle,
+        OFFICIAL_OHB_BRANDING.loginDescription,
+        OFFICIAL_OHB_BRANDING.loginFooterText,
+        OFFICIAL_OHB_BRANDING.loginAnnouncement,
+        OFFICIAL_OHB_BRANDING.primaryColor,
+        OFFICIAL_OHB_BRANDING.secondaryColor,
+        OFFICIAL_OHB_BRANDING.accentColor,
+        OFFICIAL_OHB_BRANDING.sidebarBg,
+        OFFICIAL_OHB_BRANDING.headerBg,
+        OFFICIAL_OHB_BRANDING.buttonBg,
+        OFFICIAL_OHB_BRANDING.buttonTextColor,
+        OFFICIAL_OHB_BRANDING.dashboardBg,
+        OFFICIAL_OHB_BRANDING.cardBg,
+        OFFICIAL_OHB_BRANDING.cardBorderColor,
+        OFFICIAL_OHB_BRANDING.textPrimary,
+        OFFICIAL_OHB_BRANDING.textSecondary,
+        OFFICIAL_OHB_BRANDING.footerBg,
+        OFFICIAL_OHB_BRANDING.footerTextColor,
+        OFFICIAL_OHB_BRANDING.borderRadiusPx,
+        OFFICIAL_OHB_BRANDING.headingFont,
+        OFFICIAL_OHB_BRANDING.bodyFont,
+        OFFICIAL_OHB_BRANDING.logoMaxHeightPx,
+        OFFICIAL_OHB_BRANDING.headerStyle,
+        OFFICIAL_OHB_BRANDING.sidebarStyle,
+        OFFICIAL_OHB_BRANDING.buttonStyle,
+        OFFICIAL_OHB_BRANDING.cardStyle,
+        actor.id,
+        now,
+        now
+      ]
+    );
+    if (req.body?.resetPreloader !== false) {
+      await savePreloaderConfig(db, actor.id, OFFICIAL_OHB_PRELOADER_CONFIG);
+    }
+    await db.execute(
+      `INSERT INTO branding_history (action, previous_state_json, new_state_json, actor_user_id, actor_username)
+       VALUES ('RESTORED_DEFAULT', $1, $2, $3, $4)`,
+      [JSON.stringify(prev), JSON.stringify({ ...OFFICIAL_OHB_BRANDING, resetAssets }), actor.id, actor.username]
+    );
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "BRANDING_RESTORED_OFFICIAL_DEFAULT",
+      entityType: "branding_settings",
+      entityId: 1,
+      beforeState: prev,
+      afterState: { resetAssets },
+      req
+    });
+    const bundle = await getActiveBrandingBundle(db);
+    res.json(bundle);
+  });
+  router.get("/history", requireAuth, requireSuperAdmin, async (_req, res) => {
+    const history = await db.query(
+      `SELECT id, action, actor_username, created_at FROM branding_history ORDER BY id DESC LIMIT 50`
+    );
+    res.json({ history });
+  });
+  return router;
+}
+
+// server/routes/excelSync.ts
+import fs9 from "node:fs";
+import express8 from "express";
+import multer4 from "multer";
+
+// server/services/excelSyncDatasets.ts
+import ExcelJS3 from "exceljs";
+import * as XLSX from "xlsx";
+var FORBIDDEN_PROTO_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+function safeKey(raw) {
+  const clean = String(raw || "").trim();
+  if (!clean || FORBIDDEN_PROTO_KEYS.has(clean)) return "";
+  return clean;
+}
+function normalizeHeaderToken(input) {
+  return String(input || "").trim().toLowerCase().replace(/['’`]/g, "").replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+}
+var CORE_GEO_FIELDS = [
+  {
+    key: "region",
+    label: "Region",
+    required: false,
+    type: "text",
+    aliases: ["region", "region_name", "reg", "killil"],
+    positionalFallback: "column_B",
+    sampleValue: "Oromia",
+    description: "Administrative Region name (defaults to Oromia when omitted)"
+  },
+  {
+    key: "zone",
+    label: "Zone",
+    required: true,
+    type: "text",
+    aliases: ["zone", "zone_name", "zonal_name", "sub_region", "subregion"],
+    positionalFallback: "column_C",
+    sampleValue: "Arsi Zone",
+    description: "Administrative Zone name (required)"
+  },
+  {
+    key: "woreda",
+    label: "Woreda / District",
+    required: true,
+    type: "text",
+    aliases: ["woreda", "woreda_name", "district", "district_name", "town", "woreda_town"],
+    positionalFallback: "column_D",
+    sampleValue: "Asella",
+    description: "Woreda or Town administration name (required)"
+  },
+  {
+    key: "settlement",
+    label: "Settlement / Kebele",
+    required: false,
+    type: "text",
+    aliases: ["settlement", "settlement_name", "kebele", "kebele_name", "ganda", "village", "site"],
+    sampleValue: "",
+    description: "Optional settlement or kebele name"
+  },
+  {
+    key: "campaignYear",
+    label: "Campaign Year",
+    required: false,
+    type: "int",
+    aliases: ["campaign_year", "year", "camp_year"],
+    sampleValue: 2026,
+    description: "Optional campaign year check (must match selected year if present)"
+  },
+  {
+    key: "campaignRound",
+    label: "Campaign Round",
+    required: false,
+    type: "text",
+    aliases: ["campaign_round", "round", "round_number", "round_label"],
+    sampleValue: "Round 1",
+    description: "Optional campaign round check (must match selected round if present)"
+  },
+  {
+    key: "campaignDay",
+    label: "Campaign Day",
+    required: false,
+    type: "day",
+    aliases: ["campaign_day", "day", "day_number", "day_label", "reporting_day"],
+    sampleValue: "Day 1",
+    description: "Day number or label (auto-detected from Day1..Day6 sheet name if omitted)"
+  },
+  {
+    key: "reportingDate",
+    label: "Reporting Date",
+    required: false,
+    type: "date",
+    aliases: ["reporting_date", "report_date", "date", "campaign_date", "entry_date"],
+    sampleValue: "2026-03-01",
+    description: "Campaign reporting date (YYYY-MM-DD or Excel date)"
+  }
+];
+var VACCINATION_COHORT_FIELDS = [
+  {
+    key: "plannedTarget",
+    label: "Planned Target (0-59m)",
+    required: false,
+    type: "int",
+    aliases: ["planned_target", "total_planned_target", "target", "target_population", "target_0_59m", "planned_pop"],
+    positionalFallback: "column_F",
+    sampleValue: 18500,
+    description: "Woreda planned target population"
+  },
+  {
+    key: "age0_11VaccBefore",
+    label: "0-11m Vaccinated Before",
+    required: false,
+    type: "int",
+    aliases: ["0_11m_vacc_before", "0_11_vaccinated_before", "age_0_11m_vaccinated_before", "0_11m_prev_vacc", "0_11m_vacc"],
+    positionalFallback: "column_H",
+    sampleValue: 420,
+    description: "Children 0\u201311 months previously vaccinated"
+  },
+  {
+    key: "age0_11NotVaccBefore",
+    label: "0-11m Not Vaccinated Before",
+    required: false,
+    type: "int",
+    aliases: ["0_11m_not_vacc_before", "0_11_not_vaccinated_before", "age_0_11m_not_vaccinated_before", "0_11m_unvacc", "0_11m_zero_dose"],
+    positionalFallback: "column_I",
+    sampleValue: 65,
+    description: "Children 0\u201311 months not previously vaccinated"
+  },
+  {
+    key: "age12_59VaccBefore",
+    label: "12-59m Vaccinated Before",
+    required: false,
+    type: "int",
+    aliases: ["12_59m_vacc_before", "12_59_vaccinated_before", "age_12_59m_vaccinated_before", "12_59m_prev_vacc", "12_59m_vacc"],
+    positionalFallback: "column_J",
+    sampleValue: 2650,
+    description: "Children 12\u201359 months previously vaccinated"
+  },
+  {
+    key: "age12_59NotVaccBefore",
+    label: "12-59m Not Vaccinated Before",
+    required: false,
+    type: "int",
+    aliases: ["12_59m_not_vacc_before", "12_59_not_vaccinated_before", "age_12_59m_not_vaccinated_before", "12_59m_unvacc"],
+    positionalFallback: "column_K",
+    sampleValue: 110,
+    description: "Children 12\u201359 months not previously vaccinated"
+  },
+  {
+    key: "age60_120VaccBefore",
+    label: "60-120m Vaccinated Before",
+    required: false,
+    type: "int",
+    aliases: ["60_120m_vacc_before", "60_120_vaccinated_before", "age_60_120m_vaccinated_before", "60_120m_vacc"],
+    positionalFallback: "column_L",
+    sampleValue: 310,
+    description: "Children 60\u2013120 months previously vaccinated"
+  },
+  {
+    key: "age60_120NotVaccBefore",
+    label: "60-120m Not Vaccinated Before",
+    required: false,
+    type: "int",
+    aliases: ["60_120m_not_vacc_before", "60_120_not_vaccinated_before", "age_60_120m_not_vaccinated_before", "60_120m_unvacc"],
+    positionalFallback: "column_M",
+    sampleValue: 25,
+    description: "Children 60\u2013120 months not previously vaccinated"
+  }
+];
+var DATASET_DEFINITIONS = {
+  COMBINED_DAILY_WORKBOOK: {
+    id: "COMBINED_DAILY_WORKBOOK",
+    title: "Combined Daily Campaign Workbook (Round 1 / Full SIA)",
+    subtitle: "Multi-worksheet daily operational dataset (Targets, 0-120m Vaccination, nOPV2/bOPV Stock, AFP/AEFI, SocMob, Zero-Dose & Teams)",
+    targetTables: [
+      "campaign_targets",
+      "daily_reports",
+      "vaccination_records",
+      "vaccine_inventory",
+      "surveillance_alerts",
+      "social_mobilization_records",
+      "zero_dose_records",
+      "under_vaccinated_records",
+      "vaccination_teams"
+    ],
+    supportsMultiDaySheets: true,
+    fields: [
+      ...CORE_GEO_FIELDS,
+      ...VACCINATION_COHORT_FIELDS,
+      { key: "nopv2Rec", label: "nOPV2 Vials Received", type: "int", aliases: ["nopv2_received", "nopv2_rec", "nopv2_vials_received"], positionalFallback: "column_Q", sampleValue: 90, description: "nOPV2 vials received" },
+      { key: "nopv2Used", label: "nOPV2 Vials Used", type: "int", aliases: ["nopv2_used", "nopv2_vials_used"], positionalFallback: "column_R", sampleValue: 70, description: "nOPV2 vials fully used" },
+      { key: "nopv2Part", label: "nOPV2 Partially Used", type: "int", aliases: ["nopv2_part", "nopv2_partially_used"], positionalFallback: "column_S", sampleValue: 2, description: "nOPV2 partially used vials" },
+      { key: "nopv2RetGood", label: "nOPV2 Returned Good", type: "int", aliases: ["nopv2_returned_good", "nopv2_ret_good", "nopv2_vials_returned_unused_good"], positionalFallback: "column_T", sampleValue: 15, description: "nOPV2 unused vials returned in good condition" },
+      { key: "nopv2Broken", label: "nOPV2 Broken", type: "int", aliases: ["nopv2_broken", "nopv2_vials_broken"], positionalFallback: "column_U", sampleValue: 0, description: "nOPV2 broken vials" },
+      { key: "nopv2BadVvm", label: "nOPV2 Bad VVM", type: "int", aliases: ["nopv2_bad_vvm", "nopv2_vvm", "nopv2_vials_returned_bad_vvm"], positionalFallback: "column_V", sampleValue: 0, description: "nOPV2 vials with bad VVM" },
+      { key: "nopv2Lost", label: "nOPV2 Lost", type: "int", aliases: ["nopv2_lost", "nopv2_vials_lost"], positionalFallback: "column_W", sampleValue: 0, description: "nOPV2 lost vials" },
+      { key: "bopvRec", label: "bOPV Vials Received", type: "int", aliases: ["bopv_received", "bopv_rec", "bopv_vials_received"], positionalFallback: "column_Y", sampleValue: 180, description: "bOPV vials received" },
+      { key: "bopvUsed", label: "bOPV Vials Used", type: "int", aliases: ["bopv_used", "bopv_vials_used"], positionalFallback: "column_Z", sampleValue: 160, description: "bOPV vials fully used" },
+      { key: "bopvPart", label: "bOPV Partially Used", type: "int", aliases: ["bopv_part", "bopv_partially_used"], positionalFallback: "column_AA", sampleValue: 4, description: "bOPV partially used vials" },
+      { key: "bopvRetGood", label: "bOPV Returned Good", type: "int", aliases: ["bopv_returned_good", "bopv_ret_good", "bopv_vials_returned_unused_good"], positionalFallback: "column_AB", sampleValue: 16, description: "bOPV unused vials returned in good condition" },
+      { key: "bopvBroken", label: "bOPV Broken", type: "int", aliases: ["bopv_broken", "bopv_vials_broken"], positionalFallback: "column_AC", sampleValue: 0, description: "bOPV broken vials" },
+      { key: "bopvBadVvm", label: "bOPV Bad VVM", type: "int", aliases: ["bopv_bad_vvm", "bopv_vvm", "bopv_vials_returned_bad_vvm"], positionalFallback: "column_AD", sampleValue: 0, description: "bOPV vials with bad VVM" },
+      { key: "bopvLost", label: "bOPV Lost", type: "int", aliases: ["bopv_lost", "bopv_vials_lost"], positionalFallback: "column_AE", sampleValue: 0, description: "bOPV lost vials" },
+      { key: "afpCount", label: "AFP Suspect Cases", type: "int", aliases: ["afp", "afp_cases", "afp_count", "afp_alerts"], positionalFallback: "column_AG", sampleValue: 0, description: "Acute Flaccid Paralysis alerts count" },
+      { key: "aefiCount", label: "AEFI Cases", type: "int", aliases: ["aefi", "aefi_cases", "aefi_count", "aefi_alerts"], positionalFallback: "column_AH", sampleValue: 0, description: "Adverse Events Following Immunization count" },
+      { key: "hhVisited", label: "Households Visited", type: "int", aliases: ["households_visited", "hh_visited", "hh_mobilized"], positionalFallback: "column_AI", sampleValue: 2100, description: "Households visited by mobilizers" },
+      { key: "groupDisc", label: "Caregivers Group Discussions", type: "int", aliases: ["group_discussions", "caregivers_group_discussions", "group_disc"], positionalFallback: "column_AJ", sampleValue: 85, description: "Caregiver group discussions" },
+      { key: "homeIpc", label: "Caregivers Home IPC", type: "int", aliases: ["home_ipc", "caregivers_home_ipc", "ipc"], positionalFallback: "column_AK", sampleValue: 940, description: "Home IPC caregiver sessions" },
+      { key: "zdIdentified", label: "Zero-Dose Identified", type: "int", aliases: ["zero_dose_identified", "zd_identified", "zd_id"], positionalFallback: "column_AL", sampleValue: 18, description: "Zero-dose children identified" },
+      { key: "zdVaccinated", label: "Zero-Dose Vaccinated", type: "int", aliases: ["zero_dose_vaccinated", "zd_vaccinated", "zd_vacc"], positionalFallback: "column_AM", sampleValue: 18, description: "Zero-dose children vaccinated" },
+      { key: "uvIdentified", label: "Under-Vaccinated Identified", type: "int", aliases: ["under_vaccinated_identified", "uv_identified", "uv_id"], positionalFallback: "column_AN", sampleValue: 30, description: "Under-vaccinated children identified" },
+      { key: "uvVaccinated", label: "Under-Vaccinated Vaccinated", type: "int", aliases: ["under_vaccinated_vaccinated", "uv_vaccinated", "uv_vacc"], positionalFallback: "column_AO", sampleValue: 28, description: "Under-vaccinated children vaccinated" },
+      { key: "teamsPlanned", label: "Teams Planned / Deployed", type: "int", aliases: ["teams_planned", "teams_deployed", "planned_teams"], positionalFallback: "column_AP", sampleValue: 24, description: "Vaccination teams deployed" },
+      { key: "teamsReported", label: "Teams Reported", type: "int", aliases: ["teams_reported", "reported_teams"], positionalFallback: "column_AQ", sampleValue: 24, description: "Vaccination teams that submitted reports" },
+      { key: "remarks", label: "Remarks", type: "text", aliases: ["remarks", "notes", "comment", "comments"], positionalFallback: "column_AR", sampleValue: "Round 1 verified field entry", description: "Operational notes/remarks" }
+    ]
+  },
+  VACCINATION_COVERAGE: {
+    id: "VACCINATION_COVERAGE",
+    title: "Administrative Vaccination Coverage & Targets",
+    subtitle: "Planned targets and age-disaggregated doses (0\u201311m, 12\u201359m, 60\u2013120m) per woreda & campaign day",
+    targetTables: ["campaign_targets", "daily_reports", "vaccination_records"],
+    supportsMultiDaySheets: true,
+    fields: [
+      ...CORE_GEO_FIELDS,
+      ...VACCINATION_COHORT_FIELDS,
+      { key: "remarks", label: "Remarks", type: "text", aliases: ["remarks", "notes", "comment"], sampleValue: "Verified tally", description: "Optional administrative remarks" }
+    ]
+  },
+  TEAM_REPORTING: {
+    id: "TEAM_REPORTING",
+    title: "Vaccination Team Deployment & Reporting",
+    subtitle: "Teams deployed, expected to report, and reported per campaign day and woreda",
+    targetTables: ["daily_reports", "vaccination_teams"],
+    supportsMultiDaySheets: true,
+    fields: [
+      ...CORE_GEO_FIELDS,
+      { key: "teamsDeployed", label: "Teams Deployed", required: true, type: "int", aliases: ["teams_deployed", "teams_planned", "deployed_teams"], sampleValue: 28, description: "Number of deployed vaccination teams" },
+      { key: "teamsExpected", label: "Teams Expected to Report", type: "int", aliases: ["teams_expected_to_report", "teams_expected", "expected_teams"], sampleValue: 28, description: "Teams expected to report (defaults to deployed)" },
+      { key: "teamsReported", label: "Teams Reported", required: true, type: "int", aliases: ["teams_reported", "reported_teams", "teams_submitted"], sampleValue: 27, description: "Teams that reported on time" },
+      { key: "geoNote", label: "Geographical Assignment Note", type: "text", aliases: ["geographical_assignment_note", "assignment_note", "geo_note"], sampleValue: "Kebeles 01-09 covered", description: "Optional team deployment area note" },
+      { key: "performanceNotes", label: "Performance Notes", type: "text", aliases: ["performance_notes", "notes", "remarks"], sampleValue: "1 mobile team delayed due to rain", description: "Optional performance notes" }
+    ]
+  },
+  VACCINE_UTILIZATION: {
+    id: "VACCINE_UTILIZATION",
+    title: "Vaccine Utilization & Cold-Chain Stock",
+    subtitle: "Vaccine stock balances, vials used, wastage, VVM status, and batch ledger entries (nOPV2 / bOPV / IPV)",
+    targetTables: ["daily_reports", "vaccine_inventory", "vaccine_transactions"],
+    supportsMultiDaySheets: true,
+    fields: [
+      ...CORE_GEO_FIELDS,
+      { key: "vaccineType", label: "Vaccine Type", required: true, type: "enum", aliases: ["vaccine_type", "vaccine", "antigen", "product"], sampleValue: "nOPV2", description: "nOPV2, bOPV, IPV, or OTHER" },
+      { key: "vialsOpening", label: "Vials Opening Balance", type: "int", aliases: ["vials_opening", "opening_vials", "opening_balance"], sampleValue: 10, description: "Opening balance vials" },
+      { key: "vialsReceived", label: "Vials Received", type: "int", aliases: ["vials_received", "received_vials", "vials_rec"], sampleValue: 80, description: "Received vials" },
+      { key: "vialsDistributed", label: "Vials Distributed", type: "int", aliases: ["vials_distributed", "distributed_vials"], sampleValue: 0, description: "Distributed vials" },
+      { key: "vialsUsed", label: "Vials Used", required: true, type: "int", aliases: ["vials_used", "used_vials"], sampleValue: 65, description: "Vials fully used" },
+      { key: "vialsPartiallyUsed", label: "Vials Partially Used", type: "int", aliases: ["vials_partially_used", "partially_used_vials", "partial_vials"], sampleValue: 3, description: "Vials partially used" },
+      { key: "vialsReturnedGood", label: "Vials Returned (Unused Good)", type: "int", aliases: ["vials_returned_unused_good", "vials_returned_good", "returned_good"], sampleValue: 20, description: "Unused vials returned in good condition" },
+      { key: "vialsBroken", label: "Vials Broken", type: "int", aliases: ["vials_broken", "broken_vials"], sampleValue: 1, description: "Broken vials" },
+      { key: "vialsBadVvm", label: "Vials Bad VVM", type: "int", aliases: ["vials_returned_bad_vvm", "vials_bad_vvm", "bad_vvm"], sampleValue: 0, description: "Vials returned with bad VVM" },
+      { key: "vialsLost", label: "Vials Lost", type: "int", aliases: ["vials_lost", "lost_vials"], sampleValue: 0, description: "Lost or unaccounted vials" },
+      { key: "batchNumber", label: "Batch Number", type: "text", aliases: ["batch_number", "lot_number", "batch"], sampleValue: "NOPV-2026-A1", description: "Optional vaccine lot/batch number" },
+      { key: "expiryDate", label: "Expiry Date", type: "date", aliases: ["expiry_date", "exp_date"], sampleValue: "2027-06-30", description: "Optional batch expiry date" },
+      { key: "vvmStage", label: "VVM Stage (1-4)", type: "int", aliases: ["vvm_stage", "vvm"], sampleValue: 1, description: "Optional VVM stage 1 to 4" },
+      { key: "referenceNote", label: "Reference Note", type: "text", aliases: ["reference_note", "remarks", "notes"], sampleValue: "Cold chain verified", description: "Optional vaccine ledger note" }
+    ]
+  },
+  SURVEILLANCE_SECURITY: {
+    id: "SURVEILLANCE_SECURITY",
+    title: "Surveillance (AFP/AEFI) & Security-Affected Areas",
+    subtitle: "Security-affected settlement accessibility, unreached populations, and AFP/AEFI surveillance alerts",
+    targetTables: ["security_affected_areas", "daily_reports", "surveillance_alerts"],
+    supportsMultiDaySheets: true,
+    fields: [
+      ...CORE_GEO_FIELDS,
+      { key: "accessibilityStatus", label: "Accessibility Status", type: "enum", aliases: ["accessibility_status", "access_status", "security_status"], sampleValue: "PARTIALLY_ACCESSIBLE", description: "ACCESSIBLE, PARTIALLY_ACCESSIBLE, INACCESSIBLE, ACCESS_RESTORED, UNDER_ASSESSMENT" },
+      { key: "unreachedPopulation", label: "Unreached Population", type: "int", aliases: ["unreached_population", "unreached_pop", "unreached_children"], sampleValue: 1200, description: "Estimated unreached population in settlement" },
+      { key: "securityClassification", label: "Security Classification", type: "text", aliases: ["security_classification", "classification", "security_type"], sampleValue: "CONFLICT_AFFECTED", description: "Security classification label" },
+      { key: "afpCount", label: "AFP Cases", type: "int", aliases: ["afp", "afp_cases", "afp_count"], sampleValue: 0, description: "Suspected AFP case alerts" },
+      { key: "aefiCount", label: "AEFI Cases", type: "int", aliases: ["aefi", "aefi_cases", "aefi_count"], sampleValue: 1, description: "AEFI alerts" },
+      { key: "responsibleOfficer", label: "Responsible Officer", type: "text", aliases: ["responsible_officer", "responsible_officer_name", "officer"], sampleValue: "Dr. Dawit Bekele", description: "Designated follow-up officer" },
+      { key: "followUpNotes", label: "Operational / Follow-Up Notes", type: "text", aliases: ["follow_up_notes", "operational_remarks", "remarks", "notes"], sampleValue: "Hit-and-run outreach coordinated", description: "Surveillance/security follow-up details" }
+    ]
+  },
+  ZERO_DOSE_MISSED: {
+    id: "ZERO_DOSE_MISSED",
+    title: "Zero-Dose & Under-Vaccinated Children",
+    subtitle: "Identified, linked, and vaccinated zero-dose and under-vaccinated children tracking",
+    targetTables: ["daily_reports", "zero_dose_records", "under_vaccinated_records"],
+    supportsMultiDaySheets: true,
+    fields: [
+      ...CORE_GEO_FIELDS,
+      { key: "zdIdentified", label: "Zero-Dose Identified", type: "int", aliases: ["zd_identified", "zero_dose_identified"], sampleValue: 22, description: "Zero-dose children identified" },
+      { key: "zdLinked", label: "Zero-Dose Linked", type: "int", aliases: ["zd_linked", "zero_dose_linked"], sampleValue: 20, description: "Zero-dose children linked to RI" },
+      { key: "zdVaccinated", label: "Zero-Dose Vaccinated", type: "int", aliases: ["zd_vaccinated", "zero_dose_vaccinated"], sampleValue: 20, description: "Zero-dose children vaccinated" },
+      { key: "uvIdentified", label: "Under-Vaccinated Identified", type: "int", aliases: ["uv_identified", "under_vaccinated_identified"], sampleValue: 35, description: "Under-vaccinated children identified" },
+      { key: "uvLinked", label: "Under-Vaccinated Linked", type: "int", aliases: ["uv_linked", "under_vaccinated_linked"], sampleValue: 32, description: "Under-vaccinated children linked to RI" },
+      { key: "uvVaccinated", label: "Under-Vaccinated Vaccinated", type: "int", aliases: ["uv_vaccinated", "under_vaccinated_vaccinated"], sampleValue: 32, description: "Under-vaccinated children vaccinated" },
+      { key: "uniqueChildCode", label: "Unique Child Code (Optional)", type: "text", aliases: ["unique_child_code", "child_code"], sampleValue: "", description: "Optional deduplication code" },
+      { key: "followUpNotes", label: "Follow-up Notes", type: "text", aliases: ["follow_up_notes", "notes", "remarks"], sampleValue: "Referred to local health post", description: "Optional follow-up notes" }
+    ]
+  },
+  REGIONAL_ZONAL_WOREDA_SUMMARY: {
+    id: "REGIONAL_ZONAL_WOREDA_SUMMARY",
+    title: "Regional / Zonal / Woreda Targets & Summary",
+    subtitle: "Planned target allocations (0\u201311m, 12\u201359m, 60\u2013120m, total) and woreda/kebele baseline summaries",
+    targetTables: ["campaign_targets"],
+    supportsMultiDaySheets: false,
+    fields: [
+      ...CORE_GEO_FIELDS.filter((f) => f.key !== "campaignDay" && f.key !== "reportingDate"),
+      { key: "plannedTarget", label: "Total Planned Target", required: true, type: "int", aliases: ["planned_target", "total_planned_target", "target", "target_population"], sampleValue: 24500, description: "Total planned target population" },
+      { key: "target0_11m", label: "Target 0-11m", type: "int", aliases: ["target_0_11m", "0_11m_target"], sampleValue: 4900, description: "Target cohort 0\u201311 months" },
+      { key: "target12_59m", label: "Target 12-59m", type: "int", aliases: ["target_12_59m", "12_59m_target"], sampleValue: 19600, description: "Target cohort 12\u201359 months" },
+      { key: "target60_120m", label: "Target 60-120m", type: "int", aliases: ["target_60_120m", "60_120m_target"], sampleValue: 0, description: "Optional target cohort 60\u2013120 months" },
+      { key: "dailyTargetOverride", label: "Daily Target Override", type: "int", aliases: ["daily_target_override", "daily_target"], sampleValue: 6125, description: "Optional fixed daily target override" }
+    ]
+  }
+};
+function colIndexToLetters(idxZeroBased) {
+  let n = idxZeroBased + 1;
+  let s = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    s = String.fromCharCode(65 + rem) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+function excelCellToString(val) {
+  if (val == null) return "";
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? "" : val.toISOString().slice(0, 10);
+  }
+  if (typeof val === "object") {
+    if ("result" in val && val.result !== void 0) {
+      if (val.result instanceof Date) return val.result.toISOString().slice(0, 10);
+      return String(val.result);
+    }
+    if ("formula" in val) return `=${val.formula}`;
+    if ("text" in val && val.text !== void 0) return String(val.text);
+    if ("richText" in val && Array.isArray(val.richText)) {
+      return val.richText.map((r) => String(r.text || "")).join("");
+    }
+  }
+  return String(val);
+}
+function parseCsvMatrix(content) {
+  const clean = content.replace(/^\uFEFF/, "");
+  const rows = [];
+  let currentRow = [];
+  let currentField = "";
+  let inQuotes = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          currentField += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        currentField += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      currentRow.push(currentField);
+      currentField = "";
+    } else if (ch === "\r") {
+      if (clean[i + 1] === "\n") i++;
+      currentRow.push(currentField);
+      rows.push(currentRow);
+      currentRow = [];
+      currentField = "";
+    } else if (ch === "\n") {
+      currentRow.push(currentField);
+      rows.push(currentRow);
+      currentRow = [];
+      currentField = "";
+    } else {
+      currentField += ch;
+    }
+  }
+  if (currentField.length > 0 || currentRow.length > 0) {
+    currentRow.push(currentField);
+    rows.push(currentRow);
+  }
+  return rows;
+}
+var KNOWN_HEADER_HINTS = /* @__PURE__ */ new Set([
+  "region",
+  "zone",
+  "woreda",
+  "district",
+  "settlement",
+  "kebele",
+  "target",
+  "planned_target",
+  "total_planned_target",
+  "day",
+  "campaign_day",
+  "date",
+  "reporting_date",
+  "vaccine_type",
+  "vials_used",
+  "teams_deployed",
+  "teams_reported",
+  "afp",
+  "aefi",
+  "accessibility_status",
+  "unreached_population",
+  "zd_identified",
+  "uv_identified"
+]);
+function detectSheetStructure(sheetName, matrix) {
+  const maxScan = Math.min(matrix.length, 10);
+  const maxCols = Math.min(
+    120,
+    matrix.reduce((mx, row) => Math.max(mx, row.length), 0)
+  );
+  let bestHeaderRow = 1;
+  let bestScore = -1;
+  for (let r = 0; r < maxScan; r++) {
+    const row = matrix[r] || [];
+    let score = 0;
+    let nonEmpty = 0;
+    for (let c = 0; c < maxCols; c++) {
+      const txt = (row[c] || "").trim();
+      if (!txt) continue;
+      nonEmpty++;
+      const tok = normalizeHeaderToken(txt);
+      if (KNOWN_HEADER_HINTS.has(tok) || tok.includes("woreda") || tok.includes("zone") || tok.includes("vacc")) {
+        score += 5;
+      } else if (!/^-?\d+(\.\d+)?$/.test(txt)) {
+        score += 1;
+      }
+    }
+    if (nonEmpty >= 2 && score > bestScore) {
+      bestScore = score;
+      bestHeaderRow = r + 1;
+    }
+  }
+  let isOhbPositionalLayout = false;
+  if (bestHeaderRow >= 3 && matrix.length >= 5) {
+    const joinedR1_4 = matrix.slice(0, 4).map((row) => row.slice(0, 35).join(" ")).join(" ").toLowerCase();
+    const colCHasZone = [0, 1, 2, 3].some((r) => /zone/i.test((matrix[r]?.[2] || "").trim()));
+    const colDHasWoreda = [0, 1, 2, 3].some((r) => /woreda/i.test((matrix[r]?.[3] || "").trim()));
+    if (colCHasZone && colDHasWoreda && (joinedR1_4.includes("nopv2") || joinedR1_4.includes("bopv") || joinedR1_4.includes("0-11"))) {
+      isOhbPositionalLayout = true;
+    }
+  }
+  const dataStartRowNumber = isOhbPositionalLayout ? Math.max(5, bestHeaderRow + 1) : bestHeaderRow + 1;
+  const columns = [];
+  for (let c = 0; c < maxCols; c++) {
+    const colLetter = colIndexToLetters(c);
+    const colKey = `column_${colLetter}`;
+    let label = "";
+    if (isOhbPositionalLayout) {
+      const parts = [0, 1, 2, 3].map((r) => (matrix[r]?.[c] || "").trim()).filter((v, idx, arr) => v !== "" && arr.indexOf(v) === idx);
+      label = parts.join(" / ");
+    } else {
+      label = (matrix[bestHeaderRow - 1]?.[c] || "").trim();
+    }
+    const samples = [];
+    for (let r = dataStartRowNumber - 1; r < matrix.length && samples.length < 3; r++) {
+      const v = (matrix[r]?.[c] || "").trim();
+      if (v) samples.push(v);
+    }
+    if (!label && samples.length === 0) continue;
+    columns.push({
+      colKey,
+      colLetter,
+      label: label || `Column ${colLetter}`,
+      sampleValues: samples
+    });
+  }
+  const rows = [];
+  for (let r = 0; r < matrix.length; r++) {
+    const row = matrix[r] || [];
+    const cells = /* @__PURE__ */ Object.create(null);
+    let hasValue = false;
+    for (let c = 0; c < maxCols; c++) {
+      const val = (row[c] ?? "").trim();
+      if (val !== "") hasValue = true;
+      const colKey = `column_${colIndexToLetters(c)}`;
+      cells[colKey] = val;
+    }
+    if (hasValue) {
+      rows.push({
+        rowNumber: r + 1,
+        worksheet: sheetName,
+        cells
+      });
+    }
+  }
+  const dayMatch = sheetName.match(/(?:day|d)\s*[-_ ]*(\d+)/i);
+  const detectedDayNumber = dayMatch ? Number(dayMatch[1]) : null;
+  const isSummarySheet = /^summary|overview|dashboard|pivot/i.test(sheetName.trim());
+  return {
+    worksheet: sheetName,
+    isSummarySheet,
+    detectedDayNumber,
+    headerRowNumber: bestHeaderRow,
+    dataStartRowNumber,
+    totalRows: rows.length,
+    dataRowCount: rows.filter((r) => r.rowNumber >= dataStartRowNumber).length,
+    isOhbPositionalLayout,
+    columns,
+    rows
+  };
+}
+function validateUploadMagicBytes(buffer, ext) {
+  if (!buffer || buffer.length === 0) {
+    return { ok: false, error: "Uploaded file is empty." };
+  }
+  if (ext === "xlsx") {
+    if (buffer.length < 4 || buffer[0] !== 80 || buffer[1] !== 75) {
+      return { ok: false, error: "File content does not match valid .xlsx OOXML format (missing PK signature)." };
+    }
+    return { ok: true };
+  }
+  if (ext === "xls") {
+    const isOle2 = buffer.length >= 4 && buffer[0] === 208 && buffer[1] === 207 && buffer[2] === 17 && buffer[3] === 224;
+    const headText = buffer.subarray(0, 256).toString("utf8").trimStart();
+    const isXmlSpreadsheet = headText.startsWith("<?xml") || headText.startsWith("<Workbook");
+    if (!isOle2 && !isXmlSpreadsheet) {
+      return { ok: false, error: "File content does not match valid legacy .xls Excel format." };
+    }
+    return { ok: true };
+  }
+  if (ext === "csv") {
+    const sample = buffer.subarray(0, Math.min(buffer.length, 4096));
+    if (sample.includes(0)) {
+      return { ok: false, error: "Uploaded CSV contains binary null bytes and cannot be parsed safely." };
+    }
+    return { ok: true };
+  }
+  return { ok: false, error: "Unsupported file format. Only .xlsx, .xls, and .csv files are accepted." };
+}
+async function parseUploadedSpreadsheet(buffer, ext) {
+  const sheets = [];
+  const MAX_ROWS_PER_SHEET = 25e3;
+  if (ext === "csv") {
+    const matrix = parseCsvMatrix(buffer.toString("utf8")).slice(0, MAX_ROWS_PER_SHEET);
+    sheets.push(detectSheetStructure("CSV_Data", matrix));
+  } else if (ext === "xlsx") {
+    const wb = new ExcelJS3.Workbook();
+    await wb.xlsx.load(buffer);
+    wb.eachSheet((ws) => {
+      const matrix = [];
+      const rowLimit = Math.min(ws.rowCount || 0, MAX_ROWS_PER_SHEET);
+      const colLimit = Math.min(ws.columnCount || 65, 120);
+      for (let r = 1; r <= rowLimit; r++) {
+        const rowObj = ws.getRow(r);
+        const arr = [];
+        let hasData = false;
+        for (let c = 1; c <= colLimit; c++) {
+          const text = excelCellToString(rowObj.getCell(c).value).trim();
+          if (text) hasData = true;
+          arr.push(text);
+        }
+        matrix.push(hasData ? arr : []);
+      }
+      sheets.push(detectSheetStructure(ws.name, matrix));
+    });
+  } else if (ext === "xls") {
+    const wb = XLSX.read(buffer, {
+      type: "buffer",
+      cellDates: true,
+      cellFormula: false,
+      cellHTML: false,
+      cellStyles: false,
+      WTF: false,
+      sheetRows: MAX_ROWS_PER_SHEET
+    });
+    for (const sheetName of wb.SheetNames) {
+      const cleanSheetName = safeKey(sheetName) || "Sheet1";
+      const ws = wb.Sheets[sheetName];
+      if (!ws) continue;
+      const aoa = XLSX.utils.sheet_to_json(ws, {
+        header: 1,
+        raw: false,
+        defval: "",
+        blankrows: true
+      });
+      const matrix = aoa.slice(0, MAX_ROWS_PER_SHEET).map((rawRow) => {
+        if (!Array.isArray(rawRow)) return [];
+        return rawRow.slice(0, 120).map((cell) => {
+          if (cell instanceof Date) {
+            return Number.isNaN(cell.getTime()) ? "" : cell.toISOString().slice(0, 10);
+          }
+          return cell == null ? "" : String(cell).trim();
+        });
+      });
+      sheets.push(detectSheetStructure(cleanSheetName, matrix));
+    }
+  }
+  const allColsMap = /* @__PURE__ */ new Map();
+  let totalRows = 0;
+  for (const s of sheets) {
+    totalRows += s.dataRowCount;
+    for (const c of s.columns) {
+      if (!allColsMap.has(c.colKey)) {
+        allColsMap.set(c.colKey, c);
+      }
+    }
+  }
+  return {
+    fileExt: ext,
+    sheets,
+    allColumns: Array.from(allColsMap.values()),
+    totalRows
+  };
+}
+function autoMapColumns(datasetType, columns, isOhbPositionalLayout) {
+  const def = DATASET_DEFINITIONS[datasetType];
+  const mapping = {};
+  const matchedHeaders = {};
+  const usedCols = /* @__PURE__ */ new Set();
+  for (const field of def.fields) {
+    const candidateTokens = /* @__PURE__ */ new Set([
+      normalizeHeaderToken(field.key),
+      normalizeHeaderToken(field.label),
+      ...field.aliases.map(normalizeHeaderToken)
+    ]);
+    let bestCol;
+    for (const col of columns) {
+      if (usedCols.has(col.colKey)) continue;
+      const normLabel = normalizeHeaderToken(col.label);
+      if (!normLabel) continue;
+      if (candidateTokens.has(normLabel)) {
+        bestCol = col;
+        break;
+      }
+    }
+    if (!bestCol) {
+      for (const col of columns) {
+        if (usedCols.has(col.colKey)) continue;
+        const normLabel = normalizeHeaderToken(col.label);
+        if (!normLabel) continue;
+        for (const alias of field.aliases) {
+          const normAlias = normalizeHeaderToken(alias);
+          if (normAlias.length >= 4 && normLabel.includes(normAlias)) {
+            bestCol = col;
+            break;
+          }
+        }
+        if (bestCol) break;
+      }
+    }
+    if (bestCol) {
+      mapping[field.key] = bestCol.colKey;
+      matchedHeaders[field.key] = bestCol.label;
+      usedCols.add(bestCol.colKey);
+    }
+  }
+  if (isOhbPositionalLayout || datasetType === "COMBINED_DAILY_WORKBOOK") {
+    const colSet = new Set(columns.map((c) => c.colKey));
+    for (const field of def.fields) {
+      if (mapping[field.key]) continue;
+      if (field.positionalFallback && colSet.has(field.positionalFallback) && !usedCols.has(field.positionalFallback)) {
+        const colInfo = columns.find((c) => c.colKey === field.positionalFallback);
+        if (colInfo) {
+          mapping[field.key] = colInfo.colKey;
+          matchedHeaders[field.key] = `${colInfo.label} (OHB Layout)`;
+          usedCols.add(colInfo.colKey);
+        }
+      }
+    }
+  }
+  const unrecognizedColumns = columns.filter((c) => !usedCols.has(c.colKey)).map((c) => ({ colKey: c.colKey, label: c.label, sampleValues: c.sampleValues }));
+  const missingRequiredFields = def.fields.filter((f) => f.required && !mapping[f.key]).map((f) => f.label);
+  return { mapping, matchedHeaders, unrecognizedColumns, missingRequiredFields };
+}
+function detectBestDatasetType(columns, isOhbPositionalLayout) {
+  if (isOhbPositionalLayout && columns.length >= 25) return "COMBINED_DAILY_WORKBOOK";
+  const labels = columns.map((c) => normalizeHeaderToken(c.label)).join(" ");
+  if (labels.includes("nopv2") && labels.includes("bopv")) return "COMBINED_DAILY_WORKBOOK";
+  if (labels.includes("vaccine_type") && (labels.includes("vials_used") || labels.includes("vials_received"))) {
+    return "VACCINE_UTILIZATION";
+  }
+  if (labels.includes("accessibility_status") || labels.includes("unreached_population")) {
+    return "SURVEILLANCE_SECURITY";
+  }
+  if (labels.includes("zd_identified") || labels.includes("zero_dose_identified") || labels.includes("uv_identified")) {
+    return "ZERO_DOSE_MISSED";
+  }
+  if (labels.includes("teams_deployed") || labels.includes("teams_reported")) {
+    return "TEAM_REPORTING";
+  }
+  if (labels.includes("target_0_11m") || labels.includes("daily_target_override")) {
+    return "REGIONAL_ZONAL_WOREDA_SUMMARY";
+  }
+  return "VACCINATION_COVERAGE";
+}
+
+// server/services/excelSyncService.ts
+import fs8 from "node:fs";
+import path8 from "node:path";
+import ExcelJS4 from "exceljs";
+var EXCEL_SYNC_UPLOAD_DIR = path8.resolve(process.cwd(), process.env.UPLOAD_DIR || "./uploads", "excel_sync");
+function ensureSyncUploadDir() {
+  fs8.mkdirSync(EXCEL_SYNC_UPLOAD_DIR, { recursive: true });
+  return EXCEL_SYNC_UPLOAD_DIR;
+}
+function resolveSafeSyncFilePath(storedPath) {
+  const root = ensureSyncUploadDir();
+  const resolved = path8.resolve(root, path8.basename(storedPath));
+  if (!resolved.startsWith(root + path8.sep)) {
+    throw new Error("Unsafe file path rejected.");
+  }
+  return resolved;
+}
+function sanitizeUploadFilename(originalName) {
+  const base = path8.basename(originalName || "upload.xlsx");
+  return base.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 140) || "upload.xlsx";
+}
+async function loadGeoCache(db) {
+  const regions = await db.query(`SELECT id, name FROM regions WHERE is_active = 1`);
+  const woredas = await db.query(
+    `SELECT w.id, w.name, z.id AS zone_id, z.name AS zone_name, r.id AS region_id, r.name AS region_name
+     FROM woredas w
+     JOIN zones z ON z.id = w.zone_id
+     JOIN regions r ON r.id = z.region_id
+     WHERE w.is_active = 1`
+  );
+  const settlements = await db.query(
+    `SELECT id, woreda_id, name FROM settlements WHERE is_active = 1`
+  );
+  const regionNames = new Set(regions.map((r) => normalizeGeoKey(r.name)));
+  const woredaByKey = /* @__PURE__ */ new Map();
+  const woredaByNameOnly = /* @__PURE__ */ new Map();
+  for (const w of woredas) {
+    const item = {
+      id: Number(w.id),
+      name: w.name,
+      zoneId: Number(w.zone_id),
+      zoneName: w.zone_name,
+      regionId: Number(w.region_id),
+      regionName: w.region_name
+    };
+    woredaByKey.set(`${normalizeGeoKey(w.zone_name)}::${normalizeGeoKey(w.name)}`, item);
+    const wOnly = normalizeGeoKey(w.name);
+    const list = woredaByNameOnly.get(wOnly) || [];
+    list.push(item);
+    woredaByNameOnly.set(wOnly, list);
+  }
+  const settlementByKey = /* @__PURE__ */ new Map();
+  for (const s of settlements) {
+    settlementByKey.set(`${Number(s.woreda_id)}::${normalizeGeoKey(s.name)}`, {
+      id: Number(s.id),
+      name: s.name,
+      woredaId: Number(s.woreda_id)
+    });
+  }
+  return { regionNames, woredaByKey, woredaByNameOnly, settlementByKey };
+}
+function parseNonNegInt(raw) {
+  const s = (raw ?? "").trim();
+  if (s === "") return { valid: true, provided: false, value: 0 };
+  if (s.startsWith("=")) {
+    return { valid: false, provided: true, value: 0, error: `Unresolved formula "${s}"` };
+  }
+  if (/#REF!|#DIV\/0!|#VALUE!|#N\/A|#NAME\?/i.test(s)) {
+    return { valid: false, provided: true, value: 0, error: `Spreadsheet error token "${s}"` };
+  }
+  const num = Number(s.replace(/,/g, ""));
+  if (!Number.isFinite(num)) {
+    return { valid: false, provided: true, value: 0, error: `Non-numeric value "${s}"` };
+  }
+  if (num < 0) {
+    return { valid: false, provided: true, value: 0, error: `Negative value (${s}) is not allowed` };
+  }
+  return { valid: true, provided: true, value: Math.round(num) };
+}
+function parseFlexibleDate(raw) {
+  const s = (raw ?? "").trim();
+  if (!s) return { valid: true, provided: false, isoDate: null };
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const d = /* @__PURE__ */ new Date(`${s}T00:00:00Z`);
+    return !Number.isNaN(d.getTime()) ? { valid: true, provided: true, isoDate: s } : { valid: false, provided: true, isoDate: null };
+  }
+  const dmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (dmy) {
+    const dd = dmy[1].padStart(2, "0");
+    const mm = dmy[2].padStart(2, "0");
+    const yyyy = dmy[3];
+    const iso = `${yyyy}-${mm}-${dd}`;
+    const d = /* @__PURE__ */ new Date(`${iso}T00:00:00Z`);
+    return !Number.isNaN(d.getTime()) && Number(mm) <= 12 && Number(dd) <= 31 ? { valid: true, provided: true, isoDate: iso } : { valid: false, provided: true, isoDate: null };
+  }
+  if (/^\d{5}$/.test(s)) {
+    const serial = Number(s);
+    if (serial > 3e4 && serial < 65e3) {
+      const utc = new Date(Date.UTC(1899, 11, 30) + serial * 864e5);
+      return { valid: true, provided: true, isoDate: utc.toISOString().slice(0, 10) };
+    }
+  }
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    return { valid: true, provided: true, isoDate: parsed.toISOString().slice(0, 10) };
+  }
+  return { valid: false, provided: true, isoDate: null };
+}
+function parseDayNumber(rawDay, sheetDayNumber) {
+  const s = (rawDay ?? "").trim();
+  if (s) {
+    const m = s.match(/(\d+)/);
+    if (m) return Number(m[1]);
+  }
+  return sheetDayNumber;
+}
+function normalizeVaccineType(raw) {
+  const s = (raw ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (!s) return null;
+  if (s === "nopv2" || s === "nopv") return "nOPV2";
+  if (s === "bopv") return "bOPV";
+  if (s === "ipv") return "IPV";
+  if (s === "other") return "OTHER";
+  return null;
+}
+function normalizeAccessibilityStatus(raw) {
+  const s = (raw ?? "").trim().toUpperCase().replace(/[\s-]+/g, "_");
+  if (!s) return null;
+  if (["ACCESSIBLE", "PARTIALLY_ACCESSIBLE", "INACCESSIBLE", "ACCESS_RESTORED", "UNDER_ASSESSMENT"].includes(s)) {
+    return s;
+  }
+  if (s.includes("PARTIAL")) return "PARTIALLY_ACCESSIBLE";
+  if (s.includes("INACCESS")) return "INACCESSIBLE";
+  if (s.includes("RESTORED")) return "ACCESS_RESTORED";
+  if (s.includes("ACCESS")) return "ACCESSIBLE";
+  if (s.includes("ASSESS")) return "UNDER_ASSESSMENT";
+  return null;
+}
+async function generateOfficialTemplateWorkbook(db, datasetType) {
+  const def = DATASET_DEFINITIONS[datasetType];
+  if (!def) throw new Error("Unsupported dataset type.");
+  const sampleWoreda = await db.queryOne(
+    `SELECT z.name AS zone_name, w.name AS woreda_name
+     FROM woredas w JOIN zones z ON z.id = w.zone_id
+     WHERE w.is_active = 1
+     ORDER BY w.id LIMIT 1`
+  );
+  const wb = new ExcelJS4.Workbook();
+  wb.creator = "OHB-PCMS";
+  wb.created = /* @__PURE__ */ new Date();
+  const sheetName = def.supportsMultiDaySheets ? "Day1" : "Campaign_Data";
+  const ws = wb.addWorksheet(sheetName);
+  const headers = def.fields.map((f) => f.label);
+  const headerRow = ws.addRow(headers);
+  headerRow.eachCell((cell) => {
+    cell.font = { name: "Arial", bold: true, color: { argb: "FFFFFFFF" }, size: 10 };
+    cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF485EA9" } };
+    cell.alignment = { vertical: "middle", horizontal: "center", wrapText: true };
+  });
+  headerRow.height = 28;
+  const sampleRowValues = def.fields.map((f) => {
+    if (f.key === "zone" && sampleWoreda?.zone_name) return sampleWoreda.zone_name;
+    if (f.key === "woreda" && sampleWoreda?.woreda_name) return sampleWoreda.woreda_name;
+    return f.sampleValue;
+  });
+  ws.addRow(sampleRowValues);
+  def.fields.forEach((f, idx) => {
+    const col = ws.getColumn(idx + 1);
+    col.width = Math.max(18, Math.min(34, f.label.length + 6));
+  });
+  ws.views = [{ state: "frozen", ySplit: 1 }];
+  const dictSheet = wb.addWorksheet("Field_Guide");
+  const dHdr = dictSheet.addRow(["Column Header", "Required", "Data Type", "Description", "Accepted Synonyms / Notes"]);
+  dHdr.eachCell((cell) => {
+    cell.font = { name: "Arial", bold: true, color: { argb: "FFFFFFFF" }, size: 10 };
+    cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF3A99CF" } };
+  });
+  for (const f of def.fields) {
+    dictSheet.addRow([
+      f.label,
+      f.required ? "YES" : "NO",
+      f.type.toUpperCase(),
+      f.description,
+      f.aliases.join(", ")
+    ]);
+  }
+  dictSheet.getColumn(1).width = 28;
+  dictSheet.getColumn(2).width = 12;
+  dictSheet.getColumn(3).width = 14;
+  dictSheet.getColumn(4).width = 48;
+  dictSheet.getColumn(5).width = 48;
+  const arr = await wb.xlsx.writeBuffer();
+  return Buffer.from(arr);
+}
+async function createInitialSyncJob(db, params) {
+  const campaign = await db.queryOne(`SELECT id, campaign_year, round_number, round_label, name FROM campaigns WHERE id = $1`, [params.campaignId]);
+  if (!campaign) {
+    throw new Error("Target campaign year/round not found.");
+  }
+  const parsed = await parseUploadedSpreadsheet(params.fileBuffer, params.fileExt);
+  if (parsed.sheets.length === 0) {
+    throw new Error("Uploaded file contains no readable worksheets.");
+  }
+  const uploadDir2 = ensureSyncUploadDir();
+  const safeBase = sanitizeUploadFilename(params.fileName);
+  const storedFileName = `${Date.now()}_${params.checksum.slice(0, 10)}_${safeBase}`;
+  const storedPath = path8.join(uploadDir2, storedFileName);
+  if (!storedPath.startsWith(uploadDir2 + path8.sep)) {
+    throw new Error("Unsafe upload storage path rejected.");
+  }
+  fs8.writeFileSync(storedPath, params.fileBuffer);
+  const primaryDataSheet = parsed.sheets.find((s) => !s.isSummarySheet) || parsed.sheets[0];
+  const detectedDatasetType = params.datasetType && DATASET_DEFINITIONS[params.datasetType] ? params.datasetType : detectBestDatasetType(parsed.allColumns, primaryDataSheet.isOhbPositionalLayout);
+  const auto = autoMapColumns(detectedDatasetType, parsed.allColumns, primaryDataSheet.isOhbPositionalLayout);
+  const defaultSheets = parsed.sheets.filter((s) => !s.isSummarySheet).map((s) => s.worksheet);
+  const jobId = await db.insertReturningId(
+    `INSERT INTO excel_sync_jobs (
+      campaign_id, campaign_year, round_number, dataset_type,
+      file_name, file_ext, file_size_bytes, file_checksum_sha256, stored_file_path,
+      sync_status, selected_worksheets_json, mapping_json, total_rows, uploaded_by
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'PENDING_VALIDATION',$10,$11,$12,$13)`,
+    [
+      campaign.id,
+      campaign.campaign_year,
+      campaign.round_number,
+      detectedDatasetType,
+      params.fileName,
+      params.fileExt,
+      params.fileBuffer.length,
+      params.checksum,
+      storedFileName,
+      JSON.stringify(defaultSheets),
+      JSON.stringify(auto.mapping),
+      parsed.totalRows,
+      params.userId
+    ]
+  );
+  return {
+    jobId,
+    campaign,
+    detectedDatasetType,
+    parsed,
+    suggestedMapping: auto.mapping,
+    matchedHeaders: auto.matchedHeaders,
+    unrecognizedColumns: auto.unrecognizedColumns,
+    missingRequiredFields: auto.missingRequiredFields
+  };
+}
+async function validateSyncJob(db, opts) {
+  const job = await db.queryOne(`SELECT * FROM excel_sync_jobs WHERE id = $1`, [opts.jobId]);
+  if (!job) throw new Error("Excel sync job not found.");
+  const targetCampaignId = opts.campaignId || Number(job.campaign_id);
+  const campaign = await db.queryOne(
+    `SELECT id, name, campaign_year, round_number, round_label, total_days FROM campaigns WHERE id = $1`,
+    [targetCampaignId]
+  );
+  if (!campaign) throw new Error("Target campaign not found.");
+  const datasetType = opts.datasetType && DATASET_DEFINITIONS[opts.datasetType] ? opts.datasetType : String(job.dataset_type);
+  const def = DATASET_DEFINITIONS[datasetType];
+  const conflictMode = ["INSERT_NEW", "UPDATE_EXISTING", "UPSERT"].includes(String(opts.conflictMode)) ? opts.conflictMode : String(job.conflict_mode || "UPSERT");
+  const targetReportStatus = ["DRAFT", "SUBMITTED", "APPROVED"].includes(String(opts.targetReportStatus)) ? opts.targetReportStatus : String(job.target_report_status || "APPROVED");
+  const fullPath = resolveSafeSyncFilePath(String(job.stored_file_path));
+  if (!fs8.existsSync(fullPath)) {
+    throw new Error("Stored source Excel file is missing from server storage.");
+  }
+  const fileBuf = fs8.readFileSync(fullPath);
+  const parsed = await parseUploadedSpreadsheet(fileBuf, String(job.file_ext));
+  const selectedWorksheets = Array.isArray(opts.selectedWorksheets) && opts.selectedWorksheets.length > 0 ? opts.selectedWorksheets.map(String) : JSON.parse(String(job.selected_worksheets_json || "[]"));
+  const wsSet = new Set(
+    selectedWorksheets.length > 0 ? selectedWorksheets : parsed.sheets.filter((s) => !s.isSummarySheet).map((s) => s.worksheet)
+  );
+  const primarySheet = parsed.sheets.find((s) => wsSet.has(s.worksheet)) || parsed.sheets[0];
+  const auto = autoMapColumns(datasetType, parsed.allColumns, primarySheet?.isOhbPositionalLayout || false);
+  const incomingMapping = {};
+  const rawMapping = opts.mapping && typeof opts.mapping === "object" ? opts.mapping : JSON.parse(String(job.mapping_json || "{}"));
+  for (const field of def.fields) {
+    const k = safeKey(rawMapping[field.key] ?? auto.mapping[field.key] ?? "");
+    if (k) incomingMapping[field.key] = k;
+  }
+  const mappedColKeys = new Set(Object.values(incomingMapping));
+  const unrecognizedColumns = parsed.allColumns.filter((c) => !mappedColKeys.has(c.colKey)).map((c) => ({ colKey: c.colKey, label: c.label, sampleValues: c.sampleValues }));
+  const missingRequiredFields = def.fields.filter((f) => f.required && !incomingMapping[f.key]).map((f) => f.label);
+  const geoCache = await loadGeoCache(db);
+  const days = await db.query(
+    `SELECT id, day_number, day_label, campaign_date FROM campaign_days WHERE campaign_id = $1 ORDER BY day_number`,
+    [campaign.id]
+  );
+  const dayByNumber = new Map(days.map((d) => [Number(d.day_number), d]));
+  const dayByDate = new Map(days.map((d) => [String(d.campaign_date), d]));
+  const existingDailyMap = /* @__PURE__ */ new Map();
+  const existingDailyRows = await db.query(`SELECT id, campaign_day_id, woreda_id, settlement_id, is_locked FROM daily_reports WHERE campaign_id = $1`, [campaign.id]);
+  for (const dr of existingDailyRows) {
+    existingDailyMap.set(`${dr.campaign_day_id}::${dr.woreda_id}::${dr.settlement_id ?? "NULL"}`, {
+      id: Number(dr.id),
+      is_locked: Number(dr.is_locked)
+    });
+  }
+  const existingTargetsSet = /* @__PURE__ */ new Set();
+  const targetRows = await db.query(
+    `SELECT woreda_id, settlement_id FROM campaign_targets WHERE campaign_id = $1`,
+    [campaign.id]
+  );
+  for (const t of targetRows) {
+    existingTargetsSet.add(`${t.woreda_id}::${t.settlement_id ?? "NULL"}`);
+  }
+  const existingSecuritySet = /* @__PURE__ */ new Set();
+  const secRows = await db.query(
+    `SELECT woreda_id, settlement_id FROM security_affected_areas WHERE campaign_id = $1`,
+    [campaign.id]
+  );
+  for (const s of secRows) {
+    existingSecuritySet.add(`${s.woreda_id}::${s.settlement_id}`);
+  }
+  const existingVaccineSet = /* @__PURE__ */ new Set();
+  const vacRows = await db.query(
+    `SELECT vi.daily_report_id, vi.vaccine_type
+     FROM vaccine_inventory vi
+     JOIN daily_reports dr ON dr.id = vi.daily_report_id
+     WHERE dr.campaign_id = $1`,
+    [campaign.id]
+  );
+  for (const v of vacRows) {
+    existingVaccineSet.add(`${v.daily_report_id}::${v.vaccine_type}`);
+  }
+  const errors = [];
+  const failedRecords = [];
+  const previewRows = [];
+  const seenBusinessKeys = /* @__PURE__ */ new Map();
+  let totalDataRows = 0;
+  let validRows = 0;
+  let invalidRows = 0;
+  let duplicateRows = 0;
+  let ambiguousRows = 0;
+  let newRowsPlanned = 0;
+  let updateRowsPlanned = 0;
+  let skippedRowsPlanned = 0;
+  let lockedConflictRows = 0;
+  for (const sheet of parsed.sheets) {
+    if (!wsSet.has(sheet.worksheet)) continue;
+    if (sheet.isSummarySheet) {
+      errors.push({
+        worksheet: sheet.worksheet,
+        rowNumber: 1,
+        code: "SUMMARY_SHEET_EXCLUDED",
+        severity: "WARNING",
+        message: `Worksheet "${sheet.worksheet}" appears to be a summary/pivot rollup sheet and was excluded from row import.`
+      });
+      continue;
+    }
+    for (const row of sheet.rows) {
+      if (row.rowNumber < sheet.dataStartRowNumber) continue;
+      const rawZone = (row.cells[incomingMapping.zone || ""] || "").trim();
+      const rawWoreda = (row.cells[incomingMapping.woreda || ""] || "").trim();
+      const rawRegion = (row.cells[incomingMapping.region || ""] || "").trim();
+      const rawSettlement = (row.cells[incomingMapping.settlement || ""] || "").trim();
+      const firstText = `${rawRegion} ${rawZone} ${rawWoreda}`.toLowerCase();
+      if (/\b(grand\s*total|sub\s*total|totals?|regional\s*total|zonal\s*total)\b/i.test(firstText) || !rawZone && !rawWoreda) {
+        continue;
+      }
+      totalDataRows++;
+      const rowIssues = [];
+      if (rawRegion && !geoCache.regionNames.has(normalizeGeoKey(rawRegion))) {
+        rowIssues.push(`Unknown region "${rawRegion}"`);
+      }
+      const canonZone = resolveCanonicalZoneName(rawZone);
+      const canonWoreda = resolveCanonicalWoredaName(rawWoreda);
+      let geoMatch = geoCache.woredaByKey.get(`${normalizeGeoKey(canonZone)}::${normalizeGeoKey(canonWoreda)}`);
+      if (!geoMatch && !rawZone && rawWoreda) {
+        const candidates = geoCache.woredaByNameOnly.get(normalizeGeoKey(canonWoreda)) || [];
+        if (candidates.length === 1) geoMatch = candidates[0];
+      }
+      if (!geoMatch) {
+        rowIssues.push(`Unrecognized Zone/Woreda "${rawZone || "(blank)"} / ${rawWoreda || "(blank)"}"`);
+      }
+      let settlementMatch;
+      if (rawSettlement && geoMatch) {
+        settlementMatch = geoCache.settlementByKey.get(`${geoMatch.id}::${normalizeGeoKey(rawSettlement)}`);
+        if (!settlementMatch && datasetType === "SURVEILLANCE_SECURITY") {
+          rowIssues.push(`Settlement "${rawSettlement}" not found in Woreda "${geoMatch.name}"`);
+        }
+      }
+      if (incomingMapping.campaignYear) {
+        const yrRaw = (row.cells[incomingMapping.campaignYear] || "").trim();
+        if (yrRaw && Number(yrRaw) !== campaign.campaign_year) {
+          rowIssues.push(`Year mismatch: row specifies ${yrRaw}, target campaign year is ${campaign.campaign_year}`);
+        }
+      }
+      if (incomingMapping.campaignRound) {
+        const rndRaw = (row.cells[incomingMapping.campaignRound] || "").trim();
+        if (rndRaw) {
+          const m = rndRaw.match(/(\d+)/);
+          const rNum = m ? Number(m[1]) : NaN;
+          if (!Number.isFinite(rNum) || rNum !== campaign.round_number) {
+            rowIssues.push(`Round mismatch: row specifies "${rndRaw}", target round is Round ${campaign.round_number}`);
+          }
+        }
+      }
+      const needsDay = datasetType !== "REGIONAL_ZONAL_WOREDA_SUMMARY" && datasetType !== "SURVEILLANCE_SECURITY";
+      const parsedDate = parseFlexibleDate(row.cells[incomingMapping.reportingDate || ""]);
+      if (incomingMapping.reportingDate && !parsedDate.valid) {
+        rowIssues.push(`Invalid reporting date "${row.cells[incomingMapping.reportingDate]}"`);
+      }
+      let matchedDay = parsedDate.isoDate && dayByDate.has(parsedDate.isoDate) ? dayByDate.get(parsedDate.isoDate) : void 0;
+      const dayNumParsed = parseDayNumber(row.cells[incomingMapping.campaignDay || ""], sheet.detectedDayNumber);
+      if (!matchedDay && dayNumParsed != null) {
+        matchedDay = dayByNumber.get(dayNumParsed);
+      }
+      if (!matchedDay && needsDay) {
+        if (dayNumParsed != null) {
+          rowIssues.push(`Campaign Day ${dayNumParsed} does not exist in ${campaign.name} (total ${campaign.total_days} days)`);
+        } else {
+          rowIssues.push("Missing Campaign Day or valid Reporting Date");
+        }
+      }
+      const normalizedValues = {};
+      for (const field of def.fields) {
+        if (["region", "zone", "woreda", "settlement", "campaignYear", "campaignRound", "campaignDay", "reportingDate"].includes(field.key)) {
+          continue;
+        }
+        const colKey = incomingMapping[field.key];
+        const rawVal = colKey ? (row.cells[colKey] ?? "").trim() : "";
+        if (field.required && rawVal === "") {
+          rowIssues.push(`Missing required value for "${field.label}"`);
+          continue;
+        }
+        if (field.type === "int") {
+          const parsedInt = parseNonNegInt(rawVal);
+          if (!parsedInt.valid) {
+            rowIssues.push(`${field.label}: ${parsedInt.error}`);
+          } else if (parsedInt.provided) {
+            normalizedValues[field.key] = parsedInt.value;
+          }
+        } else if (field.type === "date") {
+          const dt = parseFlexibleDate(rawVal);
+          if (!dt.valid) {
+            rowIssues.push(`${field.label}: Invalid date "${rawVal}"`);
+          } else if (dt.provided) {
+            normalizedValues[field.key] = dt.isoDate;
+          }
+        } else if (field.type === "enum") {
+          if (field.key === "vaccineType") {
+            const vNorm = normalizeVaccineType(rawVal);
+            if (rawVal && !vNorm) {
+              rowIssues.push(`Invalid vaccine type "${rawVal}" (expected nOPV2, bOPV, IPV, or OTHER)`);
+            } else if (vNorm) {
+              normalizedValues[field.key] = vNorm;
+            }
+          } else if (field.key === "accessibilityStatus") {
+            const aNorm = normalizeAccessibilityStatus(rawVal);
+            if (rawVal && !aNorm) {
+              rowIssues.push(`Invalid accessibility status "${rawVal}"`);
+            } else if (aNorm) {
+              normalizedValues[field.key] = aNorm;
+            }
+          }
+        } else if (rawVal !== "") {
+          normalizedValues[field.key] = rawVal;
+        }
+      }
+      if (datasetType === "TEAM_REPORTING") {
+        const dep = Number(normalizedValues.teamsDeployed ?? 0);
+        const rep = Number(normalizedValues.teamsReported ?? 0);
+        if (dep > 0 && rep > dep) {
+          rowIssues.push(`Teams Reported (${rep}) exceeds Teams Deployed (${dep})`);
+        }
+      }
+      if (datasetType === "VACCINE_UTILIZATION" && normalizedValues.vvmStage != null) {
+        const stage = Number(normalizedValues.vvmStage);
+        if (stage < 1 || stage > 4) {
+          rowIssues.push(`VVM Stage must be between 1 and 4 (got ${stage})`);
+        }
+      }
+      if (missingRequiredFields.length > 0 && totalDataRows === 1) {
+        rowIssues.push(`Missing required mapped columns: ${missingRequiredFields.join(", ")}`);
+      }
+      const wKey = geoMatch ? String(geoMatch.id) : `UNRESOLVED:${rawZone}:${rawWoreda}`;
+      const sKey = settlementMatch ? String(settlementMatch.id) : "NULL";
+      const dKey = matchedDay ? String(matchedDay.id) : "NODAY";
+      let businessKey = `${campaign.id}::${dKey}::${wKey}::${sKey}`;
+      if (datasetType === "VACCINE_UTILIZATION") {
+        businessKey = `${campaign.id}::${dKey}::${wKey}::${normalizedValues.vaccineType || "UNKNOWN"}`;
+      } else if (datasetType === "REGIONAL_ZONAL_WOREDA_SUMMARY") {
+        businessKey = `${campaign.id}::TARGET::${wKey}::${sKey}`;
+      } else if (datasetType === "SURVEILLANCE_SECURITY" && settlementMatch && !matchedDay) {
+        businessKey = `${campaign.id}::SEC::${wKey}::${settlementMatch.id}`;
+      }
+      if (rowIssues.length > 0) {
+        invalidRows++;
+        for (const msg of rowIssues) {
+          errors.push({
+            worksheet: sheet.worksheet,
+            rowNumber: row.rowNumber,
+            code: "ROW_VALIDATION_ERROR",
+            severity: "ERROR",
+            message: msg
+          });
+        }
+        failedRecords.push({
+          worksheet: sheet.worksheet,
+          rowNumber: row.rowNumber,
+          errors: rowIssues,
+          raw: row.cells
+        });
+        previewRows.push({
+          worksheet: sheet.worksheet,
+          rowNumber: row.rowNumber,
+          businessKey,
+          zone: geoMatch?.zoneName || rawZone,
+          woreda: geoMatch?.name || rawWoreda,
+          settlement: settlementMatch?.name || rawSettlement,
+          dayNumber: matchedDay ? Number(matchedDay.day_number) : dayNumParsed,
+          dayLabel: matchedDay ? matchedDay.day_label : dayNumParsed ? `Day ${dayNumParsed}` : "\u2014",
+          validationStatus: "INVALID",
+          dbMatchStatus: "N/A",
+          plannedAction: "SKIP",
+          issueMessages: rowIssues,
+          normalizedValues
+        });
+        continue;
+      }
+      const payloadSig = JSON.stringify(normalizedValues);
+      if (seenBusinessKeys.has(businessKey)) {
+        const prevSig = seenBusinessKeys.get(businessKey);
+        if (prevSig === payloadSig) {
+          duplicateRows++;
+          skippedRowsPlanned++;
+          previewRows.push({
+            worksheet: sheet.worksheet,
+            rowNumber: row.rowNumber,
+            businessKey,
+            zone: geoMatch.zoneName,
+            woreda: geoMatch.name,
+            settlement: settlementMatch?.name || rawSettlement,
+            dayNumber: matchedDay ? Number(matchedDay.day_number) : null,
+            dayLabel: matchedDay ? matchedDay.day_label : "Target/Area",
+            validationStatus: "DUPLICATE_IDENTICAL",
+            dbMatchStatus: "EXISTING",
+            plannedAction: "SKIP",
+            issueMessages: ["Identical duplicate row within uploaded file (will be skipped safely)."],
+            normalizedValues
+          });
+        } else {
+          ambiguousRows++;
+          errors.push({
+            worksheet: sheet.worksheet,
+            rowNumber: row.rowNumber,
+            code: "AMBIGUOUS_INTRA_FILE_DUPLICATE",
+            severity: "ERROR",
+            message: `Conflicting duplicate record for ${geoMatch.zoneName} / ${geoMatch.name} (${matchedDay?.day_label || "Summary"}) within the same upload.`
+          });
+          failedRecords.push({
+            worksheet: sheet.worksheet,
+            rowNumber: row.rowNumber,
+            errors: ["Conflicting duplicate key with differing values within file"],
+            raw: row.cells
+          });
+          previewRows.push({
+            worksheet: sheet.worksheet,
+            rowNumber: row.rowNumber,
+            businessKey,
+            zone: geoMatch.zoneName,
+            woreda: geoMatch.name,
+            settlement: settlementMatch?.name || rawSettlement,
+            dayNumber: matchedDay ? Number(matchedDay.day_number) : null,
+            dayLabel: matchedDay ? matchedDay.day_label : "Target/Area",
+            validationStatus: "AMBIGUOUS_DUPLICATE",
+            dbMatchStatus: "EXISTING",
+            plannedAction: "REVIEW_REQUIRED",
+            issueMessages: ["Conflicting values on duplicate key inside uploaded file \u2014 requires review."],
+            normalizedValues
+          });
+        }
+        continue;
+      }
+      seenBusinessKeys.set(businessKey, payloadSig);
+      let dbMatchStatus = "NEW";
+      if (datasetType === "REGIONAL_ZONAL_WOREDA_SUMMARY") {
+        if (existingTargetsSet.has(`${geoMatch.id}::${settlementMatch ? settlementMatch.id : "NULL"}`)) {
+          dbMatchStatus = "EXISTING";
+        }
+      } else if (datasetType === "SURVEILLANCE_SECURITY" && settlementMatch && !matchedDay) {
+        if (existingSecuritySet.has(`${geoMatch.id}::${settlementMatch.id}`)) {
+          dbMatchStatus = "EXISTING";
+        }
+      } else if (matchedDay) {
+        const dr = existingDailyMap.get(`${matchedDay.id}::${geoMatch.id}::${settlementMatch ? settlementMatch.id : "NULL"}`);
+        if (dr) {
+          if (dr.is_locked) {
+            dbMatchStatus = "LOCKED_CONFLICT";
+          } else if (datasetType === "VACCINE_UTILIZATION") {
+            dbMatchStatus = existingVaccineSet.has(`${dr.id}::${normalizedValues.vaccineType}`) ? "EXISTING" : "NEW";
+          } else {
+            dbMatchStatus = "EXISTING";
+          }
+        }
+      }
+      let plannedAction = "INSERT";
+      if (dbMatchStatus === "LOCKED_CONFLICT") {
+        plannedAction = "SKIP";
+        lockedConflictRows++;
+        skippedRowsPlanned++;
+      } else if (dbMatchStatus === "NEW") {
+        if (conflictMode === "UPDATE_EXISTING") {
+          plannedAction = "SKIP";
+          skippedRowsPlanned++;
+        } else {
+          plannedAction = "INSERT";
+          newRowsPlanned++;
+        }
+      } else {
+        if (conflictMode === "INSERT_NEW") {
+          plannedAction = "SKIP";
+          skippedRowsPlanned++;
+        } else {
+          plannedAction = "UPDATE";
+          updateRowsPlanned++;
+        }
+      }
+      validRows++;
+      previewRows.push({
+        worksheet: sheet.worksheet,
+        rowNumber: row.rowNumber,
+        businessKey,
+        zone: geoMatch.zoneName,
+        woreda: geoMatch.name,
+        settlement: settlementMatch?.name || rawSettlement,
+        dayNumber: matchedDay ? Number(matchedDay.day_number) : null,
+        dayLabel: matchedDay ? matchedDay.day_label : "Target/Area",
+        validationStatus: "VALID",
+        dbMatchStatus,
+        plannedAction,
+        issueMessages: dbMatchStatus === "LOCKED_CONFLICT" ? ["Target daily report is approved/locked and will be preserved without overwrite."] : [],
+        normalizedValues
+      });
+    }
+  }
+  const syncStatus = validRows > 0 && invalidRows === 0 && ambiguousRows === 0 && missingRequiredFields.length === 0 ? "READY_TO_IMPORT" : "VALIDATION_COMPLETED";
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const validationSummary = {
+    conflictMode,
+    targetReportStatus,
+    unrecognizedColumns,
+    missingRequiredFields,
+    counts: {
+      totalRows: totalDataRows,
+      validRows,
+      invalidRows,
+      duplicateRows,
+      ambiguousRows,
+      newRowsPlanned,
+      updateRowsPlanned,
+      skippedRowsPlanned,
+      lockedConflictRows
+    }
+  };
+  await db.execute(
+    `UPDATE excel_sync_jobs SET
+      campaign_id = $1,
+      campaign_year = $2,
+      round_number = $3,
+      dataset_type = $4,
+      sync_status = $5,
+      conflict_mode = $6,
+      target_report_status = $7,
+      selected_worksheets_json = $8,
+      mapping_json = $9,
+      validation_summary_json = $10,
+      validation_errors_json = $11,
+      failed_records_json = $12,
+      total_rows = $13,
+      valid_rows = $14,
+      invalid_rows = $15,
+      duplicate_rows = $16,
+      ambiguous_rows = $17,
+      new_rows_planned = $18,
+      update_rows_planned = $19,
+      validated_at = $20
+     WHERE id = $21`,
+    [
+      campaign.id,
+      campaign.campaign_year,
+      campaign.round_number,
+      datasetType,
+      syncStatus,
+      conflictMode,
+      targetReportStatus,
+      JSON.stringify(Array.from(wsSet)),
+      JSON.stringify(incomingMapping),
+      JSON.stringify(validationSummary),
+      JSON.stringify(errors.slice(0, 1e3)),
+      JSON.stringify(failedRecords.slice(0, 1e3)),
+      totalDataRows,
+      validRows,
+      invalidRows,
+      duplicateRows,
+      ambiguousRows,
+      newRowsPlanned,
+      updateRowsPlanned,
+      now,
+      opts.jobId
+    ]
+  );
+  return {
+    jobId: opts.jobId,
+    syncStatus,
+    datasetType,
+    campaign,
+    conflictMode,
+    targetReportStatus,
+    selectedWorksheets: Array.from(wsSet),
+    mapping: incomingMapping,
+    unrecognizedColumns,
+    missingRequiredFields,
+    counts: validationSummary.counts,
+    errors,
+    previewRows
+  };
+}
+var SyncJournaler = class {
+  constructor(tx, jobId) {
+    this.seq = 0;
+    this.tx = tx;
+    this.jobId = jobId;
+  }
+  async insertAndJournal(targetTable, insertSql, params) {
+    const id = await this.tx.insertReturningId(insertSql, params);
+    const afterRow = await this.tx.queryOne(`SELECT * FROM ${targetTable} WHERE id = $1`, [id]);
+    this.seq += 1;
+    await this.tx.execute(
+      `INSERT INTO excel_sync_changes (sync_job_id, seq_order, target_table, record_id, operation, before_row_json, after_row_json)
+       VALUES ($1, $2, $3, $4, 'INSERT', NULL, $5)`,
+      [this.jobId, this.seq, targetTable, id, JSON.stringify(afterRow || { id })]
+    );
+    return id;
+  }
+  async updateAndJournal(targetTable, existingRow, updateSql, params) {
+    const id = Number(existingRow.id);
+    await this.tx.execute(updateSql, params);
+    const afterRow = await this.tx.queryOne(`SELECT * FROM ${targetTable} WHERE id = $1`, [id]);
+    this.seq += 1;
+    await this.tx.execute(
+      `INSERT INTO excel_sync_changes (sync_job_id, seq_order, target_table, record_id, operation, before_row_json, after_row_json)
+       VALUES ($1, $2, $3, $4, 'UPDATE', $5, $6)`,
+      [this.jobId, this.seq, targetTable, id, JSON.stringify(existingRow), JSON.stringify(afterRow || { id })]
+    );
+  }
+};
+function nonBlankVal(incoming, existing) {
+  if (incoming === void 0 || incoming === null || incoming === "") return existing;
+  return incoming;
+}
+async function confirmExcelSyncJob(db, opts) {
+  const job = await db.queryOne(`SELECT * FROM excel_sync_jobs WHERE id = $1`, [opts.jobId]);
+  if (!job) throw new Error("Sync job not found.");
+  if (["IMPORTING", "SUCCESSFULLY_SYNCHRONIZED", "PARTIALLY_SYNCHRONIZED"].includes(String(job.sync_status))) {
+    throw new Error(`Sync job is already in status ${job.sync_status}.`);
+  }
+  const revalidated = await validateSyncJob(db, {
+    jobId: opts.jobId,
+    conflictMode: opts.conflictMode,
+    targetReportStatus: opts.targetReportStatus
+  });
+  if ((revalidated.counts.invalidRows > 0 || revalidated.counts.ambiguousRows > 0) && !opts.allowPartialWithErrors) {
+    throw new Error(
+      `Validation found ${revalidated.counts.invalidRows} invalid row(s) and ${revalidated.counts.ambiguousRows} ambiguous duplicate(s). Review errors and explicitly confirm excluding invalid rows to proceed.`
+    );
+  }
+  const campaign = await db.queryOne(`SELECT * FROM campaigns WHERE id = $1`, [revalidated.campaign.id]);
+  if (!campaign) throw new Error("Target campaign missing.");
+  const geoCache = await loadGeoCache(db);
+  const days = await db.query(
+    `SELECT id, day_number, campaign_date FROM campaign_days WHERE campaign_id = $1`,
+    [campaign.id]
+  );
+  const dayByNumber = new Map(days.map((d) => [Number(d.day_number), d]));
+  const backup = await createSnapshotFile(
+    db,
+    opts.actorId,
+    opts.actorUsername,
+    "PRE_EXCEL_IMPORT",
+    `Automatic pre-import safety checkpoint before Excel Sync Job #${opts.jobId} (${job.file_name})`
+  );
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  await db.execute(
+    `UPDATE excel_sync_jobs SET
+      sync_status = 'IMPORTING',
+      pre_import_backup_id = $1,
+      pre_import_backup_file = $2,
+      confirmed_by = $3,
+      confirmed_at = $4
+     WHERE id = $5`,
+    [backup.id, backup.fileName, opts.actorId, now, opts.jobId]
+  );
+  let insertedRows = 0;
+  let updatedRows = 0;
+  let skippedRows = 0;
+  let failedRows = 0;
+  try {
+    await db.transaction(async (tx) => {
+      const journal = new SyncJournaler(tx, opts.jobId);
+      const conflictMode = revalidated.conflictMode;
+      const targetStatus = revalidated.targetReportStatus;
+      const ensureDailyReport = async (cDayId, woredaId, settlementId, remarks) => {
+        const existing = await tx.queryOne(
+          settlementId == null ? `SELECT * FROM daily_reports WHERE campaign_id = $1 AND campaign_day_id = $2 AND woreda_id = $3 AND settlement_id IS NULL` : `SELECT * FROM daily_reports WHERE campaign_id = $1 AND campaign_day_id = $2 AND woreda_id = $3 AND settlement_id = $4`,
+          settlementId == null ? [campaign.id, cDayId, woredaId] : [campaign.id, cDayId, woredaId, settlementId]
+        );
+        if (existing) {
+          if (Number(existing.is_locked) === 1) {
+            return { reportId: Number(existing.id), isLocked: true, created: false, updated: false };
+          }
+          if (conflictMode === "INSERT_NEW") {
+            return { reportId: Number(existing.id), isLocked: false, created: false, updated: false };
+          }
+          const nextRemarks = nonBlankVal(remarks, existing.remarks);
+          const approvedBy2 = targetStatus === "APPROVED" ? opts.actorId : existing.approved_by;
+          const approvedAt2 = targetStatus === "APPROVED" ? now : existing.approved_at;
+          const nextSubmittedBy = targetStatus === "APPROVED" ? null : existing.submitted_by ?? null;
+          await journal.updateAndJournal(
+            "daily_reports",
+            existing,
+            `UPDATE daily_reports SET status = $1, remarks = $2, approved_by = $3, approved_at = $4, submitted_by = $5, version_number = version_number + 1, updated_at = $6 WHERE id = $7`,
+            [targetStatus, nextRemarks, approvedBy2 ?? null, approvedAt2 ?? null, nextSubmittedBy, now, Number(existing.id)]
+          );
+          return { reportId: Number(existing.id), isLocked: false, created: false, updated: true };
+        }
+        if (conflictMode === "UPDATE_EXISTING") {
+          return { reportId: 0, isLocked: false, created: false, updated: false };
+        }
+        const reportScope = settlementId != null ? "SETTLEMENT_SECURITY" : "WOREDA";
+        const submittedBy = targetStatus === "SUBMITTED" ? opts.actorId : null;
+        const submittedAt = targetStatus === "SUBMITTED" ? now : null;
+        const approvedBy = targetStatus === "APPROVED" ? opts.actorId : null;
+        const approvedAt = targetStatus === "APPROVED" ? now : null;
+        const reportId = await journal.insertAndJournal(
+          "daily_reports",
+          `INSERT INTO daily_reports (
+            campaign_id, campaign_day_id, woreda_id, settlement_id, report_scope, status,
+            remarks, created_by, submitted_by, submitted_at, approved_by, approved_at, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+          [
+            campaign.id,
+            cDayId,
+            woredaId,
+            settlementId,
+            reportScope,
+            targetStatus,
+            remarks,
+            opts.actorId,
+            submittedBy,
+            submittedAt,
+            approvedBy,
+            approvedAt,
+            now
+          ]
+        );
+        return { reportId, isLocked: false, created: true, updated: false };
+      };
+      const upsertTarget = async (woredaId, settlementId, vals) => {
+        const planned = vals.plannedTarget != null ? Number(vals.plannedTarget) : null;
+        if (planned == null && vals.target0_11m == null && vals.target12_59m == null && vals.target60_120m == null) {
+          return "SKIPPED";
+        }
+        const existing = await tx.queryOne(
+          settlementId == null ? `SELECT * FROM campaign_targets WHERE campaign_id = $1 AND woreda_id = $2 AND settlement_id IS NULL` : `SELECT * FROM campaign_targets WHERE campaign_id = $1 AND woreda_id = $2 AND settlement_id = $3`,
+          settlementId == null ? [campaign.id, woredaId] : [campaign.id, woredaId, settlementId]
+        );
+        if (existing) {
+          if (conflictMode === "INSERT_NEW") return "SKIPPED";
+          await journal.updateAndJournal(
+            "campaign_targets",
+            existing,
+            `UPDATE campaign_targets SET
+              total_planned_target = $1,
+              target_0_11m = $2,
+              target_12_59m = $3,
+              target_60_120m = $4,
+              daily_target_override = $5,
+              updated_at = $6
+             WHERE id = $7`,
+            [
+              nonBlankVal(planned, existing.total_planned_target),
+              nonBlankVal(vals.target0_11m, existing.target_0_11m),
+              nonBlankVal(vals.target12_59m, existing.target_12_59m),
+              nonBlankVal(vals.target60_120m, existing.target_60_120m),
+              nonBlankVal(vals.dailyTargetOverride, existing.daily_target_override),
+              now,
+              Number(existing.id)
+            ]
+          );
+          return "UPDATED";
+        }
+        if (conflictMode === "UPDATE_EXISTING") return "SKIPPED";
+        await journal.insertAndJournal(
+          "campaign_targets",
+          `INSERT INTO campaign_targets (
+            campaign_id, woreda_id, settlement_id, total_planned_target,
+            target_0_11m, target_12_59m, target_60_120m, daily_target_override, created_by, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [
+            campaign.id,
+            woredaId,
+            settlementId,
+            planned ?? 0,
+            vals.target0_11m ?? null,
+            vals.target12_59m ?? null,
+            vals.target60_120m ?? null,
+            vals.dailyTargetOverride ?? null,
+            opts.actorId,
+            now
+          ]
+        );
+        return "INSERTED";
+      };
+      for (const row of revalidated.previewRows) {
+        if (row.validationStatus !== "VALID") {
+          if (row.validationStatus === "DUPLICATE_IDENTICAL") skippedRows++;
+          else failedRows++;
+          continue;
+        }
+        if (row.plannedAction === "SKIP") {
+          skippedRows++;
+          continue;
+        }
+        const geo = geoCache.woredaByKey.get(`${normalizeGeoKey(row.zone)}::${normalizeGeoKey(row.woreda)}`);
+        if (!geo) {
+          failedRows++;
+          continue;
+        }
+        const settlementMatch = row.settlement ? geoCache.settlementByKey.get(`${geo.id}::${normalizeGeoKey(row.settlement)}`) : void 0;
+        const settlementId = settlementMatch ? settlementMatch.id : null;
+        const v = row.normalizedValues;
+        const ds = revalidated.datasetType;
+        if (ds === "REGIONAL_ZONAL_WOREDA_SUMMARY") {
+          const outcome = await upsertTarget(geo.id, settlementId, v);
+          if (outcome === "INSERTED") insertedRows++;
+          else if (outcome === "UPDATED") updatedRows++;
+          else skippedRows++;
+          continue;
+        }
+        if (ds === "SURVEILLANCE_SECURITY" && settlementId && (v.accessibilityStatus != null || v.unreachedPopulation != null)) {
+          const existingSec = await tx.queryOne(
+            `SELECT * FROM security_affected_areas WHERE campaign_id = $1 AND settlement_id = $2`,
+            [campaign.id, settlementId]
+          );
+          if (existingSec) {
+            if (conflictMode !== "INSERT_NEW") {
+              await journal.updateAndJournal(
+                "security_affected_areas",
+                existingSec,
+                `UPDATE security_affected_areas SET
+                  accessibility_status = $1,
+                  unreached_population = $2,
+                  security_classification = $3,
+                  responsible_officer_name = $4,
+                  operational_remarks = $5,
+                  last_status_update = $6,
+                  updated_at = $6
+                 WHERE id = $7`,
+                [
+                  nonBlankVal(v.accessibilityStatus, existingSec.accessibility_status),
+                  nonBlankVal(v.unreachedPopulation, existingSec.unreached_population),
+                  nonBlankVal(v.securityClassification, existingSec.security_classification),
+                  nonBlankVal(v.responsibleOfficer, existingSec.responsible_officer_name),
+                  nonBlankVal(v.followUpNotes, existingSec.operational_remarks),
+                  now,
+                  Number(existingSec.id)
+                ]
+              );
+              updatedRows++;
+            } else {
+              skippedRows++;
+            }
+          } else if (conflictMode !== "UPDATE_EXISTING") {
+            await journal.insertAndJournal(
+              "security_affected_areas",
+              `INSERT INTO security_affected_areas (
+                campaign_id, woreda_id, settlement_id, security_classification, accessibility_status,
+                unreached_population, responsible_officer_name, operational_remarks, last_status_update, updated_at
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)`,
+              [
+                campaign.id,
+                geo.id,
+                settlementId,
+                v.securityClassification || "CONFLICT_AFFECTED",
+                v.accessibilityStatus || "UNDER_ASSESSMENT",
+                Number(v.unreachedPopulation ?? 0),
+                v.responsibleOfficer ?? null,
+                v.followUpNotes ?? null,
+                now
+              ]
+            );
+            insertedRows++;
+          } else {
+            skippedRows++;
+          }
+          if (!row.dayNumber) continue;
+        }
+        const cDay = row.dayNumber ? dayByNumber.get(row.dayNumber) : void 0;
+        if (!cDay) {
+          skippedRows++;
+          continue;
+        }
+        if ((ds === "COMBINED_DAILY_WORKBOOK" || ds === "VACCINATION_COVERAGE") && v.plannedTarget != null && Number(v.plannedTarget) > 0) {
+          await upsertTarget(geo.id, settlementId, v);
+        }
+        const drOutcome = await ensureDailyReport(
+          cDay.id,
+          geo.id,
+          settlementId,
+          v.remarks || v.followUpNotes || null
+        );
+        if (drOutcome.isLocked || drOutcome.reportId === 0) {
+          skippedRows++;
+          continue;
+        }
+        const reportId = drOutcome.reportId;
+        let rowOperation = drOutcome.created ? "INSERT" : "UPDATE";
+        if (ds === "COMBINED_DAILY_WORKBOOK" || ds === "VACCINATION_COVERAGE") {
+          const exVac = await tx.queryOne(
+            `SELECT * FROM vaccination_records WHERE daily_report_id = $1`,
+            [reportId]
+          );
+          const a0v = Number(nonBlankVal(v.age0_11VaccBefore, exVac?.age_0_11m_vaccinated_before ?? 0));
+          const a0u = Number(nonBlankVal(v.age0_11NotVaccBefore, exVac?.age_0_11m_not_vaccinated_before ?? 0));
+          const a12v = Number(nonBlankVal(v.age12_59VaccBefore, exVac?.age_12_59m_vaccinated_before ?? 0));
+          const a12u = Number(nonBlankVal(v.age12_59NotVaccBefore, exVac?.age_12_59m_not_vaccinated_before ?? 0));
+          const a60v = Number(nonBlankVal(v.age60_120VaccBefore, exVac?.age_60_120m_vaccinated_before ?? 0));
+          const a60u = Number(nonBlankVal(v.age60_120NotVaccBefore, exVac?.age_60_120m_not_vaccinated_before ?? 0));
+          if (exVac) {
+            await journal.updateAndJournal(
+              "vaccination_records",
+              exVac,
+              `UPDATE vaccination_records SET
+                age_0_11m_vaccinated_before = $1, age_0_11m_not_vaccinated_before = $2,
+                age_12_59m_vaccinated_before = $3, age_12_59m_not_vaccinated_before = $4,
+                age_60_120m_vaccinated_before = $5, age_60_120m_not_vaccinated_before = $6,
+                updated_at = $7
+               WHERE id = $8`,
+              [a0v, a0u, a12v, a12u, a60v, a60u, now, Number(exVac.id)]
+            );
+          } else {
+            await journal.insertAndJournal(
+              "vaccination_records",
+              `INSERT INTO vaccination_records (
+                daily_report_id, age_0_11m_vaccinated_before, age_0_11m_not_vaccinated_before,
+                age_12_59m_vaccinated_before, age_12_59m_not_vaccinated_before,
+                age_60_120m_vaccinated_before, age_60_120m_not_vaccinated_before, updated_at
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+              [reportId, a0v, a0u, a12v, a12u, a60v, a60u, now]
+            );
+          }
+        }
+        if (ds === "COMBINED_DAILY_WORKBOOK") {
+          const vacRec = await tx.queryOne(`SELECT * FROM vaccination_records WHERE daily_report_id = $1`, [reportId]);
+          const adminDoses = vacRec ? Number(vacRec.age_0_11m_vaccinated_before) + Number(vacRec.age_0_11m_not_vaccinated_before) + Number(vacRec.age_12_59m_vaccinated_before) + Number(vacRec.age_12_59m_not_vaccinated_before) + (campaign.include_60_120m_in_total ? Number(vacRec.age_60_120m_vaccinated_before) + Number(vacRec.age_60_120m_not_vaccinated_before) : 0) : 0;
+          for (const spec of [
+            {
+              vType: "nOPV2",
+              dPerVial: campaign.nopv2_doses_per_vial,
+              rec: v.nopv2Rec,
+              used: v.nopv2Used,
+              part: v.nopv2Part,
+              retG: v.nopv2RetGood,
+              brk: v.nopv2Broken,
+              bad: v.nopv2BadVvm,
+              lost: v.nopv2Lost
+            },
+            {
+              vType: "bOPV",
+              dPerVial: campaign.bopv_doses_per_vial,
+              rec: v.bopvRec,
+              used: v.bopvUsed,
+              part: v.bopvPart,
+              retG: v.bopvRetGood,
+              brk: v.bopvBroken,
+              bad: v.bopvBadVvm,
+              lost: v.bopvLost
+            }
+          ]) {
+            const exInv = await tx.queryOne(
+              `SELECT * FROM vaccine_inventory WHERE daily_report_id = $1 AND vaccine_type = $2`,
+              [reportId, spec.vType]
+            );
+            const rRec = Number(nonBlankVal(spec.rec, exInv?.vials_received ?? 0));
+            const rUsed = Number(nonBlankVal(spec.used, exInv?.vials_used ?? 0));
+            const rPart = Number(nonBlankVal(spec.part, exInv?.vials_partially_used ?? 0));
+            const rRetG = Number(nonBlankVal(spec.retG, exInv?.vials_returned_unused_good ?? 0));
+            const rBrk = Number(nonBlankVal(spec.brk, exInv?.vials_broken ?? 0));
+            const rBad = Number(nonBlankVal(spec.bad, exInv?.vials_returned_bad_vvm ?? 0));
+            const rLost = Number(nonBlankVal(spec.lost, exInv?.vials_lost ?? 0));
+            const closing = Number(exInv?.vials_opening ?? 0) + rRec - rUsed - rPart - rRetG - rBrk - rBad - rLost;
+            const wastage = computeWastageRatePct(
+              { vials_used: rUsed, vials_partially_used: rPart, vials_broken: rBrk, vials_returned_bad_vvm: rBad, vials_lost: rLost },
+              spec.dPerVial,
+              adminDoses,
+              Boolean(campaign.include_lost_in_wastage)
+            );
+            if (exInv) {
+              await journal.updateAndJournal(
+                "vaccine_inventory",
+                exInv,
+                `UPDATE vaccine_inventory SET
+                  vials_received = $1, vials_used = $2, vials_partially_used = $3, vials_returned_unused_good = $4,
+                  vials_broken = $5, vials_returned_bad_vvm = $6, vials_lost = $7, vials_closing = $8,
+                  computed_wastage_rate_pct = $9, discrepancy_flag = $10, updated_at = $11
+                 WHERE id = $12`,
+                [rRec, rUsed, rPart, rRetG, rBrk, rBad, rLost, closing, wastage, closing < 0 ? 1 : 0, now, Number(exInv.id)]
+              );
+            } else {
+              await journal.insertAndJournal(
+                "vaccine_inventory",
+                `INSERT INTO vaccine_inventory (
+                  daily_report_id, vaccine_type, doses_per_vial, vials_opening, vials_received, vials_distributed,
+                  vials_used, vials_partially_used, vials_returned_unused_good, vials_broken, vials_returned_bad_vvm,
+                  vials_lost, vials_closing, computed_wastage_rate_pct, discrepancy_flag, updated_at
+                ) VALUES ($1,$2,$3,0,$4,0,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+                [reportId, spec.vType, spec.dPerVial, rRec, rUsed, rPart, rRetG, rBrk, rBad, rLost, closing, wastage, closing < 0 ? 1 : 0, now]
+              );
+            }
+          }
+          for (const [aType, countVal] of [
+            ["AFP", v.afpCount],
+            ["AEFI", v.aefiCount]
+          ]) {
+            if (countVal == null) continue;
+            const exAlert = await tx.queryOne(
+              `SELECT * FROM surveillance_alerts WHERE daily_report_id = $1 AND alert_type = $2`,
+              [reportId, aType]
+            );
+            if (exAlert) {
+              await journal.updateAndJournal(
+                "surveillance_alerts",
+                exAlert,
+                `UPDATE surveillance_alerts SET alert_count = $1, updated_at = $2 WHERE id = $3`,
+                [Number(countVal), now, Number(exAlert.id)]
+              );
+            } else {
+              await journal.insertAndJournal(
+                "surveillance_alerts",
+                `INSERT INTO surveillance_alerts (
+                  daily_report_id, campaign_id, campaign_day_id, woreda_id, settlement_id, alert_type,
+                  alert_count, reporting_date, status, created_by, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'OPEN',$9,$10)`,
+                [reportId, campaign.id, cDay.id, geo.id, settlementId, aType, Number(countVal), cDay.campaign_date, opts.actorId, now]
+              );
+            }
+          }
+          if (v.zdIdentified != null || v.zdVaccinated != null) {
+            const exZd = await tx.queryOne(
+              `SELECT * FROM zero_dose_records WHERE daily_report_id = $1`,
+              [reportId]
+            );
+            const idCnt = Number(nonBlankVal(v.zdIdentified, exZd?.identified_count ?? 0));
+            const vacCnt = Number(nonBlankVal(v.zdVaccinated, exZd?.vaccinated_count ?? 0));
+            if (exZd) {
+              await journal.updateAndJournal(
+                "zero_dose_records",
+                exZd,
+                `UPDATE zero_dose_records SET identified_count = $1, linked_count = $1, vaccinated_count = $2, updated_at = $3 WHERE id = $4`,
+                [idCnt, vacCnt, now, Number(exZd.id)]
+              );
+            } else {
+              await journal.insertAndJournal(
+                "zero_dose_records",
+                `INSERT INTO zero_dose_records (
+                  daily_report_id, campaign_id, campaign_day_id, woreda_id, settlement_id,
+                  identified_count, linked_count, vaccinated_count, recorded_by, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9)`,
+                [reportId, campaign.id, cDay.id, geo.id, settlementId, idCnt, vacCnt, opts.actorId, now]
+              );
+            }
+          }
+          if (v.uvIdentified != null || v.uvVaccinated != null) {
+            const exUv = await tx.queryOne(
+              `SELECT * FROM under_vaccinated_records WHERE daily_report_id = $1`,
+              [reportId]
+            );
+            const idCnt = Number(nonBlankVal(v.uvIdentified, exUv?.identified_count ?? 0));
+            const vacCnt = Number(nonBlankVal(v.uvVaccinated, exUv?.vaccinated_count ?? 0));
+            if (exUv) {
+              await journal.updateAndJournal(
+                "under_vaccinated_records",
+                exUv,
+                `UPDATE under_vaccinated_records SET identified_count = $1, linked_count = $1, vaccinated_count = $2, updated_at = $3 WHERE id = $4`,
+                [idCnt, vacCnt, now, Number(exUv.id)]
+              );
+            } else {
+              await journal.insertAndJournal(
+                "under_vaccinated_records",
+                `INSERT INTO under_vaccinated_records (
+                  daily_report_id, campaign_id, campaign_day_id, woreda_id, settlement_id,
+                  identified_count, linked_count, vaccinated_count, recorded_by, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9)`,
+                [reportId, campaign.id, cDay.id, geo.id, settlementId, idCnt, vacCnt, opts.actorId, now]
+              );
+            }
+          }
+          if (v.teamsPlanned != null || v.teamsReported != null) {
+            const exTeam = await tx.queryOne(
+              `SELECT * FROM vaccination_teams WHERE campaign_id = $1 AND campaign_day_id = $2 AND woreda_id = $3`,
+              [campaign.id, cDay.id, geo.id]
+            );
+            const dep = Number(nonBlankVal(v.teamsPlanned, exTeam?.teams_deployed ?? 0));
+            const rep = Number(nonBlankVal(v.teamsReported, exTeam?.teams_reported ?? 0));
+            if (exTeam) {
+              await journal.updateAndJournal(
+                "vaccination_teams",
+                exTeam,
+                `UPDATE vaccination_teams SET teams_deployed = $1, teams_expected_to_report = $1, teams_reported = $2, updated_at = $3 WHERE id = $4`,
+                [dep, rep, now, Number(exTeam.id)]
+              );
+            } else {
+              await journal.insertAndJournal(
+                "vaccination_teams",
+                `INSERT INTO vaccination_teams (
+                  daily_report_id, campaign_id, campaign_day_id, woreda_id,
+                  teams_deployed, teams_expected_to_report, teams_reported, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$5,$6,$7)`,
+                [reportId, campaign.id, cDay.id, geo.id, dep, rep, now]
+              );
+            }
+          }
+          if (v.hhVisited != null || v.groupDisc != null || v.homeIpc != null) {
+            const exSm = await tx.queryOne(
+              `SELECT * FROM social_mobilization_records WHERE campaign_id = $1 AND campaign_day_id = $2 AND woreda_id = $3`,
+              [campaign.id, cDay.id, geo.id]
+            );
+            const hh = Number(nonBlankVal(v.hhVisited, exSm?.households_visited ?? 0));
+            const gd = Number(nonBlankVal(v.groupDisc, exSm?.caregivers_group_discussions ?? 0));
+            const ipc = Number(nonBlankVal(v.homeIpc, exSm?.caregivers_home_ipc ?? 0));
+            if (exSm) {
+              await journal.updateAndJournal(
+                "social_mobilization_records",
+                exSm,
+                `UPDATE social_mobilization_records SET households_visited = $1, caregivers_group_discussions = $2, caregivers_home_ipc = $3, updated_at = $4 WHERE id = $5`,
+                [hh, gd, ipc, now, Number(exSm.id)]
+              );
+            } else {
+              await journal.insertAndJournal(
+                "social_mobilization_records",
+                `INSERT INTO social_mobilization_records (
+                  daily_report_id, campaign_id, campaign_day_id, woreda_id,
+                  households_visited, caregivers_group_discussions, caregivers_home_ipc, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+                [reportId, campaign.id, cDay.id, geo.id, hh, gd, ipc, now]
+              );
+            }
+          }
+        } else if (ds === "TEAM_REPORTING") {
+          const exTeam = await tx.queryOne(
+            `SELECT * FROM vaccination_teams WHERE campaign_id = $1 AND campaign_day_id = $2 AND woreda_id = $3`,
+            [campaign.id, cDay.id, geo.id]
+          );
+          const dep = Number(nonBlankVal(v.teamsDeployed, exTeam?.teams_deployed ?? 0));
+          const exp = Number(nonBlankVal(v.teamsExpected, exTeam?.teams_expected_to_report ?? dep));
+          const rep = Number(nonBlankVal(v.teamsReported, exTeam?.teams_reported ?? 0));
+          const gNote = nonBlankVal(v.geoNote, exTeam?.geographical_assignment_note);
+          const pNote = nonBlankVal(v.performanceNotes, exTeam?.performance_notes);
+          if (exTeam) {
+            await journal.updateAndJournal(
+              "vaccination_teams",
+              exTeam,
+              `UPDATE vaccination_teams SET teams_deployed = $1, teams_expected_to_report = $2, teams_reported = $3, geographical_assignment_note = $4, performance_notes = $5, updated_at = $6 WHERE id = $7`,
+              [dep, exp, rep, gNote, pNote, now, Number(exTeam.id)]
+            );
+            rowOperation = "UPDATE";
+          } else {
+            await journal.insertAndJournal(
+              "vaccination_teams",
+              `INSERT INTO vaccination_teams (
+                daily_report_id, campaign_id, campaign_day_id, woreda_id,
+                teams_deployed, teams_expected_to_report, teams_reported, geographical_assignment_note, performance_notes, updated_at
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+              [reportId, campaign.id, cDay.id, geo.id, dep, exp, rep, gNote, pNote, now]
+            );
+          }
+        } else if (ds === "VACCINE_UTILIZATION") {
+          const vType = String(v.vaccineType || "nOPV2");
+          const dPerVial = vType === "nOPV2" ? campaign.nopv2_doses_per_vial : campaign.bopv_doses_per_vial;
+          const exInv = await tx.queryOne(
+            `SELECT * FROM vaccine_inventory WHERE daily_report_id = $1 AND vaccine_type = $2`,
+            [reportId, vType]
+          );
+          const rOpen = Number(nonBlankVal(v.vialsOpening, exInv?.vials_opening ?? 0));
+          const rRec = Number(nonBlankVal(v.vialsReceived, exInv?.vials_received ?? 0));
+          const rDist = Number(nonBlankVal(v.vialsDistributed, exInv?.vials_distributed ?? 0));
+          const rUsed = Number(nonBlankVal(v.vialsUsed, exInv?.vials_used ?? 0));
+          const rPart = Number(nonBlankVal(v.vialsPartiallyUsed, exInv?.vials_partially_used ?? 0));
+          const rRetG = Number(nonBlankVal(v.vialsReturnedGood, exInv?.vials_returned_unused_good ?? 0));
+          const rBrk = Number(nonBlankVal(v.vialsBroken, exInv?.vials_broken ?? 0));
+          const rBad = Number(nonBlankVal(v.vialsBadVvm, exInv?.vials_returned_bad_vvm ?? 0));
+          const rLost = Number(nonBlankVal(v.vialsLost, exInv?.vials_lost ?? 0));
+          const closing = rOpen + rRec - rDist - rUsed - rPart - rRetG - rBrk - rBad - rLost;
+          const wastage = computeWastageRatePct(
+            { vials_used: rUsed, vials_partially_used: rPart, vials_broken: rBrk, vials_returned_bad_vvm: rBad, vials_lost: rLost },
+            dPerVial,
+            0,
+            Boolean(campaign.include_lost_in_wastage)
+          );
+          if (exInv) {
+            await journal.updateAndJournal(
+              "vaccine_inventory",
+              exInv,
+              `UPDATE vaccine_inventory SET
+                vials_opening = $1, vials_received = $2, vials_distributed = $3, vials_used = $4,
+                vials_partially_used = $5, vials_returned_unused_good = $6, vials_broken = $7,
+                vials_returned_bad_vvm = $8, vials_lost = $9, vials_closing = $10,
+                computed_wastage_rate_pct = $11, discrepancy_flag = $12, updated_at = $13
+               WHERE id = $14`,
+              [rOpen, rRec, rDist, rUsed, rPart, rRetG, rBrk, rBad, rLost, closing, wastage, closing < 0 ? 1 : 0, now, Number(exInv.id)]
+            );
+            rowOperation = "UPDATE";
+          } else {
+            await journal.insertAndJournal(
+              "vaccine_inventory",
+              `INSERT INTO vaccine_inventory (
+                daily_report_id, vaccine_type, doses_per_vial, vials_opening, vials_received, vials_distributed,
+                vials_used, vials_partially_used, vials_returned_unused_good, vials_broken, vials_returned_bad_vvm,
+                vials_lost, vials_closing, computed_wastage_rate_pct, discrepancy_flag, updated_at
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+              [reportId, vType, dPerVial, rOpen, rRec, rDist, rUsed, rPart, rRetG, rBrk, rBad, rLost, closing, wastage, closing < 0 ? 1 : 0, now]
+            );
+          }
+          if (rUsed > 0 || rRec > 0) {
+            await journal.insertAndJournal(
+              "vaccine_transactions",
+              `INSERT INTO vaccine_transactions (
+                campaign_id, campaign_day_id, woreda_id, vaccine_type, txn_type, vials_delta,
+                batch_number, expiry_date, vvm_stage, reference_note, recorded_by
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+              [
+                campaign.id,
+                cDay.id,
+                geo.id,
+                vType,
+                rRec > 0 ? "RECEIVED" : "USED",
+                rRec > 0 ? rRec : -rUsed,
+                v.batchNumber ?? null,
+                v.expiryDate ?? null,
+                v.vvmStage != null ? Number(v.vvmStage) : null,
+                v.referenceNote || `Excel Sync Job #${opts.jobId}`,
+                opts.actorId
+              ]
+            );
+          }
+        } else if (ds === "ZERO_DOSE_MISSED") {
+          if (v.zdIdentified != null || v.zdVaccinated != null || v.zdLinked != null) {
+            const exZd = await tx.queryOne(`SELECT * FROM zero_dose_records WHERE daily_report_id = $1`, [reportId]);
+            const idCnt = Number(nonBlankVal(v.zdIdentified, exZd?.identified_count ?? 0));
+            const lnkCnt = Number(nonBlankVal(v.zdLinked, exZd?.linked_count ?? idCnt));
+            const vacCnt = Number(nonBlankVal(v.zdVaccinated, exZd?.vaccinated_count ?? 0));
+            if (exZd) {
+              await journal.updateAndJournal(
+                "zero_dose_records",
+                exZd,
+                `UPDATE zero_dose_records SET identified_count = $1, linked_count = $2, vaccinated_count = $3, unique_child_code = $4, follow_up_notes = $5, updated_at = $6 WHERE id = $7`,
+                [idCnt, lnkCnt, vacCnt, nonBlankVal(v.uniqueChildCode, exZd.unique_child_code), nonBlankVal(v.followUpNotes, exZd.follow_up_notes), now, Number(exZd.id)]
+              );
+              rowOperation = "UPDATE";
+            } else {
+              await journal.insertAndJournal(
+                "zero_dose_records",
+                `INSERT INTO zero_dose_records (
+                  daily_report_id, campaign_id, campaign_day_id, woreda_id, settlement_id,
+                  identified_count, linked_count, vaccinated_count, unique_child_code, follow_up_notes, recorded_by, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+                [reportId, campaign.id, cDay.id, geo.id, settlementId, idCnt, lnkCnt, vacCnt, v.uniqueChildCode ?? null, v.followUpNotes ?? null, opts.actorId, now]
+              );
+            }
+          }
+          if (v.uvIdentified != null || v.uvVaccinated != null || v.uvLinked != null) {
+            const exUv = await tx.queryOne(`SELECT * FROM under_vaccinated_records WHERE daily_report_id = $1`, [reportId]);
+            const idCnt = Number(nonBlankVal(v.uvIdentified, exUv?.identified_count ?? 0));
+            const lnkCnt = Number(nonBlankVal(v.uvLinked, exUv?.linked_count ?? idCnt));
+            const vacCnt = Number(nonBlankVal(v.uvVaccinated, exUv?.vaccinated_count ?? 0));
+            if (exUv) {
+              await journal.updateAndJournal(
+                "under_vaccinated_records",
+                exUv,
+                `UPDATE under_vaccinated_records SET identified_count = $1, linked_count = $2, vaccinated_count = $3, unique_child_code = $4, follow_up_notes = $5, updated_at = $6 WHERE id = $7`,
+                [idCnt, lnkCnt, vacCnt, nonBlankVal(v.uniqueChildCode, exUv.unique_child_code), nonBlankVal(v.followUpNotes, exUv.follow_up_notes), now, Number(exUv.id)]
+              );
+              rowOperation = "UPDATE";
+            } else {
+              await journal.insertAndJournal(
+                "under_vaccinated_records",
+                `INSERT INTO under_vaccinated_records (
+                  daily_report_id, campaign_id, campaign_day_id, woreda_id, settlement_id,
+                  identified_count, linked_count, vaccinated_count, unique_child_code, follow_up_notes, recorded_by, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+                [reportId, campaign.id, cDay.id, geo.id, settlementId, idCnt, lnkCnt, vacCnt, v.uniqueChildCode ?? null, v.followUpNotes ?? null, opts.actorId, now]
+              );
+            }
+          }
+        } else if (ds === "SURVEILLANCE_SECURITY") {
+          for (const [aType, countVal] of [
+            ["AFP", v.afpCount],
+            ["AEFI", v.aefiCount]
+          ]) {
+            if (countVal == null) continue;
+            const exAlert = await tx.queryOne(
+              `SELECT * FROM surveillance_alerts WHERE daily_report_id = $1 AND alert_type = $2`,
+              [reportId, aType]
+            );
+            if (exAlert) {
+              await journal.updateAndJournal(
+                "surveillance_alerts",
+                exAlert,
+                `UPDATE surveillance_alerts SET alert_count = $1, responsible_officer_name = $2, follow_up_notes = $3, updated_at = $4 WHERE id = $5`,
+                [Number(countVal), nonBlankVal(v.responsibleOfficer, exAlert.responsible_officer_name), nonBlankVal(v.followUpNotes, exAlert.follow_up_notes), now, Number(exAlert.id)]
+              );
+              rowOperation = "UPDATE";
+            } else {
+              await journal.insertAndJournal(
+                "surveillance_alerts",
+                `INSERT INTO surveillance_alerts (
+                  daily_report_id, campaign_id, campaign_day_id, woreda_id, settlement_id, alert_type,
+                  alert_count, reporting_date, status, responsible_officer_name, follow_up_notes, created_by, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'OPEN',$9,$10,$11,$12)`,
+                [reportId, campaign.id, cDay.id, geo.id, settlementId, aType, Number(countVal), cDay.campaign_date, v.responsibleOfficer ?? null, v.followUpNotes ?? null, opts.actorId, now]
+              );
+            }
+          }
+        }
+        if (rowOperation === "INSERT") insertedRows++;
+        else updatedRows++;
+      }
+    });
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : "Database synchronization failed.";
+    await db.execute(
+      `UPDATE excel_sync_jobs SET sync_status = 'FAILED', error_message = $1, completed_at = $2 WHERE id = $3`,
+      [errMsg, (/* @__PURE__ */ new Date()).toISOString(), opts.jobId]
+    );
+    throw err;
+  }
+  const finalStatus = failedRows > 0 || revalidated.counts.invalidRows > 0 || revalidated.counts.ambiguousRows > 0 ? insertedRows + updatedRows > 0 ? "PARTIALLY_SYNCHRONIZED" : "FAILED" : "SUCCESSFULLY_SYNCHRONIZED";
+  await db.execute(
+    `UPDATE excel_sync_jobs SET
+      sync_status = $1,
+      inserted_rows = $2,
+      updated_rows = $3,
+      skipped_rows = $4,
+      failed_rows = $5,
+      completed_at = $6
+     WHERE id = $7`,
+    [finalStatus, insertedRows, updatedRows, skippedRows, failedRows, (/* @__PURE__ */ new Date()).toISOString(), opts.jobId]
+  );
+  return {
+    jobId: opts.jobId,
+    syncStatus: finalStatus,
+    insertedRows,
+    updatedRows,
+    skippedRows,
+    failedRows,
+    preImportBackupFile: backup.fileName
+  };
+}
+var ALLOWED_JOURNAL_TABLES = /* @__PURE__ */ new Set([
+  "campaign_targets",
+  "daily_reports",
+  "vaccination_records",
+  "vaccine_inventory",
+  "vaccine_transactions",
+  "surveillance_alerts",
+  "security_affected_areas",
+  "zero_dose_records",
+  "under_vaccinated_records",
+  "vaccination_teams",
+  "social_mobilization_records"
+]);
+async function rollbackExcelSyncJob(db, opts) {
+  const job = await db.queryOne(
+    `SELECT id, sync_status FROM excel_sync_jobs WHERE id = $1`,
+    [opts.jobId]
+  );
+  if (!job) throw new Error("Sync job not found.");
+  if (job.sync_status === "ROLLED_BACK") {
+    throw new Error("This synchronization job has already been rolled back.");
+  }
+  if (!["SUCCESSFULLY_SYNCHRONIZED", "PARTIALLY_SYNCHRONIZED"].includes(job.sync_status)) {
+    throw new Error(`Cannot rollback sync job in status ${job.sync_status}.`);
+  }
+  const changes = await db.query(
+    `SELECT id, target_table, record_id, operation, before_row_json
+     FROM excel_sync_changes
+     WHERE sync_job_id = $1 AND rolled_back = 0
+     ORDER BY seq_order DESC, id DESC`,
+    [opts.jobId]
+  );
+  let revertedInserts = 0;
+  let revertedUpdates = 0;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  await db.transaction(async (tx) => {
+    for (const ch of changes) {
+      if (!ALLOWED_JOURNAL_TABLES.has(ch.target_table)) continue;
+      if (ch.operation === "INSERT") {
+        const res = await tx.execute(`DELETE FROM ${ch.target_table} WHERE id = $1`, [ch.record_id]);
+        revertedInserts += res.rowCount;
+      } else if (ch.operation === "UPDATE" && ch.before_row_json) {
+        const beforeRow = JSON.parse(ch.before_row_json);
+        const cols = Object.keys(beforeRow).filter((k) => k !== "id" && /^[a-zA-Z0-9_]+$/.test(k));
+        if (cols.length > 0) {
+          const setSql = cols.map((c, idx) => `${c} = $${idx + 1}`).join(", ");
+          const vals = cols.map((c) => beforeRow[c] === void 0 ? null : beforeRow[c]);
+          const res = await tx.execute(`UPDATE ${ch.target_table} SET ${setSql} WHERE id = $${cols.length + 1}`, [
+            ...vals,
+            ch.record_id
+          ]);
+          revertedUpdates += res.rowCount;
+        }
+      }
+      await tx.execute(`UPDATE excel_sync_changes SET rolled_back = 1 WHERE id = $1`, [ch.id]);
+    }
+    await tx.execute(
+      `UPDATE excel_sync_jobs SET sync_status = 'ROLLED_BACK', rolled_back_by = $1, rolled_back_at = $2 WHERE id = $3`,
+      [opts.actorId, now, opts.jobId]
+    );
+  });
+  return { jobId: opts.jobId, revertedInserts, revertedUpdates };
+}
+function buildValidationErrorsCsv(errors) {
+  const esc = (v) => {
+    const s = v == null ? "" : String(v);
+    return /[,"\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const header = ["Worksheet", "RowNumber", "Severity", "Code", "Message"];
+  const lines = [header.join(",")];
+  for (const e of errors) {
+    lines.push([esc(e.worksheet), esc(e.rowNumber), esc(e.severity), esc(e.code), esc(e.message)].join(","));
+  }
+  return lines.join("\n");
+}
+function buildFailedRecordsCsv(failedRecords) {
+  const esc = (v) => {
+    const s = v == null ? "" : String(v);
+    return /[,"\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const rawKeys = Array.from(
+    new Set(failedRecords.flatMap((r) => Object.keys(r.raw || {}).filter((k) => k !== "worksheet_name" && k !== "source_row_number")))
+  );
+  const header = ["Worksheet", "RowNumber", "ValidationErrors", ...rawKeys];
+  const lines = [header.map(esc).join(",")];
+  for (const rec of failedRecords) {
+    lines.push(
+      [
+        esc(rec.worksheet),
+        esc(rec.rowNumber),
+        esc((rec.errors || []).join(" | ")),
+        ...rawKeys.map((k) => esc(rec.raw?.[k] ?? ""))
+      ].join(",")
+    );
+  }
+  return lines.join("\n");
+}
+
+// server/routes/excelSync.ts
+var maxUploadMb2 = Math.max(5, Math.min(50, Number(process.env.MAX_UPLOAD_SIZE_MB || 25)));
+var syncUpload = multer4({
+  storage: multer4.memoryStorage(),
+  limits: { fileSize: maxUploadMb2 * 1024 * 1024 }
+});
+function createExcelSyncRouter(db) {
+  const router = express8.Router();
+  const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSuperAdmin);
+  router.get("/datasets", (_req, res) => {
+    res.json({ datasets: Object.values(DATASET_DEFINITIONS) });
+  });
+  router.get("/templates/:datasetType", async (req, res) => {
+    const datasetType = String(req.params.datasetType || "").trim();
+    if (!DATASET_DEFINITIONS[datasetType]) {
+      res.status(400).json({ detail: "Unknown dataset template requested." });
+      return;
+    }
+    const buf = await generateOfficialTemplateWorkbook(db, datasetType);
+    const fname = `OHB_PCMS_Template_${datasetType}.xlsx`;
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="${fname}"`);
+    res.send(buf);
+  });
+  router.get("/jobs", async (_req, res) => {
+    const jobs = await db.query(
+      `SELECT j.*,
+              c.name AS campaign_name,
+              c.code AS campaign_code,
+              c.round_label,
+              u1.full_name AS uploaded_by_name,
+              u1.username AS uploaded_by_username,
+              u2.full_name AS confirmed_by_name,
+              u3.full_name AS rolled_back_by_name
+       FROM excel_sync_jobs j
+       LEFT JOIN campaigns c ON c.id = j.campaign_id
+       LEFT JOIN users u1 ON u1.id = j.uploaded_by
+       LEFT JOIN users u2 ON u2.id = j.confirmed_by
+       LEFT JOIN users u3 ON u3.id = j.rolled_back_by
+       ORDER BY j.created_at DESC, j.id DESC
+       LIMIT 100`
+    );
+    res.json({
+      jobs: jobs.map((j) => ({
+        ...j,
+        selected_worksheets: JSON.parse(String(j.selected_worksheets_json || "[]")),
+        mapping: JSON.parse(String(j.mapping_json || "{}")),
+        validation_summary: JSON.parse(String(j.validation_summary_json || "{}"))
+      }))
+    });
+  });
+  router.get("/jobs/:id", async (req, res) => {
+    const id = Number(req.params.id);
+    const job = await db.queryOne(
+      `SELECT j.*,
+              c.name AS campaign_name,
+              c.round_label,
+              u1.full_name AS uploaded_by_name,
+              u2.full_name AS confirmed_by_name,
+              u3.full_name AS rolled_back_by_name
+       FROM excel_sync_jobs j
+       LEFT JOIN campaigns c ON c.id = j.campaign_id
+       LEFT JOIN users u1 ON u1.id = j.uploaded_by
+       LEFT JOIN users u2 ON u2.id = j.confirmed_by
+       LEFT JOIN users u3 ON u3.id = j.rolled_back_by
+       WHERE j.id = $1`,
+      [id]
+    );
+    if (!job) {
+      res.status(404).json({ detail: "Excel sync job not found." });
+      return;
+    }
+    res.json({
+      job: {
+        ...job,
+        selected_worksheets: JSON.parse(String(job.selected_worksheets_json || "[]")),
+        mapping: JSON.parse(String(job.mapping_json || "{}")),
+        validation_summary: JSON.parse(String(job.validation_summary_json || "{}")),
+        validation_errors: JSON.parse(String(job.validation_errors_json || "[]")),
+        failed_records: JSON.parse(String(job.failed_records_json || "[]"))
+      }
+    });
+  });
+  router.post("/upload", syncUpload.single("file"), async (req, res) => {
+    const actor = req.authUser;
+    const file = req.file;
+    const campaignId = Number(req.body?.campaignId || 1);
+    const requestedDatasetType = req.body?.datasetType ? String(req.body.datasetType) : void 0;
+    if (!file) {
+      res.status(400).json({ detail: "Please attach an Excel (.xlsx, .xls) or CSV (.csv) file." });
+      return;
+    }
+    const ext = file.originalname.toLowerCase().split(".").pop() || "";
+    if (!["xlsx", "xls", "csv"].includes(ext)) {
+      res.status(400).json({ detail: "Unsupported file extension. Upload .xlsx, .xls, or .csv files only." });
+      return;
+    }
+    const magicCheck = validateUploadMagicBytes(file.buffer, ext);
+    if (!magicCheck.ok) {
+      res.status(400).json({ detail: magicCheck.error || "Invalid file signature." });
+      return;
+    }
+    try {
+      const checksum = sha256Hex(file.buffer);
+      const created = await createInitialSyncJob(db, {
+        campaignId,
+        datasetType: requestedDatasetType,
+        fileName: file.originalname,
+        fileExt: ext,
+        fileBuffer: file.buffer,
+        checksum,
+        userId: actor.id
+      });
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: "EXCEL_SYNC_FILE_UPLOADED",
+        entityType: "excel_sync_jobs",
+        entityId: created.jobId,
+        afterState: {
+          fileName: file.originalname,
+          fileExt: ext,
+          campaignId,
+          detectedDatasetType: created.detectedDatasetType,
+          totalRows: created.parsed.totalRows
+        },
+        req
+      });
+      res.status(201).json({
+        jobId: created.jobId,
+        syncStatus: "PENDING_VALIDATION",
+        fileName: file.originalname,
+        fileExt: ext,
+        campaign: created.campaign,
+        detectedDatasetType: created.detectedDatasetType,
+        totalRows: created.parsed.totalRows,
+        sheets: created.parsed.sheets.map((s) => ({
+          worksheet: s.worksheet,
+          isSummarySheet: s.isSummarySheet,
+          detectedDayNumber: s.detectedDayNumber,
+          headerRowNumber: s.headerRowNumber,
+          dataStartRowNumber: s.dataStartRowNumber,
+          dataRowCount: s.dataRowCount,
+          isOhbPositionalLayout: s.isOhbPositionalLayout,
+          columns: s.columns,
+          sampleRows: s.rows.slice(0, 8).map((r) => ({ rowNumber: r.rowNumber, ...r.cells }))
+        })),
+        allColumns: created.parsed.allColumns,
+        suggestedMapping: created.suggestedMapping,
+        matchedHeaders: created.matchedHeaders,
+        unrecognizedColumns: created.unrecognizedColumns,
+        missingRequiredFields: created.missingRequiredFields
+      });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : "Failed to parse uploaded spreadsheet." });
+    }
+  });
+  router.post("/jobs/:id/validate", async (req, res) => {
+    const actor = req.authUser;
+    const jobId = Number(req.params.id);
+    const {
+      campaignId,
+      datasetType,
+      selectedWorksheets,
+      mapping,
+      conflictMode,
+      targetReportStatus
+    } = req.body ?? {};
+    try {
+      const result = await validateSyncJob(db, {
+        jobId,
+        campaignId: campaignId ? Number(campaignId) : void 0,
+        datasetType: datasetType ? String(datasetType) : void 0,
+        selectedWorksheets: Array.isArray(selectedWorksheets) ? selectedWorksheets.map(String) : void 0,
+        mapping: mapping && typeof mapping === "object" ? mapping : void 0,
+        conflictMode,
+        targetReportStatus
+      });
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: "EXCEL_SYNC_VALIDATED",
+        entityType: "excel_sync_jobs",
+        entityId: jobId,
+        afterState: {
+          syncStatus: result.syncStatus,
+          datasetType: result.datasetType,
+          counts: result.counts
+        },
+        req
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : "Validation failed." });
+    }
+  });
+  router.post("/jobs/:id/confirm", async (req, res) => {
+    const actor = req.authUser;
+    const jobId = Number(req.params.id);
+    const { allowPartialWithErrors, conflictMode, targetReportStatus } = req.body ?? {};
+    try {
+      const outcome = await confirmExcelSyncJob(db, {
+        jobId,
+        actorId: actor.id,
+        actorUsername: actor.username,
+        allowPartialWithErrors: Boolean(allowPartialWithErrors),
+        conflictMode,
+        targetReportStatus
+      });
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: "EXCEL_SYNC_CONFIRMED",
+        entityType: "excel_sync_jobs",
+        entityId: jobId,
+        afterState: outcome,
+        req
+      });
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: "EXCEL_SYNC_FAILED",
+        entityType: "excel_sync_jobs",
+        entityId: jobId,
+        afterState: { error: err instanceof Error ? err.message : "Sync failed" },
+        req
+      }).catch(() => void 0);
+      res.status(409).json({ detail: err instanceof Error ? err.message : "Synchronization failed." });
+    }
+  });
+  router.post("/jobs/:id/rollback", async (req, res) => {
+    const actor = req.authUser;
+    const jobId = Number(req.params.id);
+    try {
+      const outcome = await rollbackExcelSyncJob(db, { jobId, actorId: actor.id });
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: "EXCEL_SYNC_ROLLED_BACK",
+        entityType: "excel_sync_jobs",
+        entityId: jobId,
+        afterState: outcome,
+        req
+      });
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      res.status(409).json({ detail: err instanceof Error ? err.message : "Rollback failed." });
+    }
+  });
+  router.get("/jobs/:id/download/:kind", async (req, res) => {
+    const jobId = Number(req.params.id);
+    const kind = String(req.params.kind || "").toLowerCase();
+    const job = await db.queryOne(
+      `SELECT j.*, u1.full_name AS uploaded_by_name, u2.full_name AS confirmed_by_name
+       FROM excel_sync_jobs j
+       LEFT JOIN users u1 ON u1.id = j.uploaded_by
+       LEFT JOIN users u2 ON u2.id = j.confirmed_by
+       WHERE j.id = $1`,
+      [jobId]
+    );
+    if (!job) {
+      res.status(404).json({ detail: "Sync job not found." });
+      return;
+    }
+    if (kind === "summary") {
+      const payload = {
+        jobId: job.id,
+        fileName: job.file_name,
+        datasetType: job.dataset_type,
+        campaignYear: job.campaign_year,
+        roundNumber: job.round_number,
+        syncStatus: job.sync_status,
+        conflictMode: job.conflict_mode,
+        targetReportStatus: job.target_report_status,
+        counts: {
+          totalRows: job.total_rows,
+          validRows: job.valid_rows,
+          invalidRows: job.invalid_rows,
+          duplicateRows: job.duplicate_rows,
+          ambiguousRows: job.ambiguous_rows,
+          insertedRows: job.inserted_rows,
+          updatedRows: job.updated_rows,
+          skippedRows: job.skipped_rows,
+          failedRows: job.failed_rows
+        },
+        preImportBackupFile: job.pre_import_backup_file,
+        uploadedBy: job.uploaded_by_name,
+        confirmedBy: job.confirmed_by_name,
+        createdAt: job.created_at,
+        completedAt: job.completed_at,
+        rolledBackAt: job.rolled_back_at,
+        validationSummary: JSON.parse(String(job.validation_summary_json || "{}"))
+      };
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("Content-Disposition", `attachment; filename="excel_sync_summary_${jobId}.json"`);
+      res.send(JSON.stringify(payload, null, 2));
+      return;
+    }
+    if (kind === "errors") {
+      const errors = JSON.parse(String(job.validation_errors_json || "[]"));
+      const csv = buildValidationErrorsCsv(errors);
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="excel_sync_errors_${jobId}.csv"`);
+      res.send(csv);
+      return;
+    }
+    if (kind === "failed") {
+      const failed = JSON.parse(String(job.failed_records_json || "[]"));
+      const csv = buildFailedRecordsCsv(failed);
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="excel_sync_failed_records_${jobId}.csv"`);
+      res.send(csv);
+      return;
+    }
+    if (kind === "original") {
+      try {
+        const fullPath = resolveSafeSyncFilePath(String(job.stored_file_path));
+        if (!fs9.existsSync(fullPath)) {
+          res.status(404).json({ detail: "Original uploaded file is no longer available on disk." });
+          return;
+        }
+        const dlName = String(job.file_name).replace(/["\r\n]/g, "_");
+        res.setHeader("Content-Disposition", `attachment; filename="${dlName}"`);
+        res.sendFile(fullPath);
+      } catch {
+        res.status(400).json({ detail: "Invalid stored file path." });
+      }
+      return;
+    }
+    res.status(400).json({ detail: "Unsupported download kind. Use summary, errors, failed, or original." });
+  });
+  return router;
+}
+
+// server/routes/securityAreas.ts
+import express9 from "express";
+function createSecurityAreasRouter(db) {
+  const router = express9.Router();
+  const requireAuth = createAuthMiddleware(db);
+  router.use(requireAuth);
+  router.use(requireSettingVisible("securityAreas"));
   router.get("/", requirePermission("security_area:read"), async (req, res) => {
     const user = req.authUser;
     const campaignId = Number(req.query.campaignId || 1);
@@ -4759,12 +12979,383 @@ function createSecurityAreasRouter(db) {
   return router;
 }
 
+// server/routes/smtp.ts
+import express10 from "express";
+function requireSuperAdmin2(req, res, next) {
+  const user = req.authUser;
+  if (!user) {
+    res.status(401).json({ detail: "Authentication required." });
+    return;
+  }
+  if (user.roleCode !== "SUPER_ADMIN") {
+    res.status(403).json({ detail: "Only Super Administrators can access SMTP and Email Configuration." });
+    return;
+  }
+  next();
+}
+function createSmtpRouter(db) {
+  const router = express10.Router();
+  const requireAuth = createAuthMiddleware(db);
+  router.use(requireAuth, requireSuperAdmin2);
+  router.get("/config", async (_req, res) => {
+    const config = await getPublicSmtpConfig(db);
+    res.json({ config });
+  });
+  router.put("/config", async (req, res) => {
+    const actor = req.authUser;
+    const body = req.body ?? {};
+    try {
+      const config = await saveSmtpConfig(db, body, actor.id);
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: "SMTP_CONFIG_SAVED",
+        entityType: "smtp_configurations",
+        entityId: config.id ?? void 0,
+        afterState: {
+          smtpHost: config.smtpHost,
+          smtpPort: config.smtpPort,
+          encryption: config.encryption,
+          smtpUsername: config.smtpUsername,
+          senderName: config.senderName,
+          senderEmail: config.senderEmail,
+          replyToEmail: config.replyToEmail,
+          connectionTimeoutSec: config.connectionTimeoutSec,
+          validateCertificates: config.validateCertificates,
+          isEnabled: config.isEnabled,
+          passwordUpdated: Boolean(body.smtpPassword && body.smtpPassword.length > 0),
+          passwordCleared: Boolean(body.clearPassword)
+        },
+        req
+      });
+      res.json({ config });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid SMTP configuration.";
+      if (msg.startsWith("VALIDATION:")) {
+        res.status(400).json({ detail: msg.slice("VALIDATION:".length) });
+        return;
+      }
+      res.status(500).json({ detail: "Failed to save SMTP configuration." });
+    }
+  });
+  router.patch("/config/status", async (req, res) => {
+    const actor = req.authUser;
+    const isEnabled = Boolean(req.body?.isEnabled);
+    try {
+      const config = await setSmtpEnabled(db, isEnabled, actor.id);
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: isEnabled ? "SMTP_ENABLED" : "SMTP_DISABLED",
+        entityType: "smtp_configurations",
+        entityId: config.id ?? void 0,
+        afterState: { isEnabled },
+        req
+      });
+      res.json({ config });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Unable to update SMTP status.";
+      if (msg.startsWith("VALIDATION:")) {
+        res.status(400).json({ detail: msg.slice("VALIDATION:".length) });
+        return;
+      }
+      res.status(500).json({ detail: "Failed to update SMTP status." });
+    }
+  });
+  router.post("/test-connection", async (req, res) => {
+    const actor = req.authUser;
+    const override = req.body && typeof req.body === "object" && req.body.smtpHost ? req.body : void 0;
+    const result = await testSmtpConnection(db, override);
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "SMTP_CONNECTION_TESTED",
+      entityType: "smtp_configurations",
+      afterState: { ok: result.ok, status: result.status, message: result.message },
+      req
+    });
+    res.status(result.ok ? 200 : 422).json(result);
+  });
+  router.post("/send-test-email", async (req, res) => {
+    const actor = req.authUser;
+    const recipientEmail = String(req.body?.recipientEmail || "").trim();
+    if (!isValidEmail(recipientEmail)) {
+      res.status(400).json({ detail: "A valid recipient email address is required." });
+      return;
+    }
+    const override = req.body?.smtpHost ? req.body : void 0;
+    const result = await sendTestEmail(db, {
+      recipientEmail,
+      actorUserId: actor.id,
+      actorName: actor.fullName,
+      overrideInput: override
+    });
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "SMTP_TEST_EMAIL_SENT",
+      entityType: "email_delivery_logs",
+      entityId: result.logId ?? void 0,
+      afterState: { recipientEmail, ok: result.ok, status: result.status },
+      req
+    });
+    res.status(result.ok ? 200 : 422).json(result);
+  });
+  router.get("/notifications", async (_req, res) => {
+    const rows = await db.query(
+      `SELECT * FROM email_notification_settings`
+    );
+    const orderMap = new Map(EMAIL_NOTIFICATION_EVENTS.map((e, i) => [e.eventKey, i]));
+    const sorted = rows.map((r) => ({
+      eventKey: String(r.event_key),
+      eventName: String(r.event_name),
+      description: String(r.description || ""),
+      isEnabled: Boolean(r.is_enabled),
+      recipientScope: String(r.recipient_scope),
+      updatedAt: r.updated_at ? String(r.updated_at) : null
+    })).sort((a, b) => (orderMap.get(a.eventKey) ?? 99) - (orderMap.get(b.eventKey) ?? 99));
+    res.json({ settings: sorted });
+  });
+  router.patch("/notifications/:eventKey", async (req, res) => {
+    const actor = req.authUser;
+    const eventKey = String(req.params.eventKey);
+    const existing = await db.queryOne(
+      `SELECT * FROM email_notification_settings WHERE event_key = $1`,
+      [eventKey]
+    );
+    if (!existing) {
+      res.status(404).json({ detail: "Notification event not found." });
+      return;
+    }
+    const { isEnabled, recipientScope } = req.body ?? {};
+    const nextScope = recipientScope && ["TARGET_USER", "ADMINS", "COORDINATORS", "ALL_ACTIVE_USERS"].includes(String(recipientScope)) ? String(recipientScope) : String(existing.recipient_scope);
+    const nextEnabled = isEnabled !== void 0 ? isEnabled ? 1 : 0 : Number(existing.is_enabled);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await db.execute(
+      `UPDATE email_notification_settings SET is_enabled = $1, recipient_scope = $2, updated_by = $3, updated_at = $4 WHERE event_key = $5`,
+      [nextEnabled, nextScope, actor.id, now, eventKey]
+    );
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "EMAIL_NOTIFICATION_SETTING_UPDATED",
+      entityType: "email_notification_settings",
+      afterState: { eventKey, isEnabled: Boolean(nextEnabled), recipientScope: nextScope },
+      req
+    });
+    res.json({ ok: true, eventKey, isEnabled: Boolean(nextEnabled), recipientScope: nextScope });
+  });
+  router.get("/templates", async (_req, res) => {
+    const rows = await db.query(
+      `SELECT t.event_key, t.subject_template, t.body_template, t.sender_name, t.updated_at,
+              s.event_name, s.description, s.is_enabled
+       FROM email_templates t
+       LEFT JOIN email_notification_settings s ON s.event_key = t.event_key`
+    );
+    const orderMap = new Map(EMAIL_NOTIFICATION_EVENTS.map((e, i) => [e.eventKey, i]));
+    const templates = rows.map((r) => ({
+      eventKey: String(r.event_key),
+      eventName: String(r.event_name || r.event_key),
+      description: String(r.description || ""),
+      isEnabled: r.is_enabled != null ? Boolean(r.is_enabled) : true,
+      subjectTemplate: String(r.subject_template),
+      bodyTemplate: String(r.body_template),
+      senderName: String(r.sender_name || DEFAULT_SENDER_NAME),
+      updatedAt: r.updated_at ? String(r.updated_at) : null
+    })).sort((a, b) => (orderMap.get(a.eventKey) ?? 99) - (orderMap.get(b.eventKey) ?? 99));
+    res.json({
+      templates,
+      availablePlaceholders: [
+        "{{user_name}}",
+        "{{campaign_year}}",
+        "{{campaign_round}}",
+        "{{submission_date}}",
+        "{{system_name}}",
+        "{{reset_link}}"
+      ]
+    });
+  });
+  router.put("/templates/:eventKey", async (req, res) => {
+    const actor = req.authUser;
+    const eventKey = String(req.params.eventKey);
+    const existing = await db.queryOne(`SELECT event_key FROM email_templates WHERE event_key = $1`, [eventKey]);
+    if (!existing) {
+      res.status(404).json({ detail: "Email template not found." });
+      return;
+    }
+    const { subjectTemplate, bodyTemplate, senderName } = req.body ?? {};
+    if (!subjectTemplate || !String(subjectTemplate).trim() || !bodyTemplate || !String(bodyTemplate).trim()) {
+      res.status(400).json({ detail: "Email subject and body templates are required." });
+      return;
+    }
+    const cleanSender = senderName ? String(senderName).replace(/[\r\n]+/g, " ").trim() : DEFAULT_SENDER_NAME;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await db.execute(
+      `UPDATE email_templates SET subject_template = $1, body_template = $2, sender_name = $3, updated_by = $4, updated_at = $5 WHERE event_key = $6`,
+      [String(subjectTemplate).trim(), String(bodyTemplate).trim(), cleanSender, actor.id, now, eventKey]
+    );
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "EMAIL_TEMPLATE_UPDATED",
+      entityType: "email_templates",
+      afterState: { eventKey, senderName: cleanSender },
+      req
+    });
+    res.json({ ok: true });
+  });
+  router.post("/templates/:eventKey/preview", async (req, res) => {
+    const { subjectTemplate, bodyTemplate, senderName } = req.body ?? {};
+    const sampleVars = {
+      user_name: "Dr. Tolosa Regassa",
+      username: "tolosa.regassa",
+      campaign_year: "2026",
+      campaign_round: "Round 1",
+      submission_date: (/* @__PURE__ */ new Date()).toISOString().slice(0, 16).replace("T", " ") + " UTC",
+      system_name: "OHB-PCMS",
+      reset_link: "https://pcms.ohb.gov.et/reset?token=SAMPLE_TOKEN_PREVIEW",
+      file_name: "Oromia_Day1_SIA_Workbook.xlsx",
+      imported_count: "258",
+      error_summary: "2 woredas pending approval before daily cut-off.",
+      alert_title: "Cold-Chain Wastage Threshold Exceeded",
+      alert_severity: "CRITICAL",
+      maintenance_window: "Saturday 22:00 \u2013 23:30 EAT (database index optimization)"
+    };
+    const subject = interpolateTemplate(String(subjectTemplate || ""), sampleVars);
+    const bodyText = interpolateTemplate(String(bodyTemplate || ""), sampleVars);
+    const rendered = renderOhbEmailHtml({
+      senderName: String(senderName || DEFAULT_SENDER_NAME),
+      subject,
+      bodyText,
+      campaignYear: sampleVars.campaign_year,
+      campaignRound: sampleVars.campaign_round
+    });
+    res.json({ subject, ...rendered });
+  });
+  router.get("/logs", async (req, res) => {
+    const page = Math.max(1, Number(req.query.page || 1));
+    const pageSize = Math.max(5, Math.min(100, Number(req.query.pageSize || 20)));
+    const search = req.query.search ? String(req.query.search).trim() : "";
+    const status = req.query.status ? String(req.query.status).trim() : "";
+    const notificationType = req.query.notificationType ? String(req.query.notificationType).trim() : "";
+    const dateFrom = req.query.dateFrom ? String(req.query.dateFrom).trim() : "";
+    const dateTo = req.query.dateTo ? String(req.query.dateTo).trim() : "";
+    const clauses = ["1=1"];
+    const params = [];
+    let idx = 1;
+    if (search) {
+      clauses.push(`(LOWER(recipient_email) LIKE LOWER($${idx}) OR LOWER(subject) LIKE LOWER($${idx}) OR LOWER(COALESCE(error_message,'')) LIKE LOWER($${idx}))`);
+      params.push(`%${search}%`);
+      idx++;
+    }
+    if (status && ["QUEUED", "SENT", "DELIVERY_CONFIRMED", "FAILED"].includes(status)) {
+      clauses.push(`delivery_status = $${idx++}`);
+      params.push(status);
+    }
+    if (notificationType) {
+      clauses.push(`notification_type = $${idx++}`);
+      params.push(notificationType);
+    }
+    if (dateFrom) {
+      clauses.push(`substr(CAST(created_at AS TEXT), 1, 10) >= $${idx++}`);
+      params.push(dateFrom);
+    }
+    if (dateTo) {
+      clauses.push(`substr(CAST(created_at AS TEXT), 1, 10) <= $${idx++}`);
+      params.push(dateTo);
+    }
+    const where = clauses.join(" AND ");
+    const countRow = await db.queryOne(
+      `SELECT COUNT(*) AS total FROM email_delivery_logs WHERE ${where}`,
+      params
+    );
+    const total = Number(countRow?.total || 0);
+    const offset = (page - 1) * pageSize;
+    const logs = await db.query(
+      `SELECT id, recipient_email, recipient_name, subject, notification_type,
+              delivery_status, attempt_count, provider_message_id, smtp_response,
+              error_message, created_at, sent_at, confirmed_at
+       FROM email_delivery_logs
+       WHERE ${where}
+       ORDER BY id DESC
+       LIMIT $${idx++} OFFSET $${idx++}`,
+      [...params, pageSize, offset]
+    );
+    const statusCounts = await db.query(
+      `SELECT delivery_status, COUNT(*) AS cnt FROM email_delivery_logs GROUP BY delivery_status`
+    );
+    const stats = {
+      queued: Number(statusCounts.find((s) => s.delivery_status === "QUEUED")?.cnt || 0),
+      sent: Number(statusCounts.find((s) => s.delivery_status === "SENT")?.cnt || 0),
+      confirmed: Number(statusCounts.find((s) => s.delivery_status === "DELIVERY_CONFIRMED")?.cnt || 0),
+      failed: Number(statusCounts.find((s) => s.delivery_status === "FAILED")?.cnt || 0)
+    };
+    res.json({ logs, total, page, pageSize, stats });
+  });
+  router.post("/dispatch-event", async (req, res) => {
+    const actor = req.authUser;
+    const { eventKey, messageSummary, campaignId } = req.body ?? {};
+    if (!["REPORTING_DEADLINE_REMINDER", "SYSTEM_MAINTENANCE"].includes(String(eventKey))) {
+      res.status(400).json({ detail: "Only REPORTING_DEADLINE_REMINDER or SYSTEM_MAINTENANCE can be dispatched manually." });
+      return;
+    }
+    let campaignYear = "";
+    let campaignRound = "";
+    let pendingSummary = String(messageSummary || "").trim();
+    if (eventKey === "REPORTING_DEADLINE_REMINDER") {
+      const camp = campaignId ? await db.queryOne(
+        `SELECT id, campaign_year, round_label, round_number FROM campaigns WHERE id = $1`,
+        [Number(campaignId)]
+      ) : await db.queryOne(
+        `SELECT id, campaign_year, round_label, round_number FROM campaigns WHERE status = 'ACTIVE' ORDER BY campaign_year DESC, round_number ASC LIMIT 1`
+      );
+      if (camp) {
+        campaignYear = String(camp.campaign_year);
+        campaignRound = camp.round_label || `Round ${camp.round_number}`;
+        if (!pendingSummary) {
+          const stats = await db.queryOne(
+            `SELECT COUNT(*) AS total_reports, SUM(CASE WHEN status = 'DRAFT' THEN 1 ELSE 0 END) AS draft_reports
+             FROM daily_reports WHERE campaign_id = $1 AND settlement_id IS NULL`,
+            [camp.id]
+          );
+          pendingSummary = `${Number(stats?.draft_reports || 0)} draft report(s) pending submission out of ${Number(stats?.total_reports || 0)} logged woreda reports.`;
+        }
+      }
+    }
+    if (eventKey === "SYSTEM_MAINTENANCE" && !pendingSummary) {
+      res.status(400).json({ detail: "Please provide the maintenance schedule/message before dispatching." });
+      return;
+    }
+    const result = await sendEmailNotification(db, {
+      eventKey,
+      variables: {
+        campaign_year: campaignYear || void 0,
+        campaign_round: campaignRound || void 0,
+        error_summary: pendingSummary,
+        maintenance_window: pendingSummary
+      },
+      triggeredByUserId: actor.id
+    });
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: `EMAIL_EVENT_DISPATCHED_${eventKey}`,
+      entityType: "email_delivery_logs",
+      afterState: result,
+      req
+    });
+    res.json(result);
+  });
+  return router;
+}
+
 // server/routes/surveillance.ts
-import express8 from "express";
+import express11 from "express";
 function createSurveillanceRouter(db) {
-  const router = express8.Router();
+  const router = express11.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible("surveillance"));
   router.get("/", requirePermission("surveillance:read"), async (req, res) => {
     const user = req.authUser;
     const canReadSensitive = user.permissions.includes("surveillance:sensitive_read");
@@ -4926,12 +13517,173 @@ function createSurveillanceRouter(db) {
 }
 
 // server/routes/users.ts
-import crypto3 from "node:crypto";
-import express9 from "express";
+import crypto5 from "node:crypto";
+import express12 from "express";
+var VALID_SCOPES = /* @__PURE__ */ new Set(["NATIONAL", "REGION", "ZONE", "WOREDA", "SETTLEMENT"]);
+async function normalizeAndValidateAssignments(db, actor, roleCode, rawAssignments) {
+  const list = Array.isArray(rawAssignments) ? rawAssignments : [];
+  if (roleCode !== "SUPER_ADMIN" && list.length === 0) {
+    return { ok: false, status: 400, detail: "At least one geographical assignment is required for this role." };
+  }
+  const normalized = [];
+  const actorIsNationalOrSuper = isNationalOrSuper(actor);
+  for (const raw of list) {
+    const scope = String(raw?.scopeLevel || "").toUpperCase();
+    if (!VALID_SCOPES.has(scope)) {
+      return { ok: false, status: 400, detail: `Invalid geographical scope_level: ${scope}` };
+    }
+    const scopeLevel = scope;
+    if (scopeLevel === "NATIONAL") {
+      if (!actorIsNationalOrSuper) {
+        return { ok: false, status: 403, detail: "You cannot assign NATIONAL scope outside your regional/zone jurisdiction." };
+      }
+      normalized.push({ scopeLevel: "NATIONAL", regionId: null, zoneId: null, woredaId: null, settlementId: null });
+      continue;
+    }
+    if (scopeLevel === "REGION") {
+      const regionId = Number(raw.regionId);
+      if (!regionId) return { ok: false, status: 400, detail: "regionId is required for REGION scope." };
+      const reg = await db.queryOne(`SELECT id FROM regions WHERE id = $1`, [regionId]);
+      if (!reg) return { ok: false, status: 400, detail: `Region id=${regionId} not found.` };
+      if (!actorIsNationalOrSuper && !actor.assignments.some((a) => a.scope_level === "REGION" && a.region_id === regionId)) {
+        return { ok: false, status: 403, detail: "Access denied: cannot assign a Region outside your assigned scope." };
+      }
+      normalized.push({ scopeLevel: "REGION", regionId, zoneId: null, woredaId: null, settlementId: null });
+      continue;
+    }
+    if (scopeLevel === "ZONE") {
+      const zoneId = Number(raw.zoneId);
+      if (!zoneId) return { ok: false, status: 400, detail: "zoneId is required for ZONE scope." };
+      const zRow = await db.queryOne(`SELECT id, region_id FROM zones WHERE id = $1`, [zoneId]);
+      if (!zRow) return { ok: false, status: 400, detail: `Zone id=${zoneId} not found.` };
+      if (!actorIsNationalOrSuper) {
+        const hasZoneAccess = actor.assignments.some(
+          (a) => a.scope_level === "REGION" && a.region_id === zRow.region_id || a.scope_level === "ZONE" && a.zone_id === zRow.id
+        );
+        if (!hasZoneAccess) {
+          return { ok: false, status: 403, detail: "Access denied: cannot assign a Zone outside your jurisdiction." };
+        }
+      }
+      normalized.push({ scopeLevel: "ZONE", regionId: zRow.region_id, zoneId: zRow.id, woredaId: null, settlementId: null });
+      continue;
+    }
+    if (scopeLevel === "WOREDA") {
+      const woredaId = Number(raw.woredaId);
+      if (!woredaId) return { ok: false, status: 400, detail: "woredaId is required for WOREDA scope." };
+      const wRow = await db.queryOne(
+        `SELECT w.id, w.zone_id, z.region_id FROM woredas w JOIN zones z ON z.id = w.zone_id WHERE w.id = $1`,
+        [woredaId]
+      );
+      if (!wRow) return { ok: false, status: 400, detail: `Woreda id=${woredaId} not found.` };
+      if (!await canAccessWoreda(db, actor, wRow.id)) {
+        return { ok: false, status: 403, detail: "Access denied: cannot assign a Woreda outside your jurisdiction." };
+      }
+      normalized.push({ scopeLevel: "WOREDA", regionId: wRow.region_id, zoneId: wRow.zone_id, woredaId: wRow.id, settlementId: null });
+      continue;
+    }
+    const settlementId = Number(raw.settlementId);
+    if (!settlementId) return { ok: false, status: 400, detail: "settlementId is required for SETTLEMENT scope." };
+    const sRow = await db.queryOne(
+      `SELECT s.id, s.woreda_id, w.zone_id, z.region_id
+       FROM settlements s
+       JOIN woredas w ON w.id = s.woreda_id
+       JOIN zones z ON z.id = w.zone_id
+       WHERE s.id = $1`,
+      [settlementId]
+    );
+    if (!sRow) return { ok: false, status: 400, detail: `Settlement id=${settlementId} not found.` };
+    if (!await canAccessSettlement(db, actor, sRow.id)) {
+      return { ok: false, status: 403, detail: "Access denied: cannot assign a Settlement outside your jurisdiction." };
+    }
+    normalized.push({
+      scopeLevel: "SETTLEMENT",
+      regionId: sRow.region_id,
+      zoneId: sRow.zone_id,
+      woredaId: sRow.woreda_id,
+      settlementId: sRow.id
+    });
+  }
+  return { ok: true, assignments: normalized };
+}
+function validateActorRoleGovernance(actor, requestedRoleCode) {
+  if (requestedRoleCode === "SUPER_ADMIN" && actor.roleCode !== "SUPER_ADMIN") {
+    return "Only a Super Administrator can create or assign the SUPER_ADMIN role.";
+  }
+  if (actor.roleCode === "REGIONAL_COORDINATOR" && ["SUPER_ADMIN", "REGIONAL_ADMIN"].includes(requestedRoleCode)) {
+    return "Regional Coordinators cannot assign SUPER_ADMIN or REGIONAL_ADMIN roles.";
+  }
+  if (actor.roleCode === "WOREDA_ADMIN" && ["SUPER_ADMIN", "REGIONAL_ADMIN", "REGIONAL_COORDINATOR", "ZONE_COORDINATOR"].includes(requestedRoleCode)) {
+    return "Woreda Administrators cannot assign higher administrative or coordinator roles.";
+  }
+  return null;
+}
+async function getTargetUserSnapshot(db, targetId) {
+  const user = await db.queryOne(
+    `SELECT u.id, u.username, u.email, u.full_name, u.phone_number, u.role_id,
+            r.code AS role_code, r.name AS role_name, u.is_active
+     FROM users u
+     JOIN roles r ON r.id = u.role_id
+     WHERE u.id = $1`,
+    [targetId]
+  );
+  if (!user) return null;
+  const assignments = await db.query(
+    `SELECT uga.id, uga.scope_level, uga.region_id, uga.zone_id, uga.woreda_id, uga.settlement_id,
+            rg.name AS region_name, zn.name AS zone_name, wr.name AS woreda_name, st.name AS settlement_name
+     FROM user_geographical_assignments uga
+     LEFT JOIN regions rg ON rg.id = uga.region_id
+     LEFT JOIN zones zn ON zn.id = uga.zone_id
+     LEFT JOIN woredas wr ON wr.id = uga.woreda_id
+     LEFT JOIN settlements st ON st.id = uga.settlement_id
+     WHERE uga.user_id = $1`,
+    [targetId]
+  );
+  return { ...user, assignments };
+}
+async function actorCanManageTargetUser(db, actor, target) {
+  if (actor.roleCode === "SUPER_ADMIN") return { ok: true };
+  if (target.role_code === "SUPER_ADMIN") {
+    return {
+      ok: false,
+      status: 403,
+      detail: "Protected account: Regional Administrators and Coordinators cannot modify, deactivate, or reset Super Administrator accounts."
+    };
+  }
+  if (actor.roleCode === "REGIONAL_COORDINATOR" && target.role_code === "REGIONAL_ADMIN") {
+    return {
+      ok: false,
+      status: 403,
+      detail: "Regional Coordinators cannot modify Regional Administrator accounts."
+    };
+  }
+  if (isNationalOrSuper(actor)) return { ok: true };
+  if (target.assignments.some((a) => a.scope_level === "NATIONAL")) {
+    return { ok: false, status: 403, detail: "Cannot manage a user with National/Global assignment." };
+  }
+  for (const ta of target.assignments) {
+    if (ta.scope_level === "REGION" && ta.region_id) {
+      if (actor.assignments.some((aa) => aa.scope_level === "REGION" && aa.region_id === ta.region_id)) {
+        return { ok: true };
+      }
+    } else if (ta.scope_level === "ZONE" && ta.zone_id) {
+      if (actor.assignments.some(
+        (aa) => aa.scope_level === "REGION" && aa.region_id === ta.region_id || aa.scope_level === "ZONE" && aa.zone_id === ta.zone_id
+      )) {
+        return { ok: true };
+      }
+    } else if (ta.scope_level === "WOREDA" && ta.woreda_id) {
+      if (await canAccessWoreda(db, actor, ta.woreda_id)) return { ok: true };
+    } else if (ta.scope_level === "SETTLEMENT" && ta.settlement_id) {
+      if (await canAccessSettlement(db, actor, ta.settlement_id)) return { ok: true };
+    }
+  }
+  return { ok: false, status: 403, detail: "Access denied: target user is outside your assigned geographical jurisdiction." };
+}
 function createUsersRouter(db) {
-  const router = express9.Router();
+  const router = express12.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible("users"));
   router.get("/roles", requirePermission("user:read"), async (_req, res) => {
     const roles = await db.query(
       `SELECT r.id, r.code, r.name, r.description, r.is_read_only,
@@ -4976,11 +13728,12 @@ function createUsersRouter(db) {
       const myZones = new Set(user.assignments.map((a) => a.zone_id).filter(Boolean));
       const myWoredas = new Set(user.assignments.map((a) => a.woreda_id).filter(Boolean));
       const myRegions = new Set(user.assignments.map((a) => a.region_id).filter(Boolean));
-      enriched = enriched.filter(
-        (u) => u.assignments.some(
+      enriched = enriched.filter((u) => {
+        if (u.role_code === "SUPER_ADMIN") return false;
+        return u.assignments.some(
           (a) => a.region_id && myRegions.has(a.region_id) || a.zone_id && myZones.has(a.zone_id) || a.woreda_id && myWoredas.has(a.woreda_id)
-        )
-      );
+        );
+      });
     }
     res.json({ users: enriched });
   });
@@ -4991,8 +13744,9 @@ function createUsersRouter(db) {
       res.status(400).json({ detail: "Username, email, fullName, roleCode, and password (min 8 chars) are required." });
       return;
     }
-    if (roleCode === "SUPER_ADMIN" && actor.roleCode !== "SUPER_ADMIN") {
-      res.status(403).json({ detail: "Only a Super Administrator can create another Super Administrator." });
+    const govError = validateActorRoleGovernance(actor, String(roleCode));
+    if (govError) {
+      res.status(403).json({ detail: govError });
       return;
     }
     const role = await db.queryOne(`SELECT id FROM roles WHERE code = $1`, [String(roleCode)]);
@@ -5008,9 +13762,9 @@ function createUsersRouter(db) {
       res.status(409).json({ detail: "Username or email already exists." });
       return;
     }
-    const assignList = Array.isArray(assignments) ? assignments : [];
-    if (roleCode !== "SUPER_ADMIN" && assignList.length === 0) {
-      res.status(400).json({ detail: "At least one geographical assignment is required for this role." });
+    const geoCheck = await normalizeAndValidateAssignments(db, actor, String(roleCode), assignments);
+    if (!geoCheck.ok) {
+      res.status(geoCheck.status).json({ detail: geoCheck.detail });
       return;
     }
     const newUserId = await db.transaction(async (tx) => {
@@ -5026,19 +13780,11 @@ function createUsersRouter(db) {
           role.id
         ]
       );
-      for (const a of assignList) {
+      for (const a of geoCheck.assignments) {
         await tx.execute(
           `INSERT INTO user_geographical_assignments (user_id, scope_level, region_id, zone_id, woreda_id, settlement_id, assigned_by)
            VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [
-            uid,
-            a.scopeLevel,
-            a.regionId ?? null,
-            a.zoneId ?? null,
-            a.woredaId ?? null,
-            a.settlementId ?? null,
-            actor.id
-          ]
+          [uid, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, actor.id]
         );
       }
       return uid;
@@ -5049,77 +13795,114 @@ function createUsersRouter(db) {
       action: "USER_CREATED",
       entityType: "users",
       entityId: newUserId,
-      afterState: { username, roleCode, assignments: assignList },
+      afterState: { username, roleCode, assignments: geoCheck.assignments },
       req
     });
+    void sendEmailNotification(db, {
+      eventKey: "NEW_USER_CREATED",
+      recipients: [{ email: String(email).trim().toLowerCase(), name: String(fullName).trim() }],
+      variables: {
+        user_name: String(fullName).trim(),
+        username: String(username).trim()
+      },
+      dedupKey: `user_created:${newUserId}`,
+      triggeredByUserId: actor.id
+    }).catch(() => void 0);
     res.status(201).json({ id: newUserId });
   });
   router.put("/:id", requirePermission("user:manage"), async (req, res) => {
     const actor = req.authUser;
     const targetId = Number(req.params.id);
-    const target = await db.queryOne(
-      `SELECT id, username, role_id, is_active FROM users WHERE id = $1`,
-      [targetId]
-    );
+    const target = await getTargetUserSnapshot(db, targetId);
     if (!target) {
       res.status(404).json({ detail: "User not found." });
       return;
     }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
     const { fullName, phoneNumber, roleCode, assignments } = req.body ?? {};
     let nextRoleId = target.role_id;
+    const nextRoleCode = roleCode ? String(roleCode) : target.role_code;
     if (roleCode) {
-      if (roleCode === "SUPER_ADMIN" && actor.roleCode !== "SUPER_ADMIN") {
-        res.status(403).json({ detail: "Only Super Administrator can assign SUPER_ADMIN role." });
+      const govError = validateActorRoleGovernance(actor, nextRoleCode);
+      if (govError) {
+        res.status(403).json({ detail: govError });
         return;
       }
-      const role = await db.queryOne(`SELECT id FROM roles WHERE code = $1`, [String(roleCode)]);
+      const role = await db.queryOne(`SELECT id FROM roles WHERE code = $1`, [nextRoleCode]);
       if (!role) {
         res.status(400).json({ detail: "Invalid role code." });
         return;
       }
       nextRoleId = role.id;
     }
+    let normalizedAssignments = null;
+    if (Array.isArray(assignments)) {
+      const geoCheck = await normalizeAndValidateAssignments(db, actor, nextRoleCode, assignments);
+      if (!geoCheck.ok) {
+        res.status(geoCheck.status).json({ detail: geoCheck.detail });
+        return;
+      }
+      normalizedAssignments = geoCheck.assignments;
+    }
     await db.transaction(async (tx) => {
+      const nextPhone = phoneNumber !== void 0 ? phoneNumber ? String(phoneNumber).trim() : null : target.phone_number;
       await tx.execute(
         `UPDATE users SET full_name = COALESCE($1, full_name), phone_number = $2, role_id = $3, updated_at = $4 WHERE id = $5`,
-        [fullName ? String(fullName).trim() : null, phoneNumber ? String(phoneNumber).trim() : null, nextRoleId, (/* @__PURE__ */ new Date()).toISOString(), targetId]
+        [fullName ? String(fullName).trim() : null, nextPhone, nextRoleId, (/* @__PURE__ */ new Date()).toISOString(), targetId]
       );
-      if (Array.isArray(assignments)) {
+      if (normalizedAssignments !== null) {
         await tx.execute(`DELETE FROM user_geographical_assignments WHERE user_id = $1`, [targetId]);
-        for (const a of assignments) {
+        for (const a of normalizedAssignments) {
           await tx.execute(
             `INSERT INTO user_geographical_assignments (user_id, scope_level, region_id, zone_id, woreda_id, settlement_id, assigned_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-            [
-              targetId,
-              a.scopeLevel,
-              a.regionId ?? null,
-              a.zoneId ?? null,
-              a.woredaId ?? null,
-              a.settlementId ?? null,
-              actor.id
-            ]
+            [targetId, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, actor.id]
           );
         }
       }
     });
+    const updatedTarget = await getTargetUserSnapshot(db, targetId);
+    const roleOrGeoChanged = Boolean(roleCode && roleCode !== target.role_code) || normalizedAssignments !== null;
     await recordAuditLog(db, {
       actorUserId: actor.id,
       actorUsername: actor.username,
-      action: "USER_UPDATED",
+      action: roleOrGeoChanged ? "USER_ROLE_GEO_UPDATED" : "USER_UPDATED",
       entityType: "users",
       entityId: targetId,
-      beforeState: target,
-      afterState: { fullName, phoneNumber, roleCode, assignments },
+      beforeState: {
+        username: target.username,
+        previousRole: target.role_code,
+        previousAssignments: target.assignments
+      },
+      afterState: {
+        username: target.username,
+        newRole: updatedTarget?.role_code ?? nextRoleCode,
+        newAssignments: updatedTarget?.assignments ?? target.assignments,
+        fullName: updatedTarget?.full_name
+      },
       req
     });
-    res.json({ ok: true });
+    res.json({ ok: true, user: updatedTarget });
   });
   router.patch("/:id/status", requirePermission("user:manage"), async (req, res) => {
     const actor = req.authUser;
     const targetId = Number(req.params.id);
     if (targetId === actor.id) {
       res.status(400).json({ detail: "You cannot deactivate your own account." });
+      return;
+    }
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: "User not found." });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
       return;
     }
     const { isActive } = req.body ?? {};
@@ -5137,7 +13920,8 @@ function createUsersRouter(db) {
       action: activeInt ? "USER_ACTIVATED" : "USER_DEACTIVATED",
       entityType: "users",
       entityId: targetId,
-      afterState: { isActive: Boolean(activeInt) },
+      beforeState: { username: target.username, roleCode: target.role_code, isActive: Boolean(target.is_active) },
+      afterState: { username: target.username, roleCode: target.role_code, isActive: Boolean(activeInt) },
       req
     });
     res.json({ ok: true });
@@ -5145,12 +13929,17 @@ function createUsersRouter(db) {
   router.post("/:id/password-reset-token", requirePermission("user:manage"), async (req, res) => {
     const actor = req.authUser;
     const targetId = Number(req.params.id);
-    const target = await db.queryOne(`SELECT id, username FROM users WHERE id = $1`, [targetId]);
+    const target = await getTargetUserSnapshot(db, targetId);
     if (!target) {
       res.status(404).json({ detail: "User not found." });
       return;
     }
-    const rawToken = crypto3.randomBytes(24).toString("base64url");
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
+    const rawToken = crypto5.randomBytes(24).toString("base64url");
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1e3).toISOString();
     await db.execute(
       `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at, created_by)
@@ -5163,12 +13952,36 @@ function createUsersRouter(db) {
       action: "PASSWORD_RESET_TOKEN_ISSUED",
       entityType: "users",
       entityId: targetId,
+      afterState: { targetUsername: target.username, targetRole: target.role_code },
       req
     });
+    const baseAppUrl = (process.env.APP_URL || `${req.protocol}://${req.get("host") || "localhost:3000"}`).replace(/\/$/, "");
+    void sendEmailNotification(db, {
+      eventKey: "ADMIN_PASSWORD_RESET",
+      recipients: [{ email: target.email, name: target.full_name }],
+      variables: {
+        user_name: target.full_name,
+        username: target.username,
+        reset_link: `${baseAppUrl}/?resetToken=${encodeURIComponent(rawToken)}`
+      },
+      secretsToRedact: [rawToken],
+      triggeredByUserId: actor.id
+    }).catch(() => void 0);
     res.json({ resetToken: rawToken, expiresAt, username: target.username });
   });
   router.get("/:id/sessions", requirePermission("user:read"), async (req, res) => {
+    const actor = req.authUser;
     const targetId = Number(req.params.id);
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: "User not found." });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
     const sessions = await db.query(
       `SELECT id, ip_address, user_agent, created_at, expires_at, revoked_at
        FROM user_sessions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`,
@@ -5179,6 +13992,16 @@ function createUsersRouter(db) {
   router.post("/:id/sessions/revoke-all", requirePermission("user:manage"), async (req, res) => {
     const actor = req.authUser;
     const targetId = Number(req.params.id);
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: "User not found." });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
     await db.execute(`UPDATE user_sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`, [
       (/* @__PURE__ */ new Date()).toISOString(),
       targetId
@@ -5189,6 +14012,7 @@ function createUsersRouter(db) {
       action: "USER_SESSIONS_REVOKED_ALL",
       entityType: "users",
       entityId: targetId,
+      afterState: { targetUsername: target.username },
       req
     });
     res.json({ ok: true });
@@ -5197,11 +14021,12 @@ function createUsersRouter(db) {
 }
 
 // server/routes/vaccines.ts
-import express10 from "express";
+import express13 from "express";
 function createVaccinesRouter(db) {
-  const router = express10.Router();
+  const router = express13.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
+  router.use(requireSettingVisible("vaccines"));
   router.get("/inventory", requirePermission("vaccine:read"), async (req, res) => {
     const user = req.authUser;
     const campaignId = Number(req.query.campaignId || 1);
@@ -5351,48 +14176,162 @@ function createVaccinesRouter(db) {
 }
 
 // server.ts
+function getAllowedCorsOrigins() {
+  const raw = process.env.CORS_ORIGINS || process.env.CORS_ORIGIN || "";
+  const parsed = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (process.env.APP_URL) parsed.push(process.env.APP_URL.trim());
+  return Array.from(new Set(parsed));
+}
 async function startServer() {
-  const db = getDb();
+  if (process.env.TIMEZONE) {
+    process.env.TZ = process.env.TIMEZONE;
+  }
+  const db = await initDb();
   await ensureSchema(db);
   await seedDatabase(db);
-  const app = express11();
+  const app = express14();
   app.set("trust proxy", 1);
-  app.use(express11.json({ limit: "10mb" }));
-  app.get("/api/v1/health", (_req, res) => {
-    res.json({ status: "ok", dialect: db.dialect, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
+  app.use(express14.json({ limit: `${Math.max(10, Number(process.env.MAX_UPLOAD_SIZE_MB || 25))}mb` }));
+  const allowedOrigins = getAllowedCorsOrigins();
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && allowedOrigins.includes(origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Authorization,Content-Type,X-Requested-With");
+      if (req.method === "OPTIONS") {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
   });
-  app.use("/api/v1/auth", createAuthRouter(db));
-  app.use("/api/v1/users", createUsersRouter(db));
-  app.use("/api/v1/geography", createGeographyRouter(db));
-  app.use("/api/v1/campaigns", createCampaignsRouter(db));
-  app.use("/api/v1/reports", createReportsRouter(db));
-  app.use("/api/v1/vaccines", createVaccinesRouter(db));
-  app.use("/api/v1/security-areas", createSecurityAreasRouter(db));
-  app.use("/api/v1/surveillance", createSurveillanceRouter(db));
-  app.use("/api/v1/zero-dose", createZeroDoseRouter(db));
-  app.use("/api/v1/operations", createTeamsAndSocMobRouter(db));
-  app.use("/api/v1/imports", createImportsRouter(db));
-  app.use("/api/v1/admin", createAdminRouter(db));
+  const mountApi = (prefix) => {
+    app.get(`${prefix}/health`, (_req, res) => {
+      res.json({
+        status: "ok",
+        app: process.env.APP_NAME || "OHB-PCMS",
+        env: process.env.APP_ENV || process.env.NODE_ENV || "development",
+        dialect: db.dialect,
+        timezone: process.env.TIMEZONE || "Africa/Addis_Ababa",
+        timestamp: (/* @__PURE__ */ new Date()).toISOString()
+      });
+    });
+    app.use(`${prefix}/auth`, createAuthRouter(db));
+    app.use(`${prefix}/users`, createUsersRouter(db));
+    app.use(`${prefix}/geography`, createGeographyRouter(db));
+    app.use(`${prefix}/campaigns`, createCampaignsRouter(db));
+    app.use(`${prefix}/reports`, createReportsRouter(db));
+    app.use(`${prefix}/vaccines`, createVaccinesRouter(db));
+    app.use(`${prefix}/security-areas`, createSecurityAreasRouter(db));
+    app.use(`${prefix}/surveillance`, createSurveillanceRouter(db));
+    app.use(`${prefix}/zero-dose`, createZeroDoseRouter(db));
+    app.use(`${prefix}/operations`, createTeamsAndSocMobRouter(db));
+    app.use(`${prefix}/imports`, createImportsRouter(db));
+    app.use(`${prefix}/excel-sync`, createExcelSyncRouter(db));
+    app.use(`${prefix}/admin`, createAdminRouter(db));
+    app.use(`${prefix}/smtp`, createSmtpRouter(db));
+    app.use(`${prefix}/branding`, createBrandingRouter(db));
+  };
+  mountApi("/api/v1");
+  mountApi("/api");
   app.use("/api", (err, _req, res, _next) => {
-    console.error("[API Error]", err);
+    if (process.env.DEBUG === "true") {
+      console.error("[API Error]", err);
+    }
     res.status(500).json({ detail: "An internal server error occurred while processing your request." });
   });
-  if (process.env.NODE_ENV !== "production") {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa"
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path3.resolve(process.cwd(), "dist");
-    app.use(express11.static(distDir));
-    app.get("*", (_req, res) => {
-      res.sendFile(path3.join(distDir, "index.html"));
-    });
+  const standaloneBackend = process.env.BACKEND_MODE === "standalone";
+  if (!standaloneBackend) {
+    if (process.env.NODE_ENV !== "production") {
+      const hmrDisabled = process.env.ENABLE_HMR !== "true";
+      if (hmrDisabled) {
+        app.get("/@vite/client", (_req, res) => {
+          res.type("application/javascript").send(`
+const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+if (typeof document !== 'undefined') {
+  document.querySelectorAll('style[data-vite-dev-id]').forEach((el) => {
+    sheetsMap.set(el.getAttribute('data-vite-dev-id'), el);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id]').forEach((el) => {
+    linkSheetsMap.set(el.getAttribute('data-vite-dev-id'), el);
+  });
+}
+export function updateStyle(id, content) {
+  if (linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
   }
-  const port = Number(process.env.PORT || 3e3);
-  app.listen(port, "0.0.0.0", () => {
-    console.log(`OHB-PCMS server running on http://0.0.0.0:${port} (db=${db.dialect})`);
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  if (linkSheetsMap.has(id)) {
+    document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id="' + CSS.escape(id) + '"]').forEach((el) => el.remove());
+    linkSheetsMap.delete(id);
+  }
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url) {
+  return url;
+}
+export class ErrorOverlay {
+  constructor(err) {
+    if (err && console && console.error) console.error('[Vite Error]', err);
+  }
+}
+`);
+        });
+      }
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          ...hmrDisabled ? { hmr: false, ws: false } : {}
+        },
+        appType: "spa"
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path9.resolve(process.cwd(), "dist");
+      app.use(express14.static(distDir));
+      app.get("*", (_req, res) => {
+        res.sendFile(path9.join(distDir, "index.html"));
+      });
+    }
+  }
+  const host = standaloneBackend ? process.env.BACKEND_HOST || "127.0.0.1" : "0.0.0.0";
+  const port = standaloneBackend ? Number(process.env.BACKEND_PORT || 4949) : Number(process.env.PORT || 3e3);
+  app.listen(port, host, () => {
+    console.log(
+      `${process.env.APP_NAME || "OHB-PCMS"} server running on http://${host}:${port} (env=${process.env.APP_ENV || "development"}, db=${db.dialect})`
+    );
   });
 }
 startServer().catch((err) => {

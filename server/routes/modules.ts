@@ -400,12 +400,29 @@ export function createAdminRouter(db: DbClient) {
       return;
     }
     const now = new Date().toISOString();
-    for (const u of updates) {
-      await db.execute(
-        `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = $4`,
-        [JSON.stringify(u.value), actor.id, now, String(u.key)]
-      );
-    }
+    await db.transaction(async (tx) => {
+      for (const u of updates) {
+        const key = String(u?.key || '').trim();
+        if (!key || !/^[a-zA-Z0-9_.:-]+$/.test(key)) continue;
+        const valJson = JSON.stringify(u.value ?? null);
+        const existing = await tx.queryOne<{ key: string }>(
+          `SELECT key FROM system_settings WHERE key = $1`,
+          [key]
+        );
+        if (existing) {
+          await tx.execute(
+            `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = $4`,
+            [valJson, actor.id, now, key]
+          );
+        } else {
+          await tx.execute(
+            `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [key, valJson, u?.description ? String(u.description) : 'Administrator configured setting', actor.id, now]
+          );
+        }
+      }
+    });
     await recordAuditLog(db, {
       actorUserId: actor.id,
       actorUsername: actor.username,

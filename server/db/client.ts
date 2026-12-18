@@ -195,6 +195,30 @@ function isPlaceholderDatabaseConfig(rawUrl?: string): boolean {
   return false;
 }
 
+export function getDataDir(): string {
+  return process.env.DATA_DIR
+    ? path.resolve(process.cwd(), process.env.DATA_DIR)
+    : path.resolve(process.cwd(), 'data');
+}
+
+export function getUploadDir(): string {
+  return process.env.UPLOAD_DIR
+    ? path.resolve(process.cwd(), process.env.UPLOAD_DIR)
+    : path.resolve(process.cwd(), 'uploads');
+}
+
+export function getBackupDir(): string {
+  return process.env.BACKUP_DIR
+    ? path.resolve(process.cwd(), process.env.BACKUP_DIR)
+    : path.resolve(process.cwd(), 'backups');
+}
+
+export function resolveSqliteDbPath(): string {
+  return process.env.SQLITE_DB_PATH
+    ? path.resolve(process.cwd(), process.env.SQLITE_DB_PATH)
+    : path.join(getDataDir(), 'ohb_pcms.db');
+}
+
 export async function initDb(): Promise<DbClient> {
   if (singletonDb) return singletonDb;
 
@@ -205,7 +229,7 @@ export async function initDb(): Promise<DbClient> {
     const isProduction = process.env.APP_ENV === 'production' || process.env.NODE_ENV === 'production';
     if (isPlaceholderDatabaseConfig(rawUrl)) {
       console.log(
-        '[OHB-PCMS DB] Using embedded local SQL store (./data/ohb_pcms.db) while DATABASE_URL uses placeholder credentials.'
+        `[OHB-PCMS DB] Using embedded local SQL store (${resolveSqliteDbPath()}) while DATABASE_URL uses placeholder credentials.`
       );
     } else {
       const pool = rawUrl
@@ -224,28 +248,25 @@ export async function initDb(): Promise<DbClient> {
         return singletonDb;
       } catch (err) {
         await pool.end().catch(() => undefined);
-        if (isProduction) {
-          const msg = err instanceof Error ? err.message : 'connection failed';
-          console.error(`[OHB-PCMS DB] Production PostgreSQL connection error (${msg}); falling back to embedded SQL store.`);
-        } else {
-          console.log('[OHB-PCMS DB] PostgreSQL is not running in this local preview environment; using embedded local SQL store (./data/ohb_pcms.db).');
+        const msg = err instanceof Error ? err.message : 'connection failed';
+        if (isProduction && process.env.ALLOW_SQLITE_FALLBACK !== 'true') {
+          throw new Error(
+            `[OHB-PCMS DB] Production PostgreSQL connection failed (${msg}). Refusing silent SQLite fallback to prevent split-brain data divergence. Set ALLOW_SQLITE_FALLBACK=true only for intentional standalone SQLite operation.`
+          );
         }
+        console.warn(
+          `[OHB-PCMS DB] PostgreSQL unavailable (${msg}); using embedded local SQL store (${resolveSqliteDbPath()}).`
+        );
       }
     }
   }
 
-  const sqlitePath = process.env.SQLITE_DB_PATH
-    ? path.resolve(process.env.SQLITE_DB_PATH)
-    : path.resolve(process.cwd(), 'data', 'ohb_pcms.db');
-  singletonDb = new SqliteDbClient(sqlitePath);
+  singletonDb = new SqliteDbClient(resolveSqliteDbPath());
   return singletonDb;
 }
 
 export function getDb(): DbClient {
   if (singletonDb) return singletonDb;
-  const sqlitePath = process.env.SQLITE_DB_PATH
-    ? path.resolve(process.env.SQLITE_DB_PATH)
-    : path.resolve(process.cwd(), 'data', 'ohb_pcms.db');
-  singletonDb = new SqliteDbClient(sqlitePath);
+  singletonDb = new SqliteDbClient(resolveSqliteDbPath());
   return singletonDb;
 }

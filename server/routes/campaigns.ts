@@ -256,7 +256,7 @@ export function createCampaignsRouter(db: DbClient) {
       : 'PLANNED';
 
     const created = await db.transaction(async (tx) => {
-      return initializeYearAndRounds(tx, {
+      const resCreated = await initializeYearAndRounds(tx, {
         year: yearNum,
         name: name ? String(name).trim() : `${yearNum} Polio SIA Campaign Year`,
         status: validStatus,
@@ -270,6 +270,40 @@ export function createCampaignsRouter(db: DbClient) {
         round1StartDate: round1StartDate ? String(round1StartDate) : undefined,
         round2StartDate: round2StartDate ? String(round2StartDate) : undefined,
       });
+
+      if (isDefault) {
+        const now = new Date().toISOString();
+        const r1 = await tx.queryOne<{ id: number; code: string; campaign_year: number; round_number: number; round_label: string | null }>(
+          `SELECT id, code, campaign_year, round_number, round_label FROM campaigns WHERE id = $1`,
+          [resCreated.round1CampaignId]
+        );
+        if (r1) {
+          const selPayload = JSON.stringify({
+            campaignId: r1.id,
+            campaignYear: r1.campaign_year,
+            roundNumber: r1.round_number,
+            roundLabel: r1.round_label || `Round ${r1.round_number}`,
+            code: r1.code,
+          });
+          const existingSel = await tx.queryOne<{ key: string }>(
+            `SELECT key FROM system_settings WHERE key = 'active_campaign_selection'`
+          );
+          if (existingSel) {
+            await tx.execute(
+              `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = 'active_campaign_selection'`,
+              [selPayload, actor.id, now]
+            );
+          } else {
+            await tx.execute(
+              `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
+               VALUES ('active_campaign_selection', $1, $2, $3, $4)`,
+              [selPayload, 'Persisted global active campaign year and round selection', actor.id, now]
+            );
+          }
+        }
+      }
+
+      return resCreated;
     });
 
     await recordAuditLog(db, {
@@ -314,6 +348,7 @@ export function createCampaignsRouter(db: DbClient) {
 
     const { name, status, isActive, isDefault } = req.body ?? {};
     const now = new Date().toISOString();
+    let syncedDefaultCampaignId: number | null = null;
 
     await db.transaction(async (tx) => {
       if (isDefault === true) {
@@ -336,6 +371,48 @@ export function createCampaignsRouter(db: DbClient) {
           yearId,
         ]
       );
+
+      if (isDefault === true) {
+        const defaultRound = await tx.queryOne<{
+          id: number;
+          code: string;
+          campaign_year: number;
+          round_number: number;
+          round_label: string | null;
+        }>(
+          `SELECT id, code, campaign_year, round_number, round_label
+           FROM campaigns
+           WHERE campaign_year = $1
+           ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END ASC, round_number ASC, id ASC
+           LIMIT 1`,
+          [Number(existing.year)]
+        );
+        if (defaultRound) {
+          syncedDefaultCampaignId = Number(defaultRound.id);
+          const selPayload = JSON.stringify({
+            campaignId: syncedDefaultCampaignId,
+            campaignYear: Number(defaultRound.campaign_year),
+            roundNumber: Number(defaultRound.round_number),
+            roundLabel: defaultRound.round_label || `Round ${defaultRound.round_number}`,
+            code: defaultRound.code,
+          });
+          const existingSel = await tx.queryOne<{ key: string }>(
+            `SELECT key FROM system_settings WHERE key = 'active_campaign_selection'`
+          );
+          if (existingSel) {
+            await tx.execute(
+              `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = 'active_campaign_selection'`,
+              [selPayload, actor.id, now]
+            );
+          } else {
+            await tx.execute(
+              `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
+               VALUES ('active_campaign_selection', $1, $2, $3, $4)`,
+              [selPayload, 'Persisted global active campaign year and round selection', actor.id, now]
+            );
+          }
+        }
+      }
     });
 
     await recordAuditLog(db, {
@@ -361,7 +438,7 @@ export function createCampaignsRouter(db: DbClient) {
       }).catch(() => undefined);
     }
 
-    res.json({ ok: true });
+    res.json({ ok: true, defaultCampaignId: syncedDefaultCampaignId });
   });
 
   // Activate, deactivate, or configure a specific campaign round (Round 1 / Round 2)

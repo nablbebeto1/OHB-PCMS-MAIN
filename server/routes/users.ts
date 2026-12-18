@@ -469,9 +469,11 @@ export function createUsersRouter(db: DbClient) {
     }
 
     await db.transaction(async (tx) => {
+      const nextPhone =
+        phoneNumber !== undefined ? (phoneNumber ? String(phoneNumber).trim() : null) : target.phone_number;
       await tx.execute(
-        `UPDATE users SET full_name = COALESCE($1, full_name), phone_number = COALESCE($2, phone_number), role_id = $3, updated_at = $4 WHERE id = $5`,
-        [fullName ? String(fullName).trim() : null, phoneNumber !== undefined ? (phoneNumber ? String(phoneNumber).trim() : null) : null, nextRoleId, new Date().toISOString(), targetId]
+        `UPDATE users SET full_name = COALESCE($1, full_name), phone_number = $2, role_id = $3, updated_at = $4 WHERE id = $5`,
+        [fullName ? String(fullName).trim() : null, nextPhone, nextRoleId, new Date().toISOString(), targetId]
       );
 
       if (normalizedAssignments !== null) {

@@ -9,3 +9,5 @@ coverage/
 backups/
 *.dump
 data/*.sqlite*
+data/*.db*
+data/.runtime_secrets.json

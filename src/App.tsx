@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -84,6 +84,11 @@ function WorkspaceShell() {
   const [zones, setZones] = useState<ZoneItem[]>([]);
   const [woredas, setWoredas] = useState<WoredaItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
+  const campaignInitializedRef = useRef(false);
+
+  useEffect(() => {
+    campaignInitializedRef.current = false;
+  }, [user?.id]);
 
   const loadMasterContext = useCallback(async () => {
     if (!user) return;
@@ -103,11 +108,33 @@ function WorkspaceShell() {
       setCampaignYears(cRes.years);
     }
     if (cRes.campaigns.length > 0) {
+      const canManageGlobal = hasPermission('campaign:manage') || user.roleCode === 'SUPER_ADMIN';
+      let storedLocalId: number | null = null;
+      try {
+        const raw = window.localStorage.getItem('ohb_selected_campaign_id');
+        if (raw && /^\d+$/.test(raw)) storedLocalId = Number(raw);
+      } catch {
+        // ignore storage restrictions
+      }
+
       setSelectedCampaignId((prev) => {
+        if (!campaignInitializedRef.current) {
+          campaignInitializedRef.current = true;
+          if (!canManageGlobal && storedLocalId && cRes.campaigns.some((c) => c.id === storedLocalId)) {
+            return storedLocalId;
+          }
+          if (cRes.defaultCampaignId && cRes.campaigns.some((c) => c.id === cRes.defaultCampaignId)) {
+            return cRes.defaultCampaignId;
+          }
+          if (storedLocalId && cRes.campaigns.some((c) => c.id === storedLocalId)) {
+            return storedLocalId;
+          }
+          return cRes.campaigns[0].id;
+        }
+        if (cRes.campaigns.some((c) => c.id === prev)) return prev;
         if (cRes.defaultCampaignId && cRes.campaigns.some((c) => c.id === cRes.defaultCampaignId)) {
           return cRes.defaultCampaignId;
         }
-        if (cRes.campaigns.some((c) => c.id === prev)) return prev;
         return cRes.campaigns[0].id;
       });
     }
@@ -115,7 +142,7 @@ function WorkspaceShell() {
     setZones(zRes.zones);
     setWoredas(wRes.woredas);
     setUnreadCount(nRes.notifications.filter((n) => !n.is_read).length);
-  }, [user]);
+  }, [hasPermission, user]);
 
   useEffect(() => {
     loadMasterContext();
@@ -124,19 +151,30 @@ function WorkspaceShell() {
   const persistActiveCampaign = useCallback(
     async (campaignId: number) => {
       setSelectedCampaignId(campaignId);
+      try {
+        window.localStorage.setItem('ohb_selected_campaign_id', String(campaignId));
+      } catch {
+        // ignore storage restrictions
+      }
       if (hasPermission('campaign:manage') || user?.roleCode === 'SUPER_ADMIN') {
         try {
           await apiRequest('/campaigns/active-selection', {
             method: 'PUT',
             body: JSON.stringify({ campaignId }),
           });
+          const picked = campaigns.find((c) => c.id === campaignId);
+          if (picked) {
+            setCampaignYears((prev) =>
+              prev.map((yr) => ({ ...yr, is_default: yr.year === picked.campaign_year }))
+            );
+          }
           await refreshBranding();
         } catch {
           // Non-blocking if user lacks global persistence rights
         }
       }
     },
-    [hasPermission, refreshBranding, user?.roleCode]
+    [campaigns, hasPermission, refreshBranding, user?.roleCode]
   );
 
   const brandingReady = !brandingLoading || brandingReadyTimeout;
@@ -266,6 +304,11 @@ function WorkspaceShell() {
             <img
               src={getLogoUrl('sidebar_logo')}
               alt={`${branding.organizationName} Logo`}
+              onError={(e) => {
+                if (!e.currentTarget.src.endsWith('/assets/ohb-logo.svg')) {
+                  e.currentTarget.src = '/assets/ohb-logo.svg';
+                }
+              }}
               style={{ maxHeight: `${Math.min(44, branding.logoMaxHeightPx)}px` }}
               className="w-auto max-w-[44px] object-contain shrink-0"
             />
@@ -377,6 +420,11 @@ function WorkspaceShell() {
             <img
               src={getLogoUrl('mobile_logo')}
               alt={`${branding.organizationName} Logo`}
+              onError={(e) => {
+                if (!e.currentTarget.src.endsWith('/assets/ohb-logo.svg')) {
+                  e.currentTarget.src = '/assets/ohb-logo.svg';
+                }
+              }}
               className="lg:hidden h-8 w-8 object-contain shrink-0"
             />
             <div className="min-w-0">

@@ -127,7 +127,7 @@ export function CampaignSettingsPage({
       });
       setShowNewYear(false);
       await Promise.all([onCampaignsChanged(), loadYearsDetail()]);
-      if (onSelectCampaign && res.round1CampaignId) {
+      if (newYearDefault && onSelectCampaign && res.round1CampaignId) {
         onSelectCampaign(res.round1CampaignId);
       }
       setMessage(`Campaign Year ${res.year} created with Round 1 and Round 2 initialized across all Woredas and settlements.`);
@@ -140,11 +140,17 @@ export function CampaignSettingsPage({
     setError(null);
     setMessage(null);
     try {
-      await apiRequest(`/campaigns/years/${yearId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ isDefault: true, isActive: true, status: 'ACTIVE' }),
-      });
+      const res = await apiRequest<{ ok: boolean; defaultCampaignId?: number | null }>(
+        `/campaigns/years/${yearId}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ isDefault: true, isActive: true, status: 'ACTIVE' }),
+        }
+      );
       await Promise.all([onCampaignsChanged(), loadYearsDetail()]);
+      if (onSelectCampaign && res.defaultCampaignId) {
+        onSelectCampaign(res.defaultCampaignId);
+      }
       setMessage(`Campaign Year ${yearNum} set as the default active campaign year.`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to update default year.');

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Archive, Database, EyeOff, RotateCcw, Save, ShieldAlert, Trash2, Upload } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
-import { apiRequest, ApiError, downloadProtectedFile, getAccessToken } from '../lib/api.ts';
+import { apiRequest, ApiError, downloadProtectedFile, getAccessToken, resolveApiBase } from '../lib/api.ts';
 import type { Campaign } from '../types/pcms.ts';
 
 interface RoleInfo {
@@ -203,7 +203,7 @@ export function SystemAdminPage({
       fd.append('file', uploadBackupFile);
       fd.append('confirmationText', uploadConfirmText.trim());
       const token = getAccessToken();
-      const res = await fetch('/api/v1/admin/backups/restore-upload', {
+      const res = await fetch(`${resolveApiBase()}/admin/backups/restore-upload`, {
         method: 'POST',
         headers: {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),

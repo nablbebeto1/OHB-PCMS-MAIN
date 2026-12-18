@@ -12,7 +12,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useBranding } from '../context/BrandingContext.tsx';
-import { apiRequest, ApiError, downloadProtectedFile, getAccessToken } from '../lib/api.ts';
+import { apiRequest, ApiError, downloadProtectedFile, getAccessToken, resolveApiBase } from '../lib/api.ts';
 import type { Campaign } from '../types/pcms.ts';
 
 interface DatasetFieldDef {
@@ -229,9 +229,13 @@ export function ExcelSyncPage({
       formData.append('datasetType', selectedDatasetType);
 
       const token = getAccessToken();
-      const resp = await fetch('/api/v1/excel-sync/upload', {
+      const resp = await fetch(`${resolveApiBase()}/excel-sync/upload`, {
         method: 'POST',
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          'X-Requested-With': 'OHB-PCMS',
+        },
+        credentials: 'include',
         body: formData,
       });
       if (!resp.ok) {

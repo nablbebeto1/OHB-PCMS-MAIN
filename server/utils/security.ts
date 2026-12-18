@@ -1,7 +1,59 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import jwt from 'jsonwebtoken';
 
-const FALLBACK_JWT_SECRET = crypto.randomBytes(32).toString('hex');
+interface RuntimeSecrets {
+  jwtSecret: string;
+  smtpVaultSecret: string;
+}
+
+let cachedRuntimeSecrets: RuntimeSecrets | null = null;
+
+function getRuntimeSecrets(): RuntimeSecrets {
+  if (cachedRuntimeSecrets) return cachedRuntimeSecrets;
+
+  const dataDir = process.env.DATA_DIR
+    ? path.resolve(process.cwd(), process.env.DATA_DIR)
+    : path.resolve(process.cwd(), 'data');
+  const secretsFile = path.join(dataDir, '.runtime_secrets.json');
+
+  try {
+    if (fs.existsSync(secretsFile)) {
+      const parsed = JSON.parse(fs.readFileSync(secretsFile, 'utf8')) as Partial<RuntimeSecrets>;
+      if (
+        typeof parsed.jwtSecret === 'string' &&
+        parsed.jwtSecret.length >= 32 &&
+        typeof parsed.smtpVaultSecret === 'string' &&
+        parsed.smtpVaultSecret.length >= 32
+      ) {
+        cachedRuntimeSecrets = {
+          jwtSecret: parsed.jwtSecret,
+          smtpVaultSecret: parsed.smtpVaultSecret,
+        };
+        return cachedRuntimeSecrets;
+      }
+    }
+  } catch {
+    // Regenerate cleanly below if file is unreadable/corrupted
+  }
+
+  const generated: RuntimeSecrets = {
+    jwtSecret: crypto.randomBytes(32).toString('hex'),
+    smtpVaultSecret: crypto.randomBytes(32).toString('hex'),
+  };
+
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(secretsFile, JSON.stringify(generated, null, 2), { mode: 0o600 });
+    fs.chmodSync(secretsFile, 0o600);
+  } catch {
+    // Keep in-memory generated fallback if filesystem is read-only
+  }
+
+  cachedRuntimeSecrets = generated;
+  return cachedRuntimeSecrets;
+}
 
 export function getJwtSecret(): string {
   const candidate = (process.env.SECRET_KEY || process.env.JWT_SECRET || '').trim();
@@ -12,7 +64,7 @@ export function getJwtSecret(): string {
   ) {
     return candidate;
   }
-  return FALLBACK_JWT_SECRET;
+  return getRuntimeSecrets().jwtSecret;
 }
 
 export function getAccessTokenExpirySeconds(): number {
@@ -74,8 +126,6 @@ export function verifyJwtToken<T extends AccessTokenPayload | RefreshTokenPayloa
   return jwt.verify(token, getJwtSecret()) as T;
 }
 
-const FALLBACK_VAULT_SECRET = crypto.randomBytes(32);
-
 function getSmtpVaultKey(): Buffer {
   const dedicated = (process.env.SMTP_ENCRYPTION_KEY || '').trim();
   const baseSecret =
@@ -90,7 +140,7 @@ function getSmtpVaultKey(): Buffer {
           ) {
             return Buffer.from(candidate, 'utf8');
           }
-          return FALLBACK_VAULT_SECRET;
+          return Buffer.from(getRuntimeSecrets().smtpVaultSecret, 'utf8');
         })();
 
   return Buffer.from(

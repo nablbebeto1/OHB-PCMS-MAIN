@@ -4,7 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import type { Request, Response, Router } from 'express';
 import multer from 'multer';
-import type { DbClient } from '../db/client.ts';
+import { getBackupDir, resolveSqliteDbPath, type DbClient } from '../db/client.ts';
 import { recordAuditLog, requireSuperAdmin } from '../middleware/auth.ts';
 import { CONFIGURABLE_SETTINGS_SECTIONS } from '../services/brandingService.ts';
 
@@ -152,7 +152,9 @@ async function buildCompleteSnapshotPayload(db: DbClient, actorUsername: string)
     system_settings: await db.query(`SELECT * FROM system_settings ORDER BY key`),
     branding_settings: await db.query(`SELECT * FROM branding_settings ORDER BY id`),
     branding_assets: await db.query(`SELECT * FROM branding_assets ORDER BY id`),
+    branding_history: await db.query(`SELECT * FROM branding_history ORDER BY id`),
     role_settings_visibility: await db.query(`SELECT * FROM role_settings_visibility ORDER BY id`),
+    smtp_configurations: await db.query(`SELECT * FROM smtp_configurations ORDER BY id`),
     email_notification_settings: await db.query(`SELECT * FROM email_notification_settings ORDER BY event_key`),
     email_templates: await db.query(`SELECT * FROM email_templates ORDER BY event_key`),
     notifications: await db.query(`SELECT * FROM notifications ORDER BY id`),
@@ -161,7 +163,7 @@ async function buildCompleteSnapshotPayload(db: DbClient, actorUsername: string)
 }
 
 export async function createSnapshotFile(db: DbClient, actorId: number, actorUsername: string, backupType: string, notes: string) {
-  const backupDir = path.resolve(process.cwd(), 'backups');
+  const backupDir = getBackupDir();
   fs.mkdirSync(backupDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const fileName = `ohb_pcms_full_backup_${stamp}.json`;
@@ -210,12 +212,51 @@ const RESTORE_DELETE_ORDER = [
   'zones',
   'regions',
   'role_settings_visibility',
+  'branding_history',
   'branding_assets',
   'branding_settings',
+  'smtp_configurations',
+  'email_templates',
+  'email_notification_settings',
+  'notifications',
   'system_settings',
 ];
 
-const RESTORE_INSERT_ORDER = [...RESTORE_DELETE_ORDER].reverse();
+const RESTORE_INSERT_ORDER = [
+  'system_settings',
+  'email_notification_settings',
+  'email_templates',
+  'smtp_configurations',
+  'branding_settings',
+  'branding_assets',
+  'role_settings_visibility',
+  'regions',
+  'zones',
+  'woredas',
+  'settlements',
+  'campaign_years',
+  'campaigns',
+  'campaign_rounds',
+  'campaign_days',
+  'campaign_targets',
+  'import_batches',
+  'excel_sync_jobs',
+  'excel_sync_changes',
+  'daily_reports',
+  'security_affected_areas',
+  'operational_alerts',
+  'social_mobilization_records',
+  'vaccination_teams',
+  'under_vaccinated_records',
+  'zero_dose_records',
+  'surveillance_alerts',
+  'vaccine_transactions',
+  'vaccine_inventory',
+  'vaccination_records',
+  'report_submissions',
+  'report_correction_requests',
+  'report_approvals',
+];
 
 async function insertRowsIntoTable(tx: DbClient, tableName: string, rows: Array<Record<string, unknown>>) {
   if (!Array.isArray(rows) || rows.length === 0) return 0;
@@ -298,10 +339,33 @@ async function applySnapshotRestore(
       }
     }
 
+    // Restore user-linked history & notifications safely after missing users are restored
+    if (Array.isArray(snapshot.branding_history)) {
+      const validUserIds = new Set(
+        (await tx.query<{ id: number }>(`SELECT id FROM users`)).map((u) => Number(u.id))
+      );
+      const safeHistory = (snapshot.branding_history as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        actor_user_id: row.actor_user_id != null && validUserIds.has(Number(row.actor_user_id)) ? row.actor_user_id : actorId,
+      }));
+      rowsRestored += await insertRowsIntoTable(tx, 'branding_history', safeHistory);
+      tablesRestored++;
+    }
+    if (Array.isArray(snapshot.notifications)) {
+      const validUserIds = new Set(
+        (await tx.query<{ id: number }>(`SELECT id FROM users`)).map((u) => Number(u.id))
+      );
+      const safeNotes = (snapshot.notifications as Array<Record<string, unknown>>).filter(
+        (row) => row.recipient_user_id != null && validUserIds.has(Number(row.recipient_user_id))
+      );
+      rowsRestored += await insertRowsIntoTable(tx, 'notifications', safeNotes);
+      tablesRestored++;
+    }
+
     // Sync Postgres sequences if running in PostgreSQL mode
     if (tx.dialect === 'postgres') {
-      for (const tbl of RESTORE_INSERT_ORDER) {
-        if (tbl === 'system_settings') continue;
+      for (const tbl of [...RESTORE_INSERT_ORDER, 'users', 'user_geographical_assignments', 'branding_history', 'notifications']) {
+        if (['system_settings', 'email_notification_settings', 'email_templates'].includes(tbl)) continue;
         await tx
           .execute(
             `SELECT setval(pg_get_serial_sequence('${tbl}', 'id'), COALESCE((SELECT MAX(id) FROM ${tbl}), 1), true)`
@@ -450,7 +514,7 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     }
     const format = String(req.query.format || 'json').toLowerCase();
     const safeName = path.basename(backup.file_name);
-    const fullPath = path.resolve(process.cwd(), 'backups', safeName);
+    const fullPath = path.resolve(getBackupDir(), safeName);
     if (!fs.existsSync(fullPath)) {
       res.status(404).json({ detail: 'Backup file no longer exists on disk.' });
       return;
@@ -489,9 +553,7 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     }
 
     if (format === 'db' && db.dialect === 'sqlite') {
-      const sqlitePath = process.env.SQLITE_DB_PATH
-        ? path.resolve(process.env.SQLITE_DB_PATH)
-        : path.resolve(process.cwd(), 'data', 'ohb_pcms.db');
+      const sqlitePath = resolveSqliteDbPath();
       if (!fs.existsSync(sqlitePath)) {
         res.status(404).json({ detail: 'Embedded SQLite database file unavailable.' });
         return;
@@ -525,7 +587,7 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     }
 
     const safeName = path.basename(backup.file_name);
-    const fullPath = path.resolve(process.cwd(), 'backups', safeName);
+    const fullPath = path.resolve(getBackupDir(), safeName);
     if (!fs.existsSync(fullPath)) {
       res.status(404).json({ detail: 'Backup file missing on disk.' });
       return;

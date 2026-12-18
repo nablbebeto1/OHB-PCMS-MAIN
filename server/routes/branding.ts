@@ -124,6 +124,13 @@ export function createBrandingRouter(db: DbClient) {
     const prevRow = await db.queryOne<Record<string, unknown>>(`SELECT * FROM branding_settings WHERE id = 1`);
     const prev = mapBrandingRow(prevRow);
     const now = new Date().toISOString();
+    if (!prevRow) {
+      await db.execute(
+        `INSERT INTO branding_settings (id, system_name, full_name, short_name, organization_name)
+         VALUES (1, $1, $2, $3, $4)`,
+        [OFFICIAL_OHB_BRANDING.systemName, OFFICIAL_OHB_BRANDING.fullName, OFFICIAL_OHB_BRANDING.shortName, OFFICIAL_OHB_BRANDING.organizationName]
+      );
+    }
 
     const next = {
       systemName: sanitizeText(body.systemName, prev.systemName, 80) || OFFICIAL_OHB_BRANDING.systemName,

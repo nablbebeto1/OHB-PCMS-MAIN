@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { resolveApiBase } from '../lib/api.ts';
 
 export type BrandingAssetSlot =
   | 'primary_logo'
@@ -215,7 +216,7 @@ export function BrandingProvider({ children }: { children: React.ReactNode }) {
 
   const refreshBranding = useCallback(async () => {
     try {
-      const res = await fetch('/api/v1/branding/active', { credentials: 'include' });
+      const res = await fetch(`${resolveApiBase()}/branding/active`, { credentials: 'include' });
       if (!res.ok) return;
       const data = await res.json();
       if (data.settings) setSavedBranding({ ...DEFAULT_BRANDING, ...data.settings });
@@ -273,7 +274,7 @@ export function BrandingProvider({ children }: { children: React.ReactNode }) {
     } else {
       upsertHeadLink('apple-touch-icon', '/assets/ohb-logo.svg');
     }
-    upsertHeadLink('manifest', '/api/v1/branding/manifest.webmanifest');
+    upsertHeadLink('manifest', `${resolveApiBase()}/branding/manifest.webmanifest`);
   }, [effectiveBranding, assets]);
 
   const applyPreview = useCallback((draft: BrandingSettings, preloaderDraft?: PreloaderConfig) => {

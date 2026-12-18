@@ -23,7 +23,7 @@ import {
   type PreloaderConfig,
   useBranding,
 } from '../context/BrandingContext.tsx';
-import { apiRequest, ApiError, getAccessToken } from '../lib/api.ts';
+import { apiRequest, ApiError, getAccessToken, resolveApiBase } from '../lib/api.ts';
 
 interface BrandingHistoryRow {
   id: number;
@@ -225,7 +225,7 @@ export function BrandingSettingsPage() {
       const fd = new FormData();
       fd.append('file', file);
       const token = getAccessToken();
-      const res = await fetch(`/api/v1/branding/assets/${slot}`, {
+      const res = await fetch(`${resolveApiBase()}/branding/assets/${slot}`, {
         method: 'POST',
         headers: {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -376,7 +376,16 @@ export function BrandingSettingsPage() {
 
           <div className="h-24 bg-[#F5F7FA] border border-dashed border-slate-300 rounded flex items-center justify-center p-2 overflow-hidden">
             {displaySrc ? (
-              <img src={displaySrc} alt={item.title} className="max-h-20 max-w-full object-contain" />
+              <img
+                src={displaySrc}
+                alt={item.title}
+                onError={(e) => {
+                  if (!e.currentTarget.src.endsWith('/assets/ohb-logo.svg')) {
+                    e.currentTarget.src = '/assets/ohb-logo.svg';
+                  }
+                }}
+                className="max-h-20 max-w-full object-contain"
+              />
             ) : (
               <span className="text-[11px] text-slate-400">Uses Primary System Logo / No Custom File</span>
             )}
@@ -445,7 +454,7 @@ export function BrandingSettingsPage() {
               if (isPreviewing) {
                 clearPreview();
               } else {
-                applyPreview(draft);
+                applyPreview(draft, preloaderDraft);
               }
             }}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded border transition-colors ${
@@ -488,6 +497,7 @@ export function BrandingSettingsPage() {
             onClick={() => {
               clearPreview();
               setDraft(savedBranding);
+              setPreloaderDraft(savedPreloader);
             }}
             className="px-2.5 py-1 bg-white border border-slate-300 rounded text-xs font-bold"
           >
@@ -1112,6 +1122,11 @@ export function BrandingSettingsPage() {
                   <img
                     src={getLogoUrl('sidebar_logo')}
                     alt="Preview Logo"
+                    onError={(e) => {
+                      if (!e.currentTarget.src.endsWith('/assets/ohb-logo.svg')) {
+                        e.currentTarget.src = '/assets/ohb-logo.svg';
+                      }
+                    }}
                     style={{ maxHeight: `${Math.min(40, draft.logoMaxHeightPx)}px` }}
                     className="w-auto object-contain"
                   />

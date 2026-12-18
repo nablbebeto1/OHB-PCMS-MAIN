@@ -29,11 +29,12 @@ function parseCookies(cookieHeader?: string): Record<string, string> {
 }
 
 function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  const origin = String(req.headers.origin || '').toLowerCase();
   return Boolean(
     req.secure ||
-      req.headers['x-forwarded-proto'] === 'https' ||
-      process.env.APP_ENV === 'production' ||
-      process.env.NODE_ENV === 'production'
+      forwardedProto.split(',')[0].trim() === 'https' ||
+      origin.startsWith('https://')
   );
 }
 
