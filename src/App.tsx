@@ -14,6 +14,7 @@ import {
   MapPin,
   Menu,
   Monitor,
+  Network,
   Palette,
   Settings,
   Shield,
@@ -29,6 +30,8 @@ import { BrandingProvider, useBranding } from './context/BrandingContext.tsx';
 import { PolioPreloader } from './components/PolioPreloader.tsx';
 import { LANGUAGE_LABELS, type LanguageCode } from './i18n/translations.ts';
 import { apiRequest } from './lib/api.ts';
+import { ActivateAccountPage } from './pages/ActivateAccountPage.tsx';
+import { AdminStructuresPage } from './pages/AdminStructuresPage.tsx';
 import { AnalyticsPage } from './pages/AnalyticsPage.tsx';
 import { AuditAndNotificationsPage } from './pages/AuditAndNotificationsPage.tsx';
 import { BrandingSettingsPage } from './pages/BrandingSettingsPage.tsx';
@@ -177,6 +180,13 @@ function WorkspaceShell() {
     [campaigns, hasPermission, refreshBranding, user?.roleCode]
   );
 
+  const isActivationRoute =
+    typeof window !== 'undefined' && window.location.pathname.replace(/\/+$/, '') === '/activate-account';
+
+  if (isActivationRoute) {
+    return <ActivateAccountPage />;
+  }
+
   const brandingReady = !brandingLoading || brandingReadyTimeout;
 
   if (loading || (!user && !brandingReady && !preloaderCompleted)) {
@@ -265,6 +275,7 @@ function WorkspaceShell() {
     { id: 'campaignSettings', label: t('campaignSettings'), icon: Settings, visible: hasPermission('campaign:read') && canViewSetting('campaignSettings') },
     { id: 'emailSettings', label: t('emailSettings'), icon: Mail, visible: isSuperAdmin },
     { id: 'brandingSettings', label: t('brandingSettings'), icon: Palette, visible: isSuperAdmin },
+    { id: 'adminStructures', label: t('adminStructures'), icon: Network, visible: isSuperAdmin },
     { id: 'systemAdmin', label: t('systemAdmin'), icon: Shield, visible: isSuperAdmin },
     { id: 'auditNotifications', label: t('auditNotifications'), icon: Bell, visible: canViewSetting('auditNotifications') },
   ];
@@ -570,6 +581,7 @@ function WorkspaceShell() {
               )}
               {section === 'emailSettings' && <SmtpSettingsPage campaign={activeCampaign} />}
               {section === 'brandingSettings' && <BrandingSettingsPage />}
+              {section === 'adminStructures' && <AdminStructuresPage />}
               {section === 'systemAdmin' && (
                 <SystemAdminPage campaigns={campaigns} onDataChanged={loadMasterContext} />
               )}

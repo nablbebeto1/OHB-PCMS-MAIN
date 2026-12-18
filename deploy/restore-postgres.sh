@@ -31,7 +31,26 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 PG_URI="${DATABASE_URL/postgresql+psycopg:\/\//postgresql://}"
+BACKUP_DIR="$(dirname "$DUMP_FILE")"
+SAFETY_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+SAFETY_FILE="${BACKUP_DIR}/ohb_pcms_pre_restore_safety_${SAFETY_STAMP}.dump"
 
-echo "[INFO] Restoring ${DUMP_FILE} into target PostgreSQL database..."
-pg_restore --clean --if-exists --no-owner --no-privileges --dbname="$PG_URI" "$DUMP_FILE"
-echo "[OK] Database restore completed successfully."
+echo "[INFO] Creating pre-restore safety snapshot at ${SAFETY_FILE}..."
+pg_dump "$PG_URI" --format=custom --compress=9 --no-owner --no-privileges --file="$SAFETY_FILE"
+sha256sum "$SAFETY_FILE" > "${SAFETY_FILE}.sha256"
+
+echo "[INFO] Validating archive contents of ${DUMP_FILE}..."
+pg_restore --list "$DUMP_FILE" >/dev/null
+
+echo "[INFO] Restoring ${DUMP_FILE} transactionally into target PostgreSQL database..."
+if ! pg_restore --clean --if-exists --single-transaction --exit-on-error --no-owner --no-privileges --dbname="$PG_URI" "$DUMP_FILE"; then
+  echo "[ERROR] pg_restore failed; rolling back to pre-restore safety snapshot ${SAFETY_FILE}..." >&2
+  pg_restore --clean --if-exists --single-transaction --no-owner --no-privileges --dbname="$PG_URI" "$SAFETY_FILE"
+  exit 1
+fi
+
+echo "[INFO] Verifying essential tables post-restore..."
+psql "$PG_URI" -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) AS regions_count FROM regions; SELECT COUNT(*) AS roles_count FROM roles;" >/dev/null
+
+echo "[OK] Database restore and integrity verification completed successfully. Safety snapshot kept at ${SAFETY_FILE}."
+

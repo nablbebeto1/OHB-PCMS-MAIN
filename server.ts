@@ -18,6 +18,8 @@ import { createSmtpRouter } from './server/routes/smtp.ts';
 import { createSurveillanceRouter } from './server/routes/surveillance.ts';
 import { createUsersRouter } from './server/routes/users.ts';
 import { createVaccinesRouter } from './server/routes/vaccines.ts';
+import { createAdminStructuresRouter } from './server/routes/adminStructures.ts';
+import { startScheduledBackupWorker } from './server/services/backupService.ts';
 
 function getAllowedCorsOrigins(): string[] {
   const raw = process.env.CORS_ORIGINS || process.env.CORS_ORIGIN || '';
@@ -87,6 +89,7 @@ async function startServer() {
     app.use(`${prefix}/admin`, createAdminRouter(db));
     app.use(`${prefix}/smtp`, createSmtpRouter(db));
     app.use(`${prefix}/branding`, createBrandingRouter(db));
+    app.use(`${prefix}/admin-structures`, createAdminStructuresRouter(db));
   };
 
   // Mount both /api/v1 (canonical) and /api (matching VITE_API_BASE_URL=http://127.0.0.1:4949/api)
@@ -189,6 +192,8 @@ export class ErrorOverlay {
   const port = standaloneBackend
     ? Number(process.env.BACKEND_PORT || 4949)
     : Number(process.env.PORT || 3000);
+
+  startScheduledBackupWorker(db);
 
   app.listen(port, host, () => {
     console.log(

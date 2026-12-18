@@ -3,6 +3,7 @@ import type { DbClient } from '../db/client.ts';
 import {
   buildWoredaScopeFilter,
   canAccessWoreda,
+  isNationalOrSuper,
   notifyScopedReviewers,
   recordAuditLog,
   requirePermission,
@@ -16,7 +17,8 @@ function buildGeoFilterClause(
   startIdx: number,
   regionId: number | null,
   zoneId: number | null,
-  woredaId: number | null
+  woredaId: number | null,
+  allowedOldWoredaIds: number[] | null = null
 ): { sql: string; params: unknown[]; nextIndex: number } {
   const scope = buildWoredaScopeFilter(user, startIdx, 'w.id', 'z.id', 'z.region_id');
   const clauses = [scope.sql];
@@ -34,7 +36,140 @@ function buildGeoFilterClause(
     clauses.push(`w.id = $${idx++}`);
     params.push(woredaId);
   }
+  if (allowedOldWoredaIds !== null) {
+    if (allowedOldWoredaIds.length === 0) {
+      clauses.push('1 = 0');
+    } else {
+      const ph = allowedOldWoredaIds.map(() => `$${idx++}`).join(', ');
+      clauses.push(`w.id IN (${ph})`);
+      params.push(...allowedOldWoredaIds);
+    }
+  }
   return { sql: clauses.join(' AND '), params, nextIndex: idx };
+}
+
+interface NewStructureUnitSummary {
+  id: number;
+  zone_town_city: string;
+  administration: string;
+  administration_full_name: string;
+  woreda_name: string;
+  mapping_status: string;
+  old_woreda_id: number | null;
+}
+
+async function resolveStructureSelection(
+  db: DbClient,
+  user: AuthUser,
+  rawStructure: unknown,
+  zoneTownCity: string | null,
+  administration: string | null,
+  newUnitId: number | null
+) {
+  const up = String(rawStructure || 'OLD').trim().toUpperCase();
+  const isNew = up === 'NEW' || up === 'NEW_OROMIA';
+  if (!isNew) {
+    const oldCounts = await db.queryOne<{ total_units: number; zones_count: number }>(
+      `SELECT COUNT(*) AS total_units, COUNT(DISTINCT zone_id) AS zones_count FROM woredas WHERE is_active = 1`
+    );
+    return {
+      isNew: false as const,
+      allowedOldWoredaIds: null as number[] | null,
+      units: [] as NewStructureUnitSummary[],
+      structureMeta: {
+        code: 'OLD' as const,
+        structureCode: 'OLD_OROMIA' as const,
+        name: 'Old Oromia Administrative Structure',
+        totalUnits: Number(oldCounts?.total_units || 0),
+        zonesCount: Number(oldCounts?.zones_count || 0),
+        administrationsCount: Number(oldCounts?.zones_count || 0),
+        mappedUnitsCount: Number(oldCounts?.total_units || 0),
+        unmappedUnitsCount: 0,
+      },
+    };
+  }
+
+  const newStruct = await db.queryOne<{ id: number }>(
+    `SELECT id FROM administrative_structures WHERE code = 'NEW_OROMIA'`
+  );
+  if (!newStruct) {
+    return {
+      isNew: true as const,
+      allowedOldWoredaIds: [] as number[],
+      units: [] as NewStructureUnitSummary[],
+      structureMeta: {
+        code: 'NEW' as const,
+        structureCode: 'NEW_OROMIA' as const,
+        name: 'New Oromia Administrative Structure',
+        totalUnits: 0,
+        zonesCount: 0,
+        administrationsCount: 0,
+        mappedUnitsCount: 0,
+        unmappedUnitsCount: 0,
+      },
+    };
+  }
+
+  const params: unknown[] = [newStruct.id];
+  let idx = 2;
+  let where = `asu.structure_id = $1 AND asu.is_active = 1`;
+  if (zoneTownCity) {
+    where += ` AND asu.zone_town_city = $${idx++}`;
+    params.push(zoneTownCity);
+  }
+  if (administration) {
+    where += ` AND asu.administration = $${idx++}`;
+    params.push(administration);
+  }
+  if (newUnitId) {
+    where += ` AND asu.id = $${idx++}`;
+    params.push(newUnitId);
+  }
+
+  let scopeSql = '1 = 1';
+  let scopeParams: unknown[] = [];
+  if (!isNationalOrSuper(user)) {
+    const scope = buildWoredaScopeFilter(user, idx, 'm.old_woreda_id', 'ow.zone_id', 'oz.region_id');
+    scopeSql = `(m.mapping_status = 'CONFIRMED' AND ${scope.sql})`;
+    scopeParams = scope.params;
+  }
+
+  const units = await db.query<NewStructureUnitSummary>(
+    `SELECT asu.id, asu.zone_town_city, asu.administration, asu.administration_full_name, asu.woreda_name,
+            COALESCE(m.mapping_status, 'UNMAPPED') AS mapping_status, m.old_woreda_id
+     FROM administrative_structure_units asu
+     LEFT JOIN administrative_unit_mappings m ON m.new_unit_id = asu.id
+     LEFT JOIN woredas ow ON ow.id = m.old_woreda_id
+     LEFT JOIN zones oz ON oz.id = ow.zone_id
+     WHERE ${where} AND ${scopeSql}
+     ORDER BY COALESCE(asu.display_order, 9999), asu.zone_town_city, asu.administration, asu.woreda_name`,
+    [...params, ...scopeParams]
+  );
+
+  const mappedIds = Array.from(
+    new Set(
+      units
+        .filter((u) => u.mapping_status === 'CONFIRMED' && u.old_woreda_id != null)
+        .map((u) => Number(u.old_woreda_id))
+    )
+  );
+  const mappedUnitsCount = units.filter((u) => u.mapping_status === 'CONFIRMED' && u.old_woreda_id != null).length;
+
+  return {
+    isNew: true as const,
+    allowedOldWoredaIds: mappedIds,
+    units,
+    structureMeta: {
+      code: 'NEW' as const,
+      structureCode: 'NEW_OROMIA' as const,
+      name: 'New Oromia Administrative Structure',
+      totalUnits: units.length,
+      zonesCount: new Set(units.map((u) => u.zone_town_city)).size,
+      administrationsCount: new Set(units.map((u) => u.administration)).size,
+      mappedUnitsCount,
+      unmappedUnitsCount: units.length - mappedUnitsCount,
+    },
+  };
 }
 
 async function getCampaignMeta(db: DbClient, campaignId: number) {
@@ -93,7 +228,7 @@ async function getCampaignMeta(db: DbClient, campaignId: number) {
 }
 
 export function registerCommandCenterRoutes(router: Router, db: DbClient) {
-  // 1. Extended Executive Dashboard
+  // 1. Extended Executive Dashboard (supports OLD and NEW Oromia Administrative Structures cleanly without mixing)
   router.get('/dashboard', async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = Number(req.query.campaignId || 1);
@@ -101,9 +236,35 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
     const campaignDayId = req.query.campaignDayId ? Number(req.query.campaignDayId) : null;
+    const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : null;
+    const administration = req.query.administration ? String(req.query.administration).trim() : null;
+    const newUnitId = req.query.newUnitId ? Number(req.query.newUnitId) : null;
 
+    const structureCtx = await resolveStructureSelection(
+      db,
+      user,
+      req.query.structure,
+      zoneTownCity,
+      administration,
+      newUnitId
+    );
     const meta = await getCampaignMeta(db, campaignId);
-    const filter = buildGeoFilterClause(user, 2, regionId, zoneId, woredaId);
+    const filter = buildGeoFilterClause(
+      user,
+      2,
+      structureCtx.isNew ? null : regionId,
+      structureCtx.isNew ? null : zoneId,
+      structureCtx.isNew ? null : woredaId,
+      structureCtx.allowedOldWoredaIds
+    );
+    const shiftedFilter = buildGeoFilterClause(
+      user,
+      3,
+      structureCtx.isNew ? null : regionId,
+      structureCtx.isNew ? null : zoneId,
+      structureCtx.isNew ? null : woredaId,
+      structureCtx.allowedOldWoredaIds
+    );
 
     const geoTotals = await db.queryOne<{ total_woredas: number; total_planned_target: number }>(
       `SELECT COUNT(DISTINCT w.id) AS total_woredas,
@@ -143,7 +304,6 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     const targetDayForDaily = campaignDayId || meta.currentDay?.id || null;
     let dailySummary = { vaccinated_0_59m: 0, vaccinated_60_120m: 0, reports_count: 0 };
     if (targetDayForDaily) {
-      const shifted = buildGeoFilterClause(user, 3, regionId, zoneId, woredaId);
       const dRowSafe = await db.queryOne<{ v059: number; v60: number; cnt: number }>(
         `SELECT COUNT(DISTINCT dr.id) AS cnt,
                 COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS v059,
@@ -152,8 +312,8 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
          JOIN woredas w ON w.id = dr.woreda_id
          JOIN zones z ON z.id = w.zone_id
          LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
-         WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND dr.campaign_day_id = $2 AND ${shifted.sql}`,
-        [campaignId, targetDayForDaily, ...shifted.params]
+         WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND dr.campaign_day_id = $2 AND ${shiftedFilter.sql}`,
+        [campaignId, targetDayForDaily, ...shiftedFilter.params]
       );
       dailySummary = {
         vaccinated_0_59m: Number(dRowSafe?.v059 || 0),
@@ -181,12 +341,12 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
        JOIN daily_reports dr ON dr.id = vi.daily_report_id
        JOIN woredas w ON w.id = dr.woreda_id
        JOIN zones z ON z.id = w.zone_id
-       WHERE dr.campaign_id = $1 AND ${buildGeoFilterClause(user, 3, regionId, zoneId, woredaId).sql}
+       WHERE dr.campaign_id = $1 AND ${shiftedFilter.sql}
        GROUP BY vi.vaccine_type`,
       [
         campaignId,
         Number(meta.campaign?.wastage_alert_threshold_pct ?? 15),
-        ...buildGeoFilterClause(user, 3, regionId, zoneId, woredaId).params,
+        ...shiftedFilter.params,
       ]
     );
 
@@ -296,26 +456,158 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
       };
     });
 
-    const zonePerformance = await db.query<Record<string, unknown>>(
-      `SELECT z.id AS zone_id, z.name AS zone_name, COUNT(DISTINCT w.id) AS woredas_count,
-              COALESCE(SUM(ct.total_planned_target), 0) AS planned_target,
-              COUNT(DISTINCT dr.id) AS reports_submitted,
-              SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_reports,
-              COALESCE(SUM(
-                vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before +
-                vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before
-              ), 0) AS vaccinated_0_59m,
-              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
-       FROM zones z
-       JOIN woredas w ON w.zone_id = z.id
-       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
-       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
-       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
-       WHERE w.is_active = 1 AND ${filter.sql}
-       GROUP BY z.id, z.name
-       ORDER BY z.name`,
-      [campaignId, ...filter.params]
-    );
+    let zonePerformance: Array<Record<string, unknown>> = [];
+    let newStructurePerformance: Array<Record<string, unknown>> = [];
+
+    if (!structureCtx.isNew) {
+      zonePerformance = await db.query<Record<string, unknown>>(
+        `SELECT z.id AS zone_id, z.name AS zone_name, COUNT(DISTINCT w.id) AS woredas_count,
+                COALESCE(SUM(ct.total_planned_target), 0) AS planned_target,
+                COUNT(DISTINCT dr.id) AS reports_submitted,
+                SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_reports,
+                COALESCE(SUM(
+                  vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before +
+                  vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before
+                ), 0) AS vaccinated_0_59m,
+                COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
+         FROM zones z
+         JOIN woredas w ON w.zone_id = z.id
+         LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+         LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+         LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+         WHERE w.is_active = 1 AND ${filter.sql}
+         GROUP BY z.id, z.name
+         ORDER BY z.name`,
+        [campaignId, ...filter.params]
+      );
+    } else {
+      // Aggregate strictly per New Structure Administration using ONLY confirmed mapped old_woreda_ids (never fuzzy matching)
+      const adminGroups = new Map<
+        string,
+        {
+          zoneTownCity: string;
+          administration: string;
+          administrationFullName: string;
+          totalUnits: number;
+          mappedWoredaIds: Set<number>;
+          unmappedCount: number;
+        }
+      >();
+      for (const u of structureCtx.units) {
+        const key = `${u.zone_town_city}|||${u.administration}`;
+        let g = adminGroups.get(key);
+        if (!g) {
+          g = {
+            zoneTownCity: u.zone_town_city,
+            administration: u.administration,
+            administrationFullName: u.administration_full_name,
+            totalUnits: 0,
+            mappedWoredaIds: new Set<number>(),
+            unmappedCount: 0,
+          };
+          adminGroups.set(key, g);
+        }
+        g.totalUnits++;
+        if (u.mapping_status === 'CONFIRMED' && u.old_woreda_id != null) {
+          g.mappedWoredaIds.add(Number(u.old_woreda_id));
+        } else {
+          g.unmappedCount++;
+        }
+      }
+
+      // Query per-woreda metrics once across allowedOldWoredaIds so we never double-query
+      const woredaStatsMap = new Map<
+        number,
+        { planned: number; reports: number; approved: number; v059: number; v60: number }
+      >();
+      if (structureCtx.allowedOldWoredaIds && structureCtx.allowedOldWoredaIds.length > 0) {
+        const ph = structureCtx.allowedOldWoredaIds.map((_, i) => `$${i + 2}`).join(', ');
+        const wTargetRows = await db.query<{ woreda_id: number; planned: number }>(
+          `SELECT ct.woreda_id, COALESCE(SUM(ct.total_planned_target), 0) AS planned
+           FROM campaign_targets ct
+           WHERE ct.campaign_id = $1 AND ct.settlement_id IS NULL AND ct.woreda_id IN (${ph})
+           GROUP BY ct.woreda_id`,
+          [campaignId, ...structureCtx.allowedOldWoredaIds]
+        );
+        for (const r of wTargetRows) {
+          woredaStatsMap.set(Number(r.woreda_id), {
+            planned: Number(r.planned || 0),
+            reports: 0,
+            approved: 0,
+            v059: 0,
+            v60: 0,
+          });
+        }
+        const wRepRows = await db.query<{
+          woreda_id: number;
+          reports: number;
+          approved: number;
+          v059: number;
+          v60: number;
+        }>(
+          `SELECT dr.woreda_id,
+                  COUNT(DISTINCT dr.id) AS reports,
+                  SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved,
+                  COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS v059,
+                  COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS v60
+           FROM daily_reports dr
+           LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+           WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND dr.woreda_id IN (${ph})
+           GROUP BY dr.woreda_id`,
+          [campaignId, ...structureCtx.allowedOldWoredaIds]
+        );
+        for (const r of wRepRows) {
+          const cur = woredaStatsMap.get(Number(r.woreda_id)) ?? {
+            planned: 0,
+            reports: 0,
+            approved: 0,
+            v059: 0,
+            v60: 0,
+          };
+          cur.reports = Number(r.reports || 0);
+          cur.approved = Number(r.approved || 0);
+          cur.v059 = Number(r.v059 || 0);
+          cur.v60 = Number(r.v60 || 0);
+          woredaStatsMap.set(Number(r.woreda_id), cur);
+        }
+      }
+
+      let idxCounter = 1;
+      for (const g of adminGroups.values()) {
+        let planned = 0;
+        let reports = 0;
+        let approved = 0;
+        let v059 = 0;
+        let v60 = 0;
+        for (const wid of g.mappedWoredaIds) {
+          const st = woredaStatsMap.get(wid);
+          if (st) {
+            planned += st.planned;
+            reports += st.reports;
+            approved += st.approved;
+            v059 += st.v059;
+            v60 += st.v60;
+          }
+        }
+        const row = {
+          zone_id: idxCounter++,
+          zone_name: g.administrationFullName,
+          zone_town_city: g.zoneTownCity,
+          administration: g.administration,
+          administration_full_name: g.administrationFullName,
+          woredas_count: g.totalUnits,
+          mapped_woredas_count: g.mappedWoredaIds.size,
+          unmapped_woredas_count: g.unmappedCount,
+          planned_target: planned,
+          reports_submitted: reports,
+          approved_reports: approved,
+          vaccinated_0_59m: v059,
+          vaccinated_60_120m: v60,
+        };
+        newStructurePerformance.push(row);
+        zonePerformance.push(row);
+      }
+    }
 
     const a0_11_vb = Number(vaccTotals?.a0_11_vb || 0);
     const a0_11_nvb = Number(vaccTotals?.a0_11_nvb || 0);
@@ -326,8 +618,12 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     const total059 = a0_11_vb + a0_11_nvb + a12_59_vb + a12_59_nvb;
     const total60120 = a60_120_vb + a60_120_nvb;
 
-    const totalWoredas = Number(geoTotals?.total_woredas || 0);
-    const expectedReports = totalWoredas * (campaignDayId ? 1 : meta.elapsedDaysCount);
+    const totalWoredas = structureCtx.isNew
+      ? structureCtx.structureMeta.totalUnits
+      : Number(geoTotals?.total_woredas || 0);
+    const expectedReports =
+      (structureCtx.isNew ? structureCtx.structureMeta.mappedUnitsCount : totalWoredas) *
+      (campaignDayId ? 1 : meta.elapsedDaysCount);
     const totalReports = Number(vaccTotals?.total_reports || 0);
     const approvedReports = Number(vaccTotals?.approved_reports || 0);
     const pendingReviewReports = Number(vaccTotals?.pending_reports || 0);
@@ -371,6 +667,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     const aefiRow = surveillanceSummary.find((s) => s.alert_type === 'AEFI');
 
     res.json({
+      structureMeta: structureCtx.structureMeta,
       campaignMeta: {
         currentDayNumber: meta.currentDay?.day_number || 1,
         currentDayLabel: meta.currentDay?.day_label || 'Day 1',
@@ -449,6 +746,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
       securitySummary,
       surveillanceSummary,
       zonePerformance,
+      newStructurePerformance,
     });
   });
 
@@ -1631,6 +1929,18 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     const regionId = req.query.regionId ? Number(req.query.regionId) : null;
     const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
+    const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : null;
+    const administration = req.query.administration ? String(req.query.administration).trim() : null;
+    const newUnitId = req.query.newUnitId ? Number(req.query.newUnitId) : null;
+
+    const structureCtx = await resolveStructureSelection(
+      db,
+      user,
+      req.query.structure,
+      zoneTownCity,
+      administration,
+      newUnitId
+    );
 
     const yearRow = requestedYear
       ? await db.queryOne<Record<string, unknown>>(`SELECT * FROM campaign_years WHERE year = $1`, [requestedYear])
@@ -1651,7 +1961,14 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
 
     const computeRoundStats = async (c: Record<string, unknown>) => {
       const cid = Number(c.id);
-      const filter = buildGeoFilterClause(user, 2, regionId, zoneId, woredaId);
+      const filter = buildGeoFilterClause(
+        user,
+        2,
+        structureCtx.isNew ? null : regionId,
+        structureCtx.isNew ? null : zoneId,
+        structureCtx.isNew ? null : woredaId,
+        structureCtx.allowedOldWoredaIds
+      );
       const meta = await getCampaignMeta(db, cid);
 
       const geoTotals = await db.queryOne<{ total_woredas: number; total_planned_target: number }>(
@@ -1725,7 +2042,9 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
         [cid, ...filter.params]
       );
 
-      const totalWoredas = Number(geoTotals?.total_woredas || 0);
+      const totalWoredas = structureCtx.isNew
+        ? structureCtx.structureMeta.totalUnits
+        : Number(geoTotals?.total_woredas || 0);
       const plannedTarget = Number(geoTotals?.total_planned_target || 0);
       const v059 = Number(vaccRow?.v0_11 || 0) + Number(vaccRow?.v12_59 || 0);
       const v60120 = Number(vaccRow?.v60_120 || 0);
@@ -1733,7 +2052,8 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
       const draftReports = Number(vaccRow?.draft_reports || 0);
       const submittedReports = Math.max(0, totalReports - draftReports);
       const approvedReports = Number(vaccRow?.approved_reports || 0);
-      const expectedReports = totalWoredas * meta.elapsedDaysCount;
+      const expectedReports =
+        (structureCtx.isNew ? structureCtx.structureMeta.mappedUnitsCount : totalWoredas) * meta.elapsedDaysCount;
       const nopv2 = vacRows.find((r) => r.vaccine_type === 'nOPV2');
       const bopv = vacRows.find((r) => r.vaccine_type === 'bOPV');
       const afp = survRows.find((r) => r.alert_type === 'AFP');
@@ -1783,22 +2103,127 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
 
     const r1Id = round1?.campaignId || -1;
     const r2Id = round2?.campaignId || -1;
-    const zoneFilter = buildGeoFilterClause(user, 3, regionId, zoneId, woredaId);
-    const zoneRows = await db.query<Record<string, unknown>>(
-      `SELECT z.id AS zone_id, z.name AS zone_name,
-              COALESCE((SELECT SUM(ct1.total_planned_target) FROM campaign_targets ct1 JOIN woredas w1 ON w1.id = ct1.woreda_id WHERE ct1.campaign_id = $1 AND ct1.settlement_id IS NULL AND w1.zone_id = z.id), 0) AS r1_target,
-              COALESCE((SELECT SUM(ct2.total_planned_target) FROM campaign_targets ct2 JOIN woredas w2 ON w2.id = ct2.woreda_id WHERE ct2.campaign_id = $2 AND ct2.settlement_id IS NULL AND w2.zone_id = z.id), 0) AS r2_target,
-              COALESCE(SUM(CASE WHEN dr.campaign_id = $1 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r1_v059,
-              COALESCE(SUM(CASE WHEN dr.campaign_id = $2 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r2_v059
-       FROM zones z
-       JOIN woredas w ON w.zone_id = z.id
-       LEFT JOIN daily_reports dr ON dr.woreda_id = w.id AND dr.settlement_id IS NULL AND dr.campaign_id IN ($1, $2)
-       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
-       WHERE w.is_active = 1 AND ${zoneFilter.sql}
-       GROUP BY z.id, z.name
-       ORDER BY z.name`,
-      [r1Id, r2Id, ...zoneFilter.params]
-    );
+    let mappedZoneComparison: Array<{
+      zoneId: number;
+      zoneName: string;
+      r1Target: number;
+      r1Vaccinated0_59m: number;
+      r1CoveragePct: number;
+      r2Target: number;
+      r2Vaccinated0_59m: number;
+      r2CoveragePct: number;
+      combinedTarget: number;
+      combinedVaccinated0_59m: number;
+    }> = [];
+
+    if (!structureCtx.isNew) {
+      const zoneFilter = buildGeoFilterClause(user, 3, regionId, zoneId, woredaId);
+      const zoneRows = await db.query<Record<string, unknown>>(
+        `SELECT z.id AS zone_id, z.name AS zone_name,
+                COALESCE((SELECT SUM(ct1.total_planned_target) FROM campaign_targets ct1 JOIN woredas w1 ON w1.id = ct1.woreda_id WHERE ct1.campaign_id = $1 AND ct1.settlement_id IS NULL AND w1.zone_id = z.id), 0) AS r1_target,
+                COALESCE((SELECT SUM(ct2.total_planned_target) FROM campaign_targets ct2 JOIN woredas w2 ON w2.id = ct2.woreda_id WHERE ct2.campaign_id = $2 AND ct2.settlement_id IS NULL AND w2.zone_id = z.id), 0) AS r2_target,
+                COALESCE(SUM(CASE WHEN dr.campaign_id = $1 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r1_v059,
+                COALESCE(SUM(CASE WHEN dr.campaign_id = $2 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r2_v059
+         FROM zones z
+         JOIN woredas w ON w.zone_id = z.id
+         LEFT JOIN daily_reports dr ON dr.woreda_id = w.id AND dr.settlement_id IS NULL AND dr.campaign_id IN ($1, $2)
+         LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+         WHERE w.is_active = 1 AND ${zoneFilter.sql}
+         GROUP BY z.id, z.name
+         ORDER BY z.name`,
+        [r1Id, r2Id, ...zoneFilter.params]
+      );
+      mappedZoneComparison = zoneRows.map((zr) => {
+        const zR1Target = Number(zr.r1_target || 0);
+        const zR2Target = Number(zr.r2_target || 0);
+        const zR1V = Number(zr.r1_v059 || 0);
+        const zR2V = Number(zr.r2_v059 || 0);
+        return {
+          zoneId: Number(zr.zone_id),
+          zoneName: String(zr.zone_name),
+          r1Target: zR1Target,
+          r1Vaccinated0_59m: zR1V,
+          r1CoveragePct: zR1Target > 0 ? Number(((zR1V / zR1Target) * 100).toFixed(1)) : 0,
+          r2Target: zR2Target,
+          r2Vaccinated0_59m: zR2V,
+          r2CoveragePct: zR2Target > 0 ? Number(((zR2V / zR2Target) * 100).toFixed(1)) : 0,
+          combinedTarget: zR1Target + zR2Target,
+          combinedVaccinated0_59m: zR1V + zR2V,
+        };
+      });
+    } else {
+      const adminGroups = new Map<string, { fullName: string; mappedIds: Set<number> }>();
+      for (const u of structureCtx.units) {
+        const key = `${u.zone_town_city}|||${u.administration}`;
+        let g = adminGroups.get(key);
+        if (!g) {
+          g = { fullName: u.administration_full_name, mappedIds: new Set<number>() };
+          adminGroups.set(key, g);
+        }
+        if (u.mapping_status === 'CONFIRMED' && u.old_woreda_id != null) {
+          g.mappedIds.add(Number(u.old_woreda_id));
+        }
+      }
+      const wMetrics = new Map<number, { r1T: number; r2T: number; r1V: number; r2V: number }>();
+      if (structureCtx.allowedOldWoredaIds && structureCtx.allowedOldWoredaIds.length > 0) {
+        const ph = structureCtx.allowedOldWoredaIds.map((_, i) => `$${i + 3}`).join(', ');
+        const rows = await db.query<{
+          woreda_id: number;
+          r1_t: number;
+          r2_t: number;
+          r1_v: number;
+          r2_v: number;
+        }>(
+          `SELECT w.id AS woreda_id,
+                  COALESCE((SELECT SUM(ct1.total_planned_target) FROM campaign_targets ct1 WHERE ct1.campaign_id = $1 AND ct1.woreda_id = w.id AND ct1.settlement_id IS NULL), 0) AS r1_t,
+                  COALESCE((SELECT SUM(ct2.total_planned_target) FROM campaign_targets ct2 WHERE ct2.campaign_id = $2 AND ct2.woreda_id = w.id AND ct2.settlement_id IS NULL), 0) AS r2_t,
+                  COALESCE(SUM(CASE WHEN dr.campaign_id = $1 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r1_v,
+                  COALESCE(SUM(CASE WHEN dr.campaign_id = $2 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r2_v
+           FROM woredas w
+           LEFT JOIN daily_reports dr ON dr.woreda_id = w.id AND dr.settlement_id IS NULL AND dr.campaign_id IN ($1, $2)
+           LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+           WHERE w.id IN (${ph})
+           GROUP BY w.id`,
+          [r1Id, r2Id, ...structureCtx.allowedOldWoredaIds]
+        );
+        for (const r of rows) {
+          wMetrics.set(Number(r.woreda_id), {
+            r1T: Number(r.r1_t || 0),
+            r2T: Number(r.r2_t || 0),
+            r1V: Number(r.r1_v || 0),
+            r2V: Number(r.r2_v || 0),
+          });
+        }
+      }
+      let idxCounter = 1;
+      for (const g of adminGroups.values()) {
+        let r1T = 0;
+        let r2T = 0;
+        let r1V = 0;
+        let r2V = 0;
+        for (const wid of g.mappedIds) {
+          const m = wMetrics.get(wid);
+          if (m) {
+            r1T += m.r1T;
+            r2T += m.r2T;
+            r1V += m.r1V;
+            r2V += m.r2V;
+          }
+        }
+        mappedZoneComparison.push({
+          zoneId: idxCounter++,
+          zoneName: g.fullName,
+          r1Target: r1T,
+          r1Vaccinated0_59m: r1V,
+          r1CoveragePct: r1T > 0 ? Number(((r1V / r1T) * 100).toFixed(1)) : 0,
+          r2Target: r2T,
+          r2Vaccinated0_59m: r2V,
+          r2CoveragePct: r2T > 0 ? Number(((r2V / r2T) * 100).toFixed(1)) : 0,
+          combinedTarget: r1T + r2T,
+          combinedVaccinated0_59m: r1V + r2V,
+        });
+      }
+    }
 
     const r1Target = round1?.plannedTarget || 0;
     const r2Target = round2?.plannedTarget || 0;
@@ -1811,6 +2236,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     const totalApproved = (round1?.approvedReports || 0) + (round2?.approvedReports || 0);
 
     res.json({
+      structureMeta: structureCtx.structureMeta,
       year: targetYear,
       yearMeta: yearRow
         ? {
@@ -1841,24 +2267,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
         zeroDoseVaccinated: (round1?.zeroDoseVaccinated || 0) + (round2?.zeroDoseVaccinated || 0),
         householdsVisited: (round1?.householdsVisited || 0) + (round2?.householdsVisited || 0),
       },
-      zoneComparison: zoneRows.map((zr) => {
-        const zR1Target = Number(zr.r1_target || 0);
-        const zR2Target = Number(zr.r2_target || 0);
-        const zR1V = Number(zr.r1_v059 || 0);
-        const zR2V = Number(zr.r2_v059 || 0);
-        return {
-          zoneId: Number(zr.zone_id),
-          zoneName: String(zr.zone_name),
-          r1Target: zR1Target,
-          r1Vaccinated0_59m: zR1V,
-          r1CoveragePct: zR1Target > 0 ? Number(((zR1V / zR1Target) * 100).toFixed(1)) : 0,
-          r2Target: zR2Target,
-          r2Vaccinated0_59m: zR2V,
-          r2CoveragePct: zR2Target > 0 ? Number(((zR2V / zR2Target) * 100).toFixed(1)) : 0,
-          combinedTarget: zR1Target + zR2Target,
-          combinedVaccinated0_59m: zR1V + zR2V,
-        };
-      }),
+      zoneComparison: mappedZoneComparison,
     });
   });
 }

@@ -86,7 +86,28 @@ CREATE TABLE IF NOT EXISTS users (
   role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE RESTRICT,
   is_active INTEGER NOT NULL DEFAULT 1,
   must_change_password INTEGER NOT NULL DEFAULT 0,
+  invitation_status TEXT NOT NULL DEFAULT 'ACTIVATED',
+  activated_at TEXT,
   last_login_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS user_invitations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  username TEXT NOT NULL,
+  role_code TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','SENT','ACTIVATED','EXPIRED','REVOKED','FAILED')),
+  expires_at TEXT NOT NULL,
+  sent_at TEXT,
+  activated_at TEXT,
+  revoked_at TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  invited_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -510,9 +531,76 @@ CREATE TABLE IF NOT EXISTS backup_records (
   checksum_sha256 TEXT NOT NULL,
   size_bytes INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'COMPLETED',
+  db_dialect TEXT NOT NULL DEFAULT 'sqlite',
+  schema_version INTEGER NOT NULL DEFAULT 3,
+  app_version TEXT NOT NULL DEFAULT '2.0.0',
+  validation_status TEXT NOT NULL DEFAULT 'VALIDATED',
+  last_validated_at TEXT,
+  validation_summary_json TEXT NOT NULL DEFAULT '{}',
+  is_automatic INTEGER NOT NULL DEFAULT 0,
   triggered_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   notes TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS administrative_structures (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT,
+  is_system_preserved INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS administrative_structure_units (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  structure_id INTEGER NOT NULL REFERENCES administrative_structures(id) ON DELETE CASCADE,
+  zone_town_city TEXT NOT NULL,
+  administration TEXT NOT NULL,
+  administration_full_name TEXT NOT NULL,
+  woreda_name TEXT NOT NULL,
+  old_zone_id INTEGER REFERENCES zones(id) ON DELETE SET NULL,
+  old_woreda_id INTEGER REFERENCES woredas(id) ON DELETE SET NULL,
+  display_order INTEGER,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (structure_id, zone_town_city, administration, woreda_name)
+);
+
+CREATE TABLE IF NOT EXISTS administrative_import_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  structure_id INTEGER NOT NULL REFERENCES administrative_structures(id) ON DELETE CASCADE,
+  file_name TEXT NOT NULL,
+  file_checksum_sha256 TEXT NOT NULL,
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  valid_rows INTEGER NOT NULL DEFAULT 0,
+  duplicate_rows INTEGER NOT NULL DEFAULT 0,
+  error_rows INTEGER NOT NULL DEFAULT 0,
+  imported_rows INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('VALIDATED','COMPLETED','FAILED')),
+  validation_summary_json TEXT NOT NULL DEFAULT '{}',
+  imported_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS administrative_unit_mappings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  new_unit_id INTEGER NOT NULL UNIQUE REFERENCES administrative_structure_units(id) ON DELETE CASCADE,
+  old_woreda_id INTEGER REFERENCES woredas(id) ON DELETE SET NULL,
+  mapping_status TEXT NOT NULL DEFAULT 'UNMAPPED' CHECK (mapping_status IN ('UNMAPPED','CONFIRMED','UNMATCHED')),
+  notes TEXT,
+  mapped_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS smtp_configurations (
@@ -758,6 +846,16 @@ CREATE INDEX IF NOT EXISTS ix_excel_sync_jobs_campaign
   ON excel_sync_jobs (campaign_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS ix_excel_sync_changes_job
   ON excel_sync_changes (sync_job_id, seq_order DESC);
+CREATE INDEX IF NOT EXISTS ix_user_invitations_user
+  ON user_invitations (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_user_invitations_status
+  ON user_invitations (status);
+CREATE INDEX IF NOT EXISTS ix_admin_structure_units_hierarchy
+  ON administrative_structure_units (structure_id, zone_town_city, administration);
+CREATE INDEX IF NOT EXISTS ix_admin_structure_units_old_woreda
+  ON administrative_structure_units (old_woreda_id);
+CREATE INDEX IF NOT EXISTS ix_admin_unit_mappings_old_woreda
+  ON administrative_unit_mappings (old_woreda_id);
 `;
 
 const POSTGRES_SCHEMA_SQL = SQLITE_SCHEMA_SQL
@@ -769,6 +867,14 @@ const POSTGRES_SCHEMA_SQL = SQLITE_SCHEMA_SQL
   .replace(/REAL/g, 'DOUBLE PRECISION')
   .replace(/DEFAULT \(datetime\('now'\)\)/g, 'DEFAULT NOW()');
 
+export const CURRENT_SCHEMA_VERSION = 3;
+
+const SCHEMA_MIGRATIONS_LIST: Array<{ version: string; name: string }> = [
+  { version: '001_initial_pcms', name: 'Baseline OHB-PCMS core schema' },
+  { version: '002_branding_visibility_sync', name: 'Branding, role settings visibility, campaign years/rounds & Excel sync' },
+  { version: '003_invitations_backup_admin_structures', name: 'Automated user invitations, hardened backup/restore metadata & New/Old Oromia administrative structures' },
+];
+
 export async function ensureSchema(db: DbClient): Promise<void> {
   const ddl = db.dialect === 'postgres' ? POSTGRES_SCHEMA_SQL : SQLITE_SCHEMA_SQL;
   await db.execRaw(ddl);
@@ -777,16 +883,47 @@ export async function ensureSchema(db: DbClient): Promise<void> {
   if (db.dialect === 'postgres') {
     await db.execRaw(
       `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS campaign_year_id BIGINT REFERENCES campaign_years(id) ON DELETE RESTRICT;
-       ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS round_label TEXT;`
+       ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS round_label TEXT;
+       ALTER TABLE users ADD COLUMN IF NOT EXISTS invitation_status TEXT NOT NULL DEFAULT 'ACTIVATED';
+       ALTER TABLE users ADD COLUMN IF NOT EXISTS activated_at TEXT;
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS db_dialect TEXT NOT NULL DEFAULT 'postgres';
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS schema_version INTEGER NOT NULL DEFAULT 3;
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS app_version TEXT NOT NULL DEFAULT '2.0.0';
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_status TEXT NOT NULL DEFAULT 'VALIDATED';
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS last_validated_at TEXT;
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_summary_json TEXT NOT NULL DEFAULT '{}';
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS is_automatic INTEGER NOT NULL DEFAULT 0;`
     );
   } else {
-    const cols = await db.query<{ name: string }>(`PRAGMA table_info(campaigns)`);
-    const colNames = new Set(cols.map((c) => c.name));
-    if (!colNames.has('campaign_year_id')) {
-      await db.execute(`ALTER TABLE campaigns ADD COLUMN campaign_year_id INTEGER REFERENCES campaign_years(id) ON DELETE RESTRICT`);
-    }
-    if (!colNames.has('round_label')) {
-      await db.execute(`ALTER TABLE campaigns ADD COLUMN round_label TEXT`);
+    const ensureSqliteCol = async (table: string, col: string, ddlDef: string) => {
+      const cols = await db.query<{ name: string }>(`PRAGMA table_info(${table})`);
+      if (!cols.some((c) => c.name === col)) {
+        await db.execute(`ALTER TABLE ${table} ADD COLUMN ${ddlDef}`);
+      }
+    };
+    await ensureSqliteCol('campaigns', 'campaign_year_id', 'campaign_year_id INTEGER REFERENCES campaign_years(id) ON DELETE RESTRICT');
+    await ensureSqliteCol('campaigns', 'round_label', 'round_label TEXT');
+    await ensureSqliteCol('users', 'invitation_status', "invitation_status TEXT NOT NULL DEFAULT 'ACTIVATED'");
+    await ensureSqliteCol('users', 'activated_at', 'activated_at TEXT');
+    await ensureSqliteCol('backup_records', 'db_dialect', "db_dialect TEXT NOT NULL DEFAULT 'sqlite'");
+    await ensureSqliteCol('backup_records', 'schema_version', 'schema_version INTEGER NOT NULL DEFAULT 3');
+    await ensureSqliteCol('backup_records', 'app_version', "app_version TEXT NOT NULL DEFAULT '2.0.0'");
+    await ensureSqliteCol('backup_records', 'validation_status', "validation_status TEXT NOT NULL DEFAULT 'VALIDATED'");
+    await ensureSqliteCol('backup_records', 'last_validated_at', 'last_validated_at TEXT');
+    await ensureSqliteCol('backup_records', 'validation_summary_json', "validation_summary_json TEXT NOT NULL DEFAULT '{}'");
+    await ensureSqliteCol('backup_records', 'is_automatic', 'is_automatic INTEGER NOT NULL DEFAULT 0');
+  }
+
+  for (const mig of SCHEMA_MIGRATIONS_LIST) {
+    const exists = await db.queryOne<{ version: string }>(
+      `SELECT version FROM schema_migrations WHERE version = $1`,
+      [mig.version]
+    );
+    if (!exists) {
+      await db.execute(
+        `INSERT INTO schema_migrations (version, name) VALUES ($1, $2)`,
+        [mig.version, mig.name]
+      );
     }
   }
 }

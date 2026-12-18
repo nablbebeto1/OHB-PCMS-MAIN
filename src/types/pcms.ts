@@ -116,5 +116,6 @@ export type AppSection =
   | 'campaignSettings'
   | 'emailSettings'
   | 'brandingSettings'
+  | 'adminStructures'
   | 'systemAdmin'
   | 'auditNotifications';

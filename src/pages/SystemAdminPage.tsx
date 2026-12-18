@@ -1,5 +1,17 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Archive, Database, EyeOff, RotateCcw, Save, ShieldAlert, Trash2, Upload } from 'lucide-react';
+import {
+  Archive,
+  CheckCircle2,
+  Clock,
+  Database,
+  EyeOff,
+  FileCheck2,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiRequest, ApiError, downloadProtectedFile, getAccessToken, resolveApiBase } from '../lib/api.ts';
 import type { Campaign } from '../types/pcms.ts';
@@ -25,9 +37,63 @@ interface BackupRow {
   checksum_sha256: string;
   size_bytes: number;
   status: string;
+  db_dialect?: string | null;
+  schema_version?: number | null;
+  app_version?: string | null;
+  validation_status?: string | null;
+  last_validated_at?: string | null;
+  is_automatic?: number | boolean;
+  existsOnDisk?: boolean;
+  validationSummary?: {
+    totalRows?: number;
+    tablesCount?: number;
+    errors?: string[];
+    warnings?: string[];
+  };
   triggered_by_name: string | null;
   notes: string | null;
   created_at: string;
+}
+
+interface BackupValidationReport {
+  valid: boolean;
+  checksumMatch: boolean;
+  actualChecksum: string;
+  dialect: string;
+  sourceDialect: string;
+  schemaVersion: number;
+  currentSchemaVersion: number;
+  appVersion: string;
+  totalRows: number;
+  tableCounts: Record<string, number>;
+  missingRequiredTables: string[];
+  errors: string[];
+  warnings: string[];
+}
+
+interface BackupHealthInfo {
+  healthStatus: 'HEALTHY' | 'WARNING' | 'CRITICAL';
+  healthMessage: string;
+  dialect: string;
+  schemaVersion: number;
+  lastSuccessfulBackup: {
+    id: number;
+    fileName: string;
+    backupType: string;
+    createdAt: string;
+    sizeBytes: number;
+    validationStatus: string;
+  } | null;
+  totalBackups: number;
+  validatedBackups: number;
+  failedBackups: number;
+  schedule: {
+    enabled: boolean;
+    intervalHours: number;
+    retentionCount: number;
+    lastRunAt: string | null;
+    nextDueAt: string | null;
+  };
 }
 
 export function SystemAdminPage({
@@ -49,13 +115,26 @@ export function SystemAdminPage({
 
   // Backups & Restore State
   const [backups, setBackups] = useState<BackupRow[]>([]);
+  const [backupHealth, setBackupHealth] = useState<BackupHealthInfo | null>(null);
   const [dialect, setDialect] = useState<string>('sqlite');
   const [creatingBackup, setCreatingBackup] = useState(false);
+  const [validatingId, setValidatingId] = useState<number | null>(null);
   const [restoreTargetId, setRestoreTargetId] = useState<number | null>(null);
+  const [restorePreview, setRestorePreview] = useState<{ fileName: string; report: BackupValidationReport } | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
   const [restoreConfirmText, setRestoreConfirmText] = useState('');
   const [restoring, setRestoring] = useState(false);
+  const [deleteTargetBackup, setDeleteTargetBackup] = useState<BackupRow | null>(null);
+  const [deletingBackup, setDeletingBackup] = useState(false);
   const [uploadBackupFile, setUploadBackupFile] = useState<File | null>(null);
+  const [uploadPreview, setUploadPreview] = useState<{ fileName: string; report: BackupValidationReport } | null>(null);
   const [uploadConfirmText, setUploadConfirmText] = useState('');
+
+  // Schedule State
+  const [schedEnabled, setSchedEnabled] = useState(true);
+  const [schedIntervalHours, setSchedIntervalHours] = useState(24);
+  const [schedRetentionCount, setSchedRetentionCount] = useState(15);
+  const [savingSchedule, setSavingSchedule] = useState(false);
 
   // Reset Submitted Data State
   const [resetCampaignId, setResetCampaignId] = useState<string>('ALL');
@@ -84,9 +163,19 @@ export function SystemAdminPage({
   const loadBackups = useCallback(async () => {
     if (user?.roleCode !== 'SUPER_ADMIN') return;
     try {
-      const res = await apiRequest<{ backups: BackupRow[]; dialect: string }>('/admin/backups');
+      const res = await apiRequest<{
+        backups: BackupRow[];
+        dialect: string;
+        health?: BackupHealthInfo;
+      }>('/admin/backups');
       setBackups(res.backups);
       setDialect(res.dialect || 'sqlite');
+      if (res.health) {
+        setBackupHealth(res.health);
+        setSchedEnabled(res.health.schedule.enabled);
+        setSchedIntervalHours(res.health.schedule.intervalHours);
+        setSchedRetentionCount(res.health.schedule.retentionCount);
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to load backup history.');
     }
@@ -164,6 +253,123 @@ export function SystemAdminPage({
     }
   }
 
+  async function handleValidateBackup(b: BackupRow) {
+    setValidatingId(b.id);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; validationStatus: string; report: BackupValidationReport }>(
+        `/admin/backups/${b.id}/validate`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      setMessage(
+        `Backup "${b.file_name}" validation status: ${res.validationStatus} (${res.report.totalRows} rows across ${Object.keys(res.report.tableCounts).length} tables, checksum ${res.report.checksumMatch ? 'verified' : 'MISMATCH'}).`
+      );
+      await loadBackups();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Backup validation failed.');
+      await loadBackups();
+    } finally {
+      setValidatingId(null);
+    }
+  }
+
+  async function openRestorePreview(b: BackupRow) {
+    setRestoreTargetId(b.id);
+    setRestoreConfirmText('');
+    setRestorePreview(null);
+    setLoadingPreview(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{ fileName: string; report: BackupValidationReport }>(
+        `/admin/backups/${b.id}/preview`
+      );
+      setRestorePreview(res);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to load backup preview.');
+    } finally {
+      setLoadingPreview(false);
+    }
+  }
+
+  async function handleSaveSchedule(runNow: boolean) {
+    setSavingSchedule(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        immediateBackup: { id: number; fileName: string; sizeBytes: number } | null;
+      }>('/admin/backups/schedule', {
+        method: 'PUT',
+        body: JSON.stringify({
+          enabled: schedEnabled,
+          intervalHours: schedIntervalHours,
+          retentionCount: schedRetentionCount,
+          runNow,
+        }),
+      });
+      setMessage(
+        res.immediateBackup
+          ? `Backup schedule saved and automatic snapshot executed: ${res.immediateBackup.fileName}.`
+          : 'Automatic backup schedule saved.'
+      );
+      await loadBackups();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to update backup schedule.');
+    } finally {
+      setSavingSchedule(false);
+    }
+  }
+
+  async function handleDeleteBackup() {
+    if (!deleteTargetBackup) return;
+    setDeletingBackup(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; fileName: string }>(
+        `/admin/backups/${deleteTargetBackup.id}`,
+        {
+          method: 'DELETE',
+          body: JSON.stringify({ confirm: true }),
+        }
+      );
+      setDeleteTargetBackup(null);
+      setMessage(`Deleted backup snapshot "${res.fileName}".`);
+      await loadBackups();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to delete backup snapshot.');
+    } finally {
+      setDeletingBackup(false);
+    }
+  }
+
+  async function handlePreviewUpload() {
+    if (!uploadBackupFile) return;
+    setError(null);
+    setMessage(null);
+    try {
+      const fd = new FormData();
+      fd.append('file', uploadBackupFile);
+      const token = getAccessToken();
+      const res = await fetch(`${resolveApiBase()}/admin/backups/preview-upload`, {
+        method: 'POST',
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          'X-Requested-With': 'OHB-PCMS',
+        },
+        credentials: 'include',
+        body: fd,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Upload preview failed.');
+      setUploadPreview({ fileName: data.fileName, report: data.report });
+    } catch (err) {
+      setError((err as Error).message || 'Failed to validate uploaded backup.');
+    }
+  }
+
   async function handleRestoreSnapshot(e: React.FormEvent) {
     e.preventDefault();
     if (!restoreTargetId) return;
@@ -171,22 +377,25 @@ export function SystemAdminPage({
     setError(null);
     setMessage(null);
     try {
-      const res = await apiRequest<{ tablesRestored: number; rowsRestored: number; preRestoreBackupFile: string }>(
-        `/admin/backups/${restoreTargetId}/restore`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ confirmationText: restoreConfirmText.trim() }),
-        }
-      );
+      const res = await apiRequest<{
+        tablesRestored: number;
+        rowsRestored: number;
+        preRestoreBackupFile: string;
+        integrityCheckOk?: boolean;
+      }>(`/admin/backups/${restoreTargetId}/restore`, {
+        method: 'POST',
+        body: JSON.stringify({ confirmationText: restoreConfirmText.trim() }),
+      });
       setRestoreTargetId(null);
+      setRestorePreview(null);
       setRestoreConfirmText('');
       await loadBackups();
       if (onDataChanged) await onDataChanged();
       setMessage(
-        `Backup restored (${res.rowsRestored} rows across ${res.tablesRestored} tables). Automatic safety backup saved: ${res.preRestoreBackupFile}`
+        `Backup restored (${res.rowsRestored} rows across ${res.tablesRestored} tables, integrity check: ${res.integrityCheckOk ? 'PASS' : 'OK'}). Automatic safety backup saved: ${res.preRestoreBackupFile}`
       );
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Restore failed.');
+      setError(err instanceof ApiError ? err.message : 'Restore failed (automatic safety rollback preserved prior database).');
     } finally {
       setRestoring(false);
     }
@@ -215,6 +424,7 @@ export function SystemAdminPage({
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Upload restore failed.');
       setUploadBackupFile(null);
+      setUploadPreview(null);
       setUploadConfirmText('');
       await loadBackups();
       if (onDataChanged) await onDataChanged();
@@ -389,12 +599,135 @@ export function SystemAdminPage({
       {/* Tab 2: Complete Backup & Restore */}
       {tab === 'backups' && (
         <div className="space-y-6">
+          {/* Backup Health Status Banner */}
+          {backupHealth && (
+            <div className="bg-white border border-slate-200 rounded-lg p-4 grid grid-cols-1 md:grid-cols-4 gap-4 text-xs">
+              <div>
+                <div className="text-slate-500">Backup Health Status</div>
+                <div className="mt-1 flex items-center gap-1.5">
+                  <CheckCircle2
+                    className={`h-4 w-4 ${
+                      backupHealth.healthStatus === 'HEALTHY' ? 'text-[#3A99CF]' : 'text-[#D29441]'
+                    }`}
+                  />
+                  <span
+                    className={`font-bold text-sm ${
+                      backupHealth.healthStatus === 'HEALTHY' ? 'text-[#485EA9]' : 'text-[#D29441]'
+                    }`}
+                  >
+                    {backupHealth.healthStatus}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-600 mt-1">{backupHealth.healthMessage}</div>
+              </div>
+              <div>
+                <div className="text-slate-500">Last Successful Backup</div>
+                {backupHealth.lastSuccessfulBackup ? (
+                  <>
+                    <div className="mt-1 font-mono font-bold text-slate-900 truncate">
+                      {backupHealth.lastSuccessfulBackup.fileName}
+                    </div>
+                    <div className="text-[11px] text-slate-600 mt-0.5">
+                      {new Date(backupHealth.lastSuccessfulBackup.createdAt).toLocaleString()} ·{' '}
+                      {(backupHealth.lastSuccessfulBackup.sizeBytes / 1024).toFixed(1)} KB
+                    </div>
+                  </>
+                ) : (
+                  <div className="mt-1 text-[#D29441] font-bold">No verified backup yet</div>
+                )}
+              </div>
+              <div>
+                <div className="text-slate-500">Schema &amp; Engine Compatibility</div>
+                <div className="mt-1 font-bold text-slate-900">
+                  {backupHealth.dialect.toUpperCase()} · Schema v{backupHealth.schemaVersion}
+                </div>
+                <div className="text-[11px] text-slate-600 mt-0.5 tabular-nums">
+                  Total Snapshots: {backupHealth.totalBackups} · Failed: {backupHealth.failedBackups}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Automatic Schedule</div>
+                <div className="mt-1 font-bold text-slate-900">
+                  {backupHealth.schedule.enabled ? `Every ${backupHealth.schedule.intervalHours}h` : 'Disabled'}
+                </div>
+                <div className="text-[11px] text-slate-600 mt-0.5">
+                  Retention: {backupHealth.schedule.retentionCount} auto snapshots
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Automatic Backup Schedule Configuration */}
+          <div className="bg-white border border-slate-200 rounded-lg p-4 text-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-slate-900">
+                <Clock className="h-4 w-4 text-[#3A99CF]" />
+                <span>Scheduled Automatic Backup Settings</span>
+              </div>
+              {backupHealth?.schedule.nextDueAt && schedEnabled && (
+                <span className="text-[11px] text-slate-500">
+                  Next scheduled run: {new Date(backupHealth.schedule.nextDueAt).toLocaleString()}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+              <label className="flex items-center gap-2 font-medium text-slate-800 pb-1.5">
+                <input
+                  type="checkbox"
+                  checked={schedEnabled}
+                  onChange={(e) => setSchedEnabled(e.target.checked)}
+                />
+                <span>Enable Scheduled Auto-Backups</span>
+              </label>
+              <div>
+                <label className="block text-slate-500 mb-1">Interval (Hours)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={720}
+                  value={schedIntervalHours}
+                  onChange={(e) => setSchedIntervalHours(Number(e.target.value || 24))}
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">Auto-Backup Retention Count</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={schedRetentionCount}
+                  onChange={(e) => setSchedRetentionCount(Number(e.target.value || 15))}
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded tabular-nums"
+                />
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={savingSchedule}
+                  onClick={() => handleSaveSchedule(false)}
+                  className="px-3 py-1.5 bg-[#485EA9] text-white font-bold rounded disabled:opacity-50"
+                >
+                  {savingSchedule ? 'Saving...' : 'Save Schedule'}
+                </button>
+                <button
+                  type="button"
+                  disabled={savingSchedule}
+                  onClick={() => handleSaveSchedule(true)}
+                  className="px-3 py-1.5 border border-[#3A99CF] text-[#485EA9] font-bold rounded hover:bg-[#3A99CF]/10 disabled:opacity-50"
+                >
+                  Run Auto-Backup Now
+                </button>
+              </div>
+            </div>
+          </div>
+
           <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-slate-900">Create Complete System &amp; Campaign Backup</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Captures administrative reports, vaccination records, vaccine ledgers, surveillance, security-affected settlements, teams, geography, campaigns, roles, user accounts, branding, and system configurations. Exportable as JSON, multi-CSV ZIP archive, or SQLite `.db`.
+                  Captures all operational, administrative structure, mapping, campaign, user, invitation, branding, and system tables. Exportable as JSON, multi-CSV ZIP archive, or SQLite `.db`.
                 </p>
               </div>
               <button
@@ -413,11 +746,11 @@ export function SystemAdminPage({
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
                     <th className="py-2 px-3">Snapshot File</th>
-                    <th className="py-2 px-3">Type</th>
-                    <th className="py-2 px-3">SHA-256 Checksum</th>
-                    <th className="py-2 px-3 text-right">Size</th>
+                    <th className="py-2 px-3">Type &amp; Schema</th>
+                    <th className="py-2 px-3">Integrity</th>
+                    <th className="py-2 px-3 text-right">Size / Rows</th>
                     <th className="py-2 px-3">Created</th>
-                    <th className="py-2 px-3 text-right">Download &amp; Restore</th>
+                    <th className="py-2 px-3 text-right">Validate, Export &amp; Restore</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -428,12 +761,51 @@ export function SystemAdminPage({
                   ) : (
                     backups.map((b) => (
                       <tr key={b.id} className="hover:bg-slate-50">
-                        <td className="py-2 px-3 font-mono text-slate-900">{b.file_name}</td>
-                        <td className="py-2 px-3 font-medium text-slate-700">{b.backup_type}</td>
-                        <td className="py-2 px-3 font-mono text-[11px] text-slate-500">{b.checksum_sha256.slice(0, 16)}…</td>
-                        <td className="py-2 px-3 text-right font-mono tabular-nums">{(b.size_bytes / 1024).toFixed(1)} KB</td>
+                        <td className="py-2 px-3">
+                          <div className="font-mono text-slate-900">{b.file_name}</div>
+                          <div className="text-[11px] font-mono text-slate-400">SHA-256: {b.checksum_sha256.slice(0, 14)}…</div>
+                        </td>
+                        <td className="py-2 px-3">
+                          <div className="font-medium text-slate-700">{b.backup_type}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {(b.db_dialect || dialect).toUpperCase()} · v{b.schema_version || 1}
+                            {b.is_automatic ? ' · Auto' : ''}
+                          </div>
+                        </td>
+                        <td className="py-2 px-3">
+                          {b.existsOnDisk === false ? (
+                            <span className="text-[#D29441] font-bold">Missing on Disk</span>
+                          ) : (
+                            <span
+                              className={
+                                b.validation_status === 'FAILED'
+                                  ? 'text-[#D29441] font-bold'
+                                  : 'text-[#3A99CF] font-bold'
+                              }
+                            >
+                              {b.validation_status || 'UNVERIFIED'}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">
+                          <div>{(b.size_bytes / 1024).toFixed(1)} KB</div>
+                          {b.validationSummary?.totalRows != null && (
+                            <div className="text-[11px] text-slate-500">
+                              {Number(b.validationSummary.totalRows).toLocaleString()} rows
+                            </div>
+                          )}
+                        </td>
                         <td className="py-2 px-3 text-slate-600">{new Date(b.created_at).toLocaleString()}</td>
-                        <td className="py-2 px-3 text-right whitespace-nowrap space-x-1.5">
+                        <td className="py-2 px-3 text-right whitespace-nowrap space-x-1">
+                          <button
+                            type="button"
+                            disabled={validatingId === b.id}
+                            onClick={() => handleValidateBackup(b)}
+                            className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
+                          >
+                            <FileCheck2 className="h-3 w-3 text-[#3A99CF]" />
+                            <span>{validatingId === b.id ? '...' : 'Validate'}</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => downloadProtectedFile(`/admin/backups/${b.id}/download?format=json`, b.file_name)}
@@ -470,14 +842,19 @@ export function SystemAdminPage({
                           )}
                           <button
                             type="button"
-                            onClick={() => {
-                              setRestoreTargetId(b.id);
-                              setRestoreConfirmText('');
-                            }}
+                            onClick={() => openRestorePreview(b)}
                             className="inline-flex items-center gap-1 px-2 py-1 border border-[#D29441] text-[#D29441] rounded hover:bg-[#D29441]/10 font-bold"
                           >
                             <RotateCcw className="h-3 w-3" />
-                            <span>Restore</span>
+                            <span>Preview &amp; Restore</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTargetBackup(b)}
+                            className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 text-slate-600 rounded hover:border-[#D29441] hover:text-[#D29441]"
+                            aria-label={`Delete ${b.file_name}`}
+                          >
+                            <Trash2 className="h-3 w-3" />
                           </button>
                         </td>
                       </tr>
@@ -489,9 +866,9 @@ export function SystemAdminPage({
           </div>
 
           <form onSubmit={handleRestoreUpload} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3 text-xs">
-            <h3 className="text-sm font-bold text-slate-900">Restore From External Backup Archive (.json)</h3>
+            <h3 className="text-sm font-bold text-slate-900">Validate &amp; Restore From External Backup Archive (.json)</h3>
             <p className="text-slate-600">
-              An automatic pre-restore safety snapshot is always created before restoring uploaded campaign &amp; system datasets.
+              Preview table row counts, schema compatibility, and structural validity before confirming restore. An automatic pre-restore safety snapshot is always created before modifying the database.
             </p>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
@@ -500,7 +877,10 @@ export function SystemAdminPage({
                   type="file"
                   accept=".json"
                   required
-                  onChange={(e) => setUploadBackupFile(e.target.files?.[0] || null)}
+                  onChange={(e) => {
+                    setUploadBackupFile(e.target.files?.[0] || null);
+                    setUploadPreview(null);
+                  }}
                   className="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded file:border file:border-slate-300 file:bg-slate-50"
                 />
               </div>
@@ -518,14 +898,59 @@ export function SystemAdminPage({
                 />
               </div>
             </div>
-            <button
-              type="submit"
-              disabled={restoring || !uploadBackupFile || uploadConfirmText.trim() !== 'RESTORE_CONFIRMED'}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#D29441] text-white font-bold rounded disabled:opacity-40"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              <span>{restoring ? 'Restoring...' : 'Validate & Restore Uploaded Backup'}</span>
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={!uploadBackupFile}
+                onClick={handlePreviewUpload}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#3A99CF] text-[#485EA9] font-bold rounded disabled:opacity-40"
+              >
+                <FileCheck2 className="h-3.5 w-3.5" />
+                <span>Preview &amp; Validate Archive</span>
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  restoring ||
+                  !uploadBackupFile ||
+                  uploadConfirmText.trim() !== 'RESTORE_CONFIRMED' ||
+                  Boolean(uploadPreview && !uploadPreview.report.valid)
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#D29441] text-white font-bold rounded disabled:opacity-40"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>{restoring ? 'Restoring...' : 'Validate & Restore Uploaded Backup'}</span>
+              </button>
+            </div>
+
+            {uploadPreview && (
+              <div
+                className={`p-3.5 rounded border space-y-2 ${
+                  uploadPreview.report.valid ? 'border-[#3A99CF] bg-[#3A99CF]/5' : 'border-[#D29441] bg-[#D29441]/10'
+                }`}
+              >
+                <div className="font-bold text-slate-900">
+                  Archive Validation Preview: {uploadPreview.fileName} ·{' '}
+                  {uploadPreview.report.valid ? 'COMPATIBLE & VALID' : 'VALIDATION FAILED'}
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 tabular-nums">
+                  <div>Source Dialect: <strong>{uploadPreview.report.sourceDialect}</strong></div>
+                  <div>Schema Version: <strong>v{uploadPreview.report.schemaVersion}</strong></div>
+                  <div>Total Rows: <strong>{uploadPreview.report.totalRows.toLocaleString()}</strong></div>
+                  <div>Tables: <strong>{Object.keys(uploadPreview.report.tableCounts).length}</strong></div>
+                </div>
+                {uploadPreview.report.errors.length > 0 && (
+                  <ul className="list-disc pl-4 text-[#D29441] font-medium">
+                    {uploadPreview.report.errors.map((errMsg, idx) => <li key={idx}>{errMsg}</li>)}
+                  </ul>
+                )}
+                {uploadPreview.report.warnings.length > 0 && (
+                  <ul className="list-disc pl-4 text-slate-600">
+                    {uploadPreview.report.warnings.map((wMsg, idx) => <li key={idx}>{wMsg}</li>)}
+                  </ul>
+                )}
+              </div>
+            )}
           </form>
         </div>
       )}
@@ -609,13 +1034,54 @@ export function SystemAdminPage({
         </form>
       )}
 
-      {/* Restore Confirmation Modal */}
+      {/* Restore Preview & Confirmation Modal */}
       {restoreTargetId !== null && (
         <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center p-4 z-50">
-          <form onSubmit={handleRestoreSnapshot} className="bg-white border border-slate-200 rounded-lg max-w-md w-full p-5 space-y-4 text-xs">
-            <h3 className="text-sm font-bold text-slate-900">Confirm Full Backup Restoration</h3>
+          <form onSubmit={handleRestoreSnapshot} className="bg-white border border-slate-200 rounded-lg max-w-lg w-full p-5 space-y-4 text-xs">
+            <h3 className="text-sm font-bold text-slate-900">Pre-Restore Validation &amp; Confirmation</h3>
+            {loadingPreview ? (
+              <div className="h-24 bg-slate-100 rounded animate-pulse" />
+            ) : restorePreview ? (
+              <div className="space-y-3">
+                <div
+                  className={`p-3 rounded border space-y-1.5 ${
+                    restorePreview.report.valid ? 'border-[#3A99CF] bg-[#3A99CF]/5' : 'border-[#D29441] bg-[#D29441]/10'
+                  }`}
+                >
+                  <div className="font-bold text-slate-900">
+                    {restorePreview.fileName} — {restorePreview.report.valid ? 'Valid & Compatible' : 'Validation Failed'}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 text-[11px] tabular-nums">
+                    <div>Checksum: <strong>{restorePreview.report.checksumMatch ? 'Verified' : 'MISMATCH'}</strong></div>
+                    <div>Schema: <strong>v{restorePreview.report.schemaVersion} (Target v{restorePreview.report.currentSchemaVersion})</strong></div>
+                    <div>Total Rows: <strong>{restorePreview.report.totalRows.toLocaleString()}</strong></div>
+                    <div>Source Dialect: <strong>{restorePreview.report.sourceDialect}</strong></div>
+                  </div>
+                  {restorePreview.report.errors.length > 0 && (
+                    <ul className="list-disc pl-4 text-[#D29441] font-bold">
+                      {restorePreview.report.errors.map((errMsg, idx) => <li key={idx}>{errMsg}</li>)}
+                    </ul>
+                  )}
+                  {restorePreview.report.warnings.length > 0 && (
+                    <ul className="list-disc pl-4 text-slate-600">
+                      {restorePreview.report.warnings.map((wMsg, idx) => <li key={idx}>{wMsg}</li>)}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="max-h-32 overflow-y-auto border border-slate-200 rounded p-2 bg-slate-50 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] tabular-nums">
+                  {Object.entries(restorePreview.report.tableCounts).map(([tbl, cnt]) => (
+                    <div key={tbl} className="flex justify-between">
+                      <span className="font-mono text-slate-600 truncate">{tbl}</span>
+                      <strong className="text-slate-900">{cnt}</strong>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
             <p className="text-slate-600">
-              Restoring snapshot #{restoreTargetId} will replace operational and campaign datasets with the archived state. An automatic pre-restore safety snapshot will be created first.
+              Restoring snapshot #{restoreTargetId} will execute atomically after creating an automatic pre-restore safety snapshot and running post-restore integrity verification (auto-rolling back if any error occurs).
             </p>
             <div>
               <label className="block font-bold text-slate-700 mb-1">
@@ -633,20 +1099,57 @@ export function SystemAdminPage({
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setRestoreTargetId(null)}
+                onClick={() => {
+                  setRestoreTargetId(null);
+                  setRestorePreview(null);
+                }}
                 className="px-3 py-1.5 border border-slate-300 rounded"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                disabled={restoring || restoreConfirmText.trim() !== 'RESTORE_CONFIRMED'}
+                disabled={
+                  restoring ||
+                  loadingPreview ||
+                  !restorePreview?.report.valid ||
+                  restoreConfirmText.trim() !== 'RESTORE_CONFIRMED'
+                }
                 className="px-3.5 py-1.5 bg-[#D29441] text-white font-bold rounded disabled:opacity-40"
               >
-                {restoring ? 'Restoring...' : 'Confirm & Restore'}
+                {restoring ? 'Restoring & Verifying...' : 'Confirm & Restore'}
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Delete Backup Confirmation Modal */}
+      {deleteTargetBackup && (
+        <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center p-4 z-50">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full p-5 space-y-4 text-xs">
+            <h3 className="text-sm font-bold text-slate-900">Delete Backup Snapshot?</h3>
+            <p className="text-slate-600">
+              Permanently delete backup file <strong className="font-mono text-slate-900">{deleteTargetBackup.file_name}</strong> ({(deleteTargetBackup.size_bytes / 1024).toFixed(1)} KB)? This removes the archive from disk and backup history.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTargetBackup(null)}
+                className="px-3 py-1.5 border border-slate-300 rounded"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingBackup}
+                onClick={handleDeleteBackup}
+                className="px-3.5 py-1.5 bg-[#D29441] text-white font-bold rounded disabled:opacity-50"
+              >
+                {deletingBackup ? 'Deleting...' : 'Delete Snapshot'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

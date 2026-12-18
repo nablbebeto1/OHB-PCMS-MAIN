@@ -1,7 +1,7 @@
 // server.ts
 import "dotenv/config";
-import express14 from "express";
-import path9 from "node:path";
+import express15 from "express";
+import path11 from "node:path";
 import { createServer as createViteServer } from "vite";
 
 // server/db/client.ts
@@ -285,7 +285,28 @@ CREATE TABLE IF NOT EXISTS users (
   role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE RESTRICT,
   is_active INTEGER NOT NULL DEFAULT 1,
   must_change_password INTEGER NOT NULL DEFAULT 0,
+  invitation_status TEXT NOT NULL DEFAULT 'ACTIVATED',
+  activated_at TEXT,
   last_login_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS user_invitations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  username TEXT NOT NULL,
+  role_code TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','SENT','ACTIVATED','EXPIRED','REVOKED','FAILED')),
+  expires_at TEXT NOT NULL,
+  sent_at TEXT,
+  activated_at TEXT,
+  revoked_at TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  invited_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -709,9 +730,76 @@ CREATE TABLE IF NOT EXISTS backup_records (
   checksum_sha256 TEXT NOT NULL,
   size_bytes INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'COMPLETED',
+  db_dialect TEXT NOT NULL DEFAULT 'sqlite',
+  schema_version INTEGER NOT NULL DEFAULT 3,
+  app_version TEXT NOT NULL DEFAULT '2.0.0',
+  validation_status TEXT NOT NULL DEFAULT 'VALIDATED',
+  last_validated_at TEXT,
+  validation_summary_json TEXT NOT NULL DEFAULT '{}',
+  is_automatic INTEGER NOT NULL DEFAULT 0,
   triggered_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   notes TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS administrative_structures (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT,
+  is_system_preserved INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS administrative_structure_units (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  structure_id INTEGER NOT NULL REFERENCES administrative_structures(id) ON DELETE CASCADE,
+  zone_town_city TEXT NOT NULL,
+  administration TEXT NOT NULL,
+  administration_full_name TEXT NOT NULL,
+  woreda_name TEXT NOT NULL,
+  old_zone_id INTEGER REFERENCES zones(id) ON DELETE SET NULL,
+  old_woreda_id INTEGER REFERENCES woredas(id) ON DELETE SET NULL,
+  display_order INTEGER,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (structure_id, zone_town_city, administration, woreda_name)
+);
+
+CREATE TABLE IF NOT EXISTS administrative_import_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  structure_id INTEGER NOT NULL REFERENCES administrative_structures(id) ON DELETE CASCADE,
+  file_name TEXT NOT NULL,
+  file_checksum_sha256 TEXT NOT NULL,
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  valid_rows INTEGER NOT NULL DEFAULT 0,
+  duplicate_rows INTEGER NOT NULL DEFAULT 0,
+  error_rows INTEGER NOT NULL DEFAULT 0,
+  imported_rows INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('VALIDATED','COMPLETED','FAILED')),
+  validation_summary_json TEXT NOT NULL DEFAULT '{}',
+  imported_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS administrative_unit_mappings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  new_unit_id INTEGER NOT NULL UNIQUE REFERENCES administrative_structure_units(id) ON DELETE CASCADE,
+  old_woreda_id INTEGER REFERENCES woredas(id) ON DELETE SET NULL,
+  mapping_status TEXT NOT NULL DEFAULT 'UNMAPPED' CHECK (mapping_status IN ('UNMAPPED','CONFIRMED','UNMATCHED')),
+  notes TEXT,
+  mapped_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS smtp_configurations (
@@ -957,31 +1045,77 @@ CREATE INDEX IF NOT EXISTS ix_excel_sync_jobs_campaign
   ON excel_sync_jobs (campaign_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS ix_excel_sync_changes_job
   ON excel_sync_changes (sync_job_id, seq_order DESC);
+CREATE INDEX IF NOT EXISTS ix_user_invitations_user
+  ON user_invitations (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_user_invitations_status
+  ON user_invitations (status);
+CREATE INDEX IF NOT EXISTS ix_admin_structure_units_hierarchy
+  ON administrative_structure_units (structure_id, zone_town_city, administration);
+CREATE INDEX IF NOT EXISTS ix_admin_structure_units_old_woreda
+  ON administrative_structure_units (old_woreda_id);
+CREATE INDEX IF NOT EXISTS ix_admin_unit_mappings_old_woreda
+  ON administrative_unit_mappings (old_woreda_id);
 `;
 var POSTGRES_SCHEMA_SQL = SQLITE_SCHEMA_SQL.replace(/INTEGER PRIMARY KEY AUTOINCREMENT/g, "BIGSERIAL PRIMARY KEY").replace(/INTEGER REFERENCES/g, "BIGINT REFERENCES").replace(/INTEGER NOT NULL REFERENCES/g, "BIGINT NOT NULL REFERENCES").replace(/INTEGER UNIQUE REFERENCES/g, "BIGINT UNIQUE REFERENCES").replace(/INTEGER NOT NULL UNIQUE REFERENCES/g, "BIGINT NOT NULL UNIQUE REFERENCES").replace(/REAL/g, "DOUBLE PRECISION").replace(/DEFAULT \(datetime\('now'\)\)/g, "DEFAULT NOW()");
+var CURRENT_SCHEMA_VERSION = 3;
+var SCHEMA_MIGRATIONS_LIST = [
+  { version: "001_initial_pcms", name: "Baseline OHB-PCMS core schema" },
+  { version: "002_branding_visibility_sync", name: "Branding, role settings visibility, campaign years/rounds & Excel sync" },
+  { version: "003_invitations_backup_admin_structures", name: "Automated user invitations, hardened backup/restore metadata & New/Old Oromia administrative structures" }
+];
 async function ensureSchema(db) {
   const ddl = db.dialect === "postgres" ? POSTGRES_SCHEMA_SQL : SQLITE_SCHEMA_SQL;
   await db.execRaw(ddl);
   if (db.dialect === "postgres") {
     await db.execRaw(
       `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS campaign_year_id BIGINT REFERENCES campaign_years(id) ON DELETE RESTRICT;
-       ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS round_label TEXT;`
+       ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS round_label TEXT;
+       ALTER TABLE users ADD COLUMN IF NOT EXISTS invitation_status TEXT NOT NULL DEFAULT 'ACTIVATED';
+       ALTER TABLE users ADD COLUMN IF NOT EXISTS activated_at TEXT;
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS db_dialect TEXT NOT NULL DEFAULT 'postgres';
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS schema_version INTEGER NOT NULL DEFAULT 3;
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS app_version TEXT NOT NULL DEFAULT '2.0.0';
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_status TEXT NOT NULL DEFAULT 'VALIDATED';
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS last_validated_at TEXT;
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_summary_json TEXT NOT NULL DEFAULT '{}';
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS is_automatic INTEGER NOT NULL DEFAULT 0;`
     );
   } else {
-    const cols = await db.query(`PRAGMA table_info(campaigns)`);
-    const colNames = new Set(cols.map((c) => c.name));
-    if (!colNames.has("campaign_year_id")) {
-      await db.execute(`ALTER TABLE campaigns ADD COLUMN campaign_year_id INTEGER REFERENCES campaign_years(id) ON DELETE RESTRICT`);
-    }
-    if (!colNames.has("round_label")) {
-      await db.execute(`ALTER TABLE campaigns ADD COLUMN round_label TEXT`);
+    const ensureSqliteCol = async (table, col, ddlDef) => {
+      const cols = await db.query(`PRAGMA table_info(${table})`);
+      if (!cols.some((c) => c.name === col)) {
+        await db.execute(`ALTER TABLE ${table} ADD COLUMN ${ddlDef}`);
+      }
+    };
+    await ensureSqliteCol("campaigns", "campaign_year_id", "campaign_year_id INTEGER REFERENCES campaign_years(id) ON DELETE RESTRICT");
+    await ensureSqliteCol("campaigns", "round_label", "round_label TEXT");
+    await ensureSqliteCol("users", "invitation_status", "invitation_status TEXT NOT NULL DEFAULT 'ACTIVATED'");
+    await ensureSqliteCol("users", "activated_at", "activated_at TEXT");
+    await ensureSqliteCol("backup_records", "db_dialect", "db_dialect TEXT NOT NULL DEFAULT 'sqlite'");
+    await ensureSqliteCol("backup_records", "schema_version", "schema_version INTEGER NOT NULL DEFAULT 3");
+    await ensureSqliteCol("backup_records", "app_version", "app_version TEXT NOT NULL DEFAULT '2.0.0'");
+    await ensureSqliteCol("backup_records", "validation_status", "validation_status TEXT NOT NULL DEFAULT 'VALIDATED'");
+    await ensureSqliteCol("backup_records", "last_validated_at", "last_validated_at TEXT");
+    await ensureSqliteCol("backup_records", "validation_summary_json", "validation_summary_json TEXT NOT NULL DEFAULT '{}'");
+    await ensureSqliteCol("backup_records", "is_automatic", "is_automatic INTEGER NOT NULL DEFAULT 0");
+  }
+  for (const mig of SCHEMA_MIGRATIONS_LIST) {
+    const exists = await db.queryOne(
+      `SELECT version FROM schema_migrations WHERE version = $1`,
+      [mig.version]
+    );
+    if (!exists) {
+      await db.execute(
+        `INSERT INTO schema_migrations (version, name) VALUES ($1, $2)`,
+        [mig.version, mig.name]
+      );
     }
   }
 }
 
 // server/db/seed.ts
-import fs4 from "node:fs";
-import path4 from "node:path";
+import fs5 from "node:fs";
+import path5 from "node:path";
 
 // server/utils/csv.ts
 function parseCsvRecords(content) {
@@ -1402,6 +1536,15 @@ import nodemailer from "nodemailer";
 var DEFAULT_SENDER_NAME = "Oromia Health Bureau \u2013 OHB-PCMS";
 var EMAIL_NOTIFICATION_EVENTS = [
   {
+    eventKey: "USER_INVITATION",
+    eventName: "User Account Invitation & Activation",
+    description: "Sent when an authorized administrator invites a new user to activate their OHB-PCMS account and create their own password.",
+    recipientScope: "TARGET_USER",
+    defaultEnabled: true,
+    subjectTemplate: "Welcome to OHB-PCMS \u2013 Complete Your Account Setup",
+    bodyTemplate: "Dear {{user_name}},\n\nYou have been invited to join the Oromia Health Bureau Polio Campaign Management System (OHB-PCMS).\n\nAssigned Role: {{role_name}}\nUsername: {{username}}\nGeographical Assignment: {{geo_scope}}\nInvitation Expires: {{expires_at}} ({{expiration_hours}} hours)\n\nActivate your account and set your personal password using the single-use link below:\n{{activation_link}}\n\nFor security, no password was generated or sent in this message. If you did not expect this invitation, please contact your OHB administrator."
+  },
+  {
     eventKey: "NEW_USER_CREATED",
     eventName: "New User Account Creation",
     description: "Sent to newly provisioned OHB-PCMS officers with account confirmation and sign-in details.",
@@ -1793,6 +1936,13 @@ function renderOhbEmailHtml(params) {
     params.campaignYear ? `Campaign Year: ${escapeHtml(params.campaignYear)}` : "",
     params.campaignRound ? `Round: ${escapeHtml(params.campaignRound)}` : ""
   ].filter(Boolean).join(" &middot; ");
+  const safeActionUrl = params.actionButtonUrl ? sanitizeSafeLink(params.actionButtonUrl) : "";
+  const safeActionLabel = escapeHtml(params.actionButtonLabel || "Complete Account Setup");
+  const safeLogoUrl = params.logoUrl ? sanitizeSafeLink(params.logoUrl) : "";
+  const logoBadgeHtml = safeLogoUrl ? `<img src="${escapeHtml(safeLogoUrl)}" alt="Oromia Health Bureau Logo" width="40" height="40" style="display:block;width:40px;height:40px;object-fit:contain;border-radius:6px;border:1px solid #e2e8f0;background:#ffffff;" />` : `<div style="width:38px;height:38px;border-radius:6px;background-color:#485EA9;color:#FFFFFF;font-family:Arial,Helvetica,sans-serif;font-weight:bold;font-size:13px;line-height:38px;text-align:center;border:2px solid #3A99CF;">OHB</div>`;
+  const ctaHtml = safeActionUrl ? `<div style="margin:20px 0 8px 0;">
+         <a href="${escapeHtml(safeActionUrl)}" style="display:inline-block;padding:12px 22px;background-color:#485EA9;color:#FFFFFF;font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:bold;text-decoration:none;border-radius:6px;">${safeActionLabel}</a>
+       </div>` : "";
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1820,7 +1970,7 @@ function renderOhbEmailHtml(params) {
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
                 <tr>
                   <td width="44" valign="middle">
-                    <div style="width:38px;height:38px;border-radius:6px;background-color:#485EA9;color:#FFFFFF;font-family:Arial,Helvetica,sans-serif;font-weight:bold;font-size:13px;line-height:38px;text-align:center;border:2px solid #3A99CF;">OHB</div>
+                    ${logoBadgeHtml}
                   </td>
                   <td valign="middle" style="padding-left:12px;">
                     <div style="font-family:Arial,Helvetica,sans-serif;font-weight:bold;font-size:15px;color:#485EA9;">${safeSender}</div>
@@ -1835,6 +1985,7 @@ function renderOhbEmailHtml(params) {
             <td style="padding:24px;">
               <h1 style="margin:0 0 16px 0;font-family:Arial,Helvetica,sans-serif;font-size:17px;font-weight:bold;color:#485EA9;">${safeSubject}</h1>
               ${paragraphs}
+              ${ctaHtml}
             </td>
           </tr>
           <tr>
@@ -1935,7 +2086,10 @@ async function deliverSingleEmail(db, runtime, params) {
     subject: cleanSubject,
     bodyText: params.bodyText,
     campaignYear: params.campaignYear,
-    campaignRound: params.campaignRound
+    campaignRound: params.campaignRound,
+    actionButtonUrl: params.actionButtonUrl,
+    actionButtonLabel: params.actionButtonLabel,
+    logoUrl: params.logoUrl
   });
   const maxAttempts = 3;
   let lastError = null;
@@ -2162,6 +2316,72 @@ async function sendEmailNotification(db, options) {
     else sentCount++;
   }
   return { skipped: false, sentCount, failedCount };
+}
+async function sendUserInvitationEmail(db, params) {
+  const runtime = await resolveSmtpRuntime(db);
+  if (!runtime || !runtime.isEnabled || !runtime.host || !isValidEmail(runtime.senderEmail)) {
+    return {
+      ok: false,
+      deliveryStatus: "FAILED",
+      errorMessage: "SMTP email delivery is not configured or enabled. Enable SMTP in Email Settings and click Resend Invitation.",
+      logId: null
+    };
+  }
+  const template = await db.queryOne(`SELECT subject_template, body_template, sender_name FROM email_templates WHERE event_key = 'USER_INVITATION'`);
+  const defaultTpl = EMAIL_NOTIFICATION_EVENTS.find((e) => e.eventKey === "USER_INVITATION");
+  const subjectTpl = template?.subject_template || defaultTpl.subjectTemplate;
+  const bodyTpl = template?.body_template || defaultTpl.bodyTemplate;
+  const activeCamp = await db.queryOne(
+    `SELECT campaign_year, round_label, round_number FROM campaigns WHERE status = 'ACTIVE' ORDER BY campaign_year DESC, round_number ASC LIMIT 1`
+  );
+  const vars = {
+    system_name: "OHB-PCMS",
+    user_name: params.recipientName,
+    username: params.username,
+    role_name: params.roleName,
+    geo_scope: params.geoScope,
+    activation_link: params.activationLink,
+    expires_at: params.expiresAt,
+    expiration_hours: String(params.expirationHours),
+    campaign_year: activeCamp ? String(activeCamp.campaign_year) : "",
+    campaign_round: activeCamp ? activeCamp.round_label || `Round ${activeCamp.round_number}` : "",
+    submission_date: (/* @__PURE__ */ new Date()).toISOString().slice(0, 16).replace("T", " ") + " UTC"
+  };
+  const subject = interpolateTemplate(subjectTpl, vars);
+  const bodyText = interpolateTemplate(bodyTpl, vars);
+  let logoUrl;
+  if (params.baseAppUrl) {
+    const logoAsset = await db.queryOne(
+      `SELECT id FROM branding_assets WHERE asset_slot IN ('primary_logo','login_logo') AND is_active = 1 LIMIT 1`
+    );
+    if (logoAsset) {
+      logoUrl = `${params.baseAppUrl.replace(/\/$/, "")}/api/v1/branding/assets/primary_logo`;
+    }
+  }
+  const effectiveRuntime = {
+    ...runtime,
+    senderName: sanitizeHeaderText(template?.sender_name || runtime.senderName)
+  };
+  const res = await deliverSingleEmail(db, effectiveRuntime, {
+    recipientEmail: params.recipientEmail,
+    recipientName: params.recipientName,
+    subject,
+    bodyText,
+    notificationType: "USER_INVITATION",
+    triggeredByUserId: params.triggeredByUserId,
+    campaignYear: vars.campaign_year,
+    campaignRound: vars.campaign_round,
+    actionButtonUrl: params.activationLink,
+    actionButtonLabel: "Activate OHB-PCMS Account & Set Password",
+    logoUrl,
+    secretsToRedact: params.secretsToRedact
+  });
+  return {
+    ok: res.status !== "FAILED",
+    deliveryStatus: res.status,
+    errorMessage: res.errorMessage,
+    logId: res.logId
+  };
 }
 
 // server/services/brandingService.ts
@@ -2691,6 +2911,355 @@ function sha256Buffer(buf) {
   return crypto2.createHash("sha256").update(buf).digest("hex");
 }
 
+// server/services/adminStructureService.ts
+import crypto3 from "node:crypto";
+import fs4 from "node:fs";
+import path4 from "node:path";
+var NEW_OROMIA_CSV_FILENAME = "Oromia_Aligned_All_In_One_2026_d7909365.csv";
+function splitCsvLine(line) {
+  const parts = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === "," && !inQuotes) {
+      parts.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  parts.push(cur.trim());
+  return parts;
+}
+function resolveBundledNewStructureCsvPath() {
+  return path4.resolve(process.cwd(), "public", "assets", "aistudio", NEW_OROMIA_CSV_FILENAME);
+}
+function parseAndValidateAdminStructureCsv(rawText, fileName = NEW_OROMIA_CSV_FILENAME) {
+  const cleanText = rawText.replace(/^\uFEFF/, "");
+  const checksumSha256 = crypto3.createHash("sha256").update(cleanText, "utf8").digest("hex");
+  const lines = cleanText.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length < 2) {
+    return {
+      ok: false,
+      fileName,
+      checksumSha256,
+      totalRows: 0,
+      validRows: 0,
+      duplicateRows: 0,
+      errorRows: 1,
+      uniqueZonesCount: 0,
+      uniqueAdministrationsCount: 0,
+      uniqueAdminFullNamesCount: 0,
+      uniqueWoredasCount: 0,
+      duplicateWoredaNamesAcrossGroupings: [],
+      errors: [{ rowNumber: 1, reason: "CSV file must include a header row and at least one administrative unit row." }],
+      rows: []
+    };
+  }
+  const header = splitCsvLine(lines[0]).map((h) => h.replace(/^\uFEFF/, "").trim());
+  const expectedHeaders = ["Zone / Town / City", "Administration", "Administration (Full Name)", "Woreda"];
+  const headerIdx = {
+    zoneTownCity: header.findIndex((h) => h.toLowerCase() === expectedHeaders[0].toLowerCase()),
+    administration: header.findIndex((h) => h.toLowerCase() === expectedHeaders[1].toLowerCase()),
+    administrationFullName: header.findIndex((h) => h.toLowerCase() === expectedHeaders[2].toLowerCase()),
+    woredaName: header.findIndex((h) => h.toLowerCase() === expectedHeaders[3].toLowerCase())
+  };
+  if (header.length !== 4 || headerIdx.zoneTownCity < 0 || headerIdx.administration < 0 || headerIdx.administrationFullName < 0 || headerIdx.woredaName < 0) {
+    return {
+      ok: false,
+      fileName,
+      checksumSha256,
+      totalRows: lines.length - 1,
+      validRows: 0,
+      duplicateRows: 0,
+      errorRows: 1,
+      uniqueZonesCount: 0,
+      uniqueAdministrationsCount: 0,
+      uniqueAdminFullNamesCount: 0,
+      uniqueWoredasCount: 0,
+      duplicateWoredaNamesAcrossGroupings: [],
+      errors: [
+        {
+          rowNumber: 1,
+          reason: `Invalid CSV header. Expected exact 4 columns: "${expectedHeaders.join('", "')}". Got: "${header.join('", "')}"`
+        }
+      ],
+      rows: []
+    };
+  }
+  const rows = [];
+  const errors = [];
+  const seenTuple = /* @__PURE__ */ new Set();
+  let duplicateRows = 0;
+  for (let i = 1; i < lines.length; i++) {
+    const rowNumber = i + 1;
+    const cols = splitCsvLine(lines[i]);
+    if (cols.length !== 4) {
+      errors.push({ rowNumber, reason: `Expected 4 columns, found ${cols.length}.`, raw: lines[i] });
+      continue;
+    }
+    const zoneTownCity = cols[headerIdx.zoneTownCity];
+    const administration = cols[headerIdx.administration];
+    const administrationFullName = cols[headerIdx.administrationFullName];
+    const woredaName = cols[headerIdx.woredaName];
+    if (!zoneTownCity || !administration || !administrationFullName || !woredaName) {
+      errors.push({ rowNumber, reason: "One or more required columns are blank.", raw: lines[i] });
+      continue;
+    }
+    const tupleKey = `${zoneTownCity}|||${administration}|||${woredaName}`;
+    if (seenTuple.has(tupleKey)) {
+      duplicateRows++;
+      errors.push({
+        rowNumber,
+        reason: `Exact duplicate record for (${zoneTownCity} / ${administration} / ${woredaName}).`
+      });
+      continue;
+    }
+    seenTuple.add(tupleKey);
+    rows.push({
+      rowNumber,
+      zoneTownCity,
+      administration,
+      administrationFullName,
+      woredaName
+    });
+  }
+  const zoneSet = new Set(rows.map((r) => r.zoneTownCity));
+  const adminSet = new Set(rows.map((r) => r.administration));
+  const adminFullSet = new Set(rows.map((r) => r.administrationFullName));
+  const woredaMap = /* @__PURE__ */ new Map();
+  for (const r of rows) {
+    const arr = woredaMap.get(r.woredaName) ?? [];
+    arr.push({
+      rowNumber: r.rowNumber,
+      zoneTownCity: r.zoneTownCity,
+      administration: r.administration,
+      administrationFullName: r.administrationFullName
+    });
+    woredaMap.set(r.woredaName, arr);
+  }
+  const duplicateWoredaNamesAcrossGroupings = Array.from(woredaMap.entries()).filter(([, list]) => list.length > 1).map(([woredaName, occurrences]) => ({ woredaName, occurrences }));
+  return {
+    ok: errors.length === 0 && rows.length > 0,
+    fileName,
+    checksumSha256,
+    totalRows: lines.length - 1,
+    validRows: rows.length,
+    duplicateRows,
+    errorRows: errors.length,
+    uniqueZonesCount: zoneSet.size,
+    uniqueAdministrationsCount: adminSet.size,
+    uniqueAdminFullNamesCount: adminFullSet.size,
+    uniqueWoredasCount: woredaMap.size,
+    duplicateWoredaNamesAcrossGroupings,
+    errors,
+    rows
+  };
+}
+async function ensureAdministrativeStructuresSeeded(db) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  let oldStruct = await db.queryOne(
+    `SELECT id FROM administrative_structures WHERE code = 'OLD_OROMIA'`
+  );
+  if (!oldStruct) {
+    const id = await db.insertReturningId(
+      `INSERT INTO administrative_structures (code, name, description, is_system_preserved, is_active, created_at, updated_at)
+       VALUES ('OLD_OROMIA', 'Old Oromia Administrative Structure', 'Preserved historical Oromia Zones, Town/City Administrations, and Woredas linked to existing campaign records.', 1, 1, $1, $1)`,
+      [now]
+    );
+    oldStruct = { id };
+  }
+  const oldUnitCount = await db.queryOne(
+    `SELECT COUNT(*) AS cnt FROM administrative_structure_units WHERE structure_id = $1`,
+    [oldStruct.id]
+  );
+  if (Number(oldUnitCount?.cnt || 0) === 0) {
+    const oldRows = await db.query(
+      `SELECT z.id AS zone_id, z.name AS zone_name, w.id AS woreda_id, w.name AS woreda_name, w.display_order
+       FROM woredas w
+       JOIN zones z ON z.id = w.zone_id
+       WHERE w.is_active = 1 AND z.is_active = 1
+       ORDER BY z.name, COALESCE(w.display_order, 9999), w.name`
+    );
+    if (oldRows.length > 0) {
+      await db.transaction(async (tx) => {
+        let order = 1;
+        for (const row of oldRows) {
+          await tx.execute(
+            `INSERT INTO administrative_structure_units (
+              structure_id, zone_town_city, administration, administration_full_name, woreda_name,
+              old_zone_id, old_woreda_id, display_order, is_active, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $9)`,
+            [
+              oldStruct.id,
+              row.zone_name,
+              row.zone_name,
+              row.zone_name,
+              row.woreda_name,
+              row.zone_id,
+              row.woreda_id,
+              row.display_order ?? order,
+              now
+            ]
+          );
+          order++;
+        }
+      });
+    }
+  }
+  let newStruct = await db.queryOne(
+    `SELECT id FROM administrative_structures WHERE code = 'NEW_OROMIA'`
+  );
+  if (!newStruct) {
+    const id = await db.insertReturningId(
+      `INSERT INTO administrative_structures (code, name, description, is_system_preserved, is_active, created_at, updated_at)
+       VALUES ('NEW_OROMIA', 'New Oromia Administrative Structure', 'Aligned 2026 Oromia administrative hierarchy (Zone / Town / City, Administration, Administration Full Name, and 276 Woreda records).', 0, 1, $1, $1)`,
+      [now]
+    );
+    newStruct = { id };
+  }
+  const newUnitCount = await db.queryOne(
+    `SELECT COUNT(*) AS cnt FROM administrative_structure_units WHERE structure_id = $1`,
+    [newStruct.id]
+  );
+  if (Number(newUnitCount?.cnt || 0) === 0) {
+    const csvPath = resolveBundledNewStructureCsvPath();
+    if (fs4.existsSync(csvPath)) {
+      const rawCsv = fs4.readFileSync(csvPath, "utf8");
+      await importNewStructureFromCsv(db, rawCsv, NEW_OROMIA_CSV_FILENAME, null);
+    }
+  }
+}
+async function importNewStructureFromCsv(db, rawCsv, fileName, actorUserId) {
+  const report = parseAndValidateAdminStructureCsv(rawCsv, fileName);
+  const { rows, ...summary } = report;
+  let newStruct = await db.queryOne(
+    `SELECT id FROM administrative_structures WHERE code = 'NEW_OROMIA'`
+  );
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  if (!newStruct) {
+    const id = await db.insertReturningId(
+      `INSERT INTO administrative_structures (code, name, description, is_system_preserved, is_active, created_at, updated_at)
+       VALUES ('NEW_OROMIA', 'New Oromia Administrative Structure', 'Aligned 2026 Oromia administrative hierarchy (Zone / Town / City, Administration, Administration Full Name, and 276 Woreda records).', 0, 1, $1, $1)`,
+      [now]
+    );
+    newStruct = { id };
+  }
+  if (!report.ok) {
+    const failId = await db.insertReturningId(
+      `INSERT INTO administrative_import_history (
+        structure_id, file_name, file_checksum_sha256, total_rows, valid_rows,
+        duplicate_rows, error_rows, imported_rows, status, validation_summary_json, imported_by, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'FAILED', $8, $9, $10)`,
+      [
+        newStruct.id,
+        fileName,
+        report.checksumSha256,
+        report.totalRows,
+        report.validRows,
+        report.duplicateRows,
+        report.errorRows,
+        JSON.stringify(summary),
+        actorUserId,
+        now
+      ]
+    );
+    return {
+      validation: summary,
+      importedCount: 0,
+      preservedMappingsCount: 0,
+      importHistoryId: failId
+    };
+  }
+  const existingMappings = await db.query(
+    `SELECT u.zone_town_city, u.administration, u.woreda_name,
+            m.old_woreda_id, m.mapping_status, m.notes, m.mapped_by
+     FROM administrative_unit_mappings m
+     JOIN administrative_structure_units u ON u.id = m.new_unit_id
+     WHERE u.structure_id = $1`,
+    [newStruct.id]
+  );
+  const savedMappingByKey = /* @__PURE__ */ new Map();
+  for (const em of existingMappings) {
+    savedMappingByKey.set(`${em.zone_town_city}|||${em.administration}|||${em.woreda_name}`, em);
+  }
+  let preservedMappingsCount = 0;
+  let importHistoryId = 0;
+  await db.transaction(async (tx) => {
+    await tx.execute(`DELETE FROM administrative_structure_units WHERE structure_id = $1`, [newStruct.id]);
+    let order = 1;
+    for (const r of rows) {
+      const unitId = await tx.insertReturningId(
+        `INSERT INTO administrative_structure_units (
+          structure_id, zone_town_city, administration, administration_full_name, woreda_name,
+          display_order, is_active, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $7)`,
+        [
+          newStruct.id,
+          r.zoneTownCity,
+          r.administration,
+          r.administrationFullName,
+          r.woredaName,
+          order++,
+          now
+        ]
+      );
+      const prevMap = savedMappingByKey.get(`${r.zoneTownCity}|||${r.administration}|||${r.woredaName}`);
+      if (prevMap) {
+        await tx.execute(
+          `INSERT INTO administrative_unit_mappings (new_unit_id, old_woreda_id, mapping_status, notes, mapped_by, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $6)`,
+          [unitId, prevMap.old_woreda_id, prevMap.mapping_status, prevMap.notes, prevMap.mapped_by, now]
+        );
+        if (prevMap.mapping_status === "CONFIRMED") preservedMappingsCount++;
+      } else {
+        await tx.execute(
+          `INSERT INTO administrative_unit_mappings (new_unit_id, old_woreda_id, mapping_status, created_at, updated_at)
+           VALUES ($1, NULL, 'UNMAPPED', $2, $2)`,
+          [unitId, now]
+        );
+      }
+    }
+    await tx.execute(
+      `UPDATE administrative_structures SET updated_at = $1 WHERE id = $2`,
+      [now, newStruct.id]
+    );
+    importHistoryId = await tx.insertReturningId(
+      `INSERT INTO administrative_import_history (
+        structure_id, file_name, file_checksum_sha256, total_rows, valid_rows,
+        duplicate_rows, error_rows, imported_rows, status, validation_summary_json, imported_by, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'COMPLETED', $9, $10, $11)`,
+      [
+        newStruct.id,
+        fileName,
+        report.checksumSha256,
+        report.totalRows,
+        report.validRows,
+        report.duplicateRows,
+        report.errorRows,
+        rows.length,
+        JSON.stringify({ ...summary, preservedMappingsCount }),
+        actorUserId,
+        now
+      ]
+    );
+  });
+  return {
+    validation: summary,
+    importedCount: rows.length,
+    preservedMappingsCount,
+    importHistoryId
+  };
+}
+
 // server/db/seed.ts
 var ROLES_SEED = [
   { code: "SUPER_ADMIN", name: "Super Administrator", description: "Global system governance, security, roles, settings, and full administrative authority.", isReadOnly: 0 },
@@ -3054,19 +3623,20 @@ async function seedDatabase(db) {
   const regionCount = await db.queryOne("SELECT COUNT(*) AS cnt FROM regions");
   if (Number(regionCount?.cnt ?? 0) > 0) {
     await syncExistingCampaignYearsAndRounds(db);
+    await ensureAdministrativeStructuresSeeded(db);
     return;
   }
-  const csvPath = path4.resolve(
+  const csvPath = path5.resolve(
     process.cwd(),
     "public",
     "assets",
     "aistudio",
     "Oromia_Polio_Campaign_All_Sheets_Combined_c6b1b254.csv"
   );
-  if (!fs4.existsSync(csvPath)) {
+  if (!fs5.existsSync(csvPath)) {
     throw new Error(`Missing baseline CSV dataset at ${csvPath}`);
   }
-  const rawCsv = fs4.readFileSync(csvPath, "utf-8");
+  const rawCsv = fs5.readFileSync(csvPath, "utf-8");
   const fileChecksum = sha256Hex(rawCsv);
   const records = parseCsvRecords(rawCsv);
   await db.transaction(async (tx) => {
@@ -3234,10 +3804,11 @@ async function seedDatabase(db) {
     );
   });
   await syncExistingCampaignYearsAndRounds(db);
+  await ensureAdministrativeStructuresSeeded(db);
 }
 
 // server/routes/auth.ts
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 import express from "express";
 
 // server/middleware/auth.ts
@@ -3585,7 +4156,7 @@ function createAuthRouter(db) {
        WHERE uga.user_id = $1`,
       [user.id]
     );
-    const jti = crypto3.randomUUID();
+    const jti = crypto4.randomUUID();
     const accessToken = signAccessToken(user.id, user.username, user.role_code, jti);
     const refreshToken = signRefreshToken(user.id, jti);
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1e3).toISOString();
@@ -3878,7 +4449,7 @@ function createAuthRouter(db) {
       [cleanId]
     );
     if (user && user.is_active) {
-      const rawToken = crypto3.randomBytes(24).toString("base64url");
+      const rawToken = crypto4.randomBytes(24).toString("base64url");
       const expiresAt = new Date(Date.now() + 60 * 60 * 1e3).toISOString();
       await db.execute(
         `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
@@ -3936,6 +4507,199 @@ function createAuthRouter(db) {
       req
     });
     res.json({ ok: true });
+  });
+  router.get("/activate-account/preview", async (req, res) => {
+    const rawToken = String(req.query.token || "").trim();
+    if (!rawToken || rawToken.length < 16) {
+      res.status(400).json({ valid: false, status: "INVALID", detail: "Activation token is missing or invalid." });
+      return;
+    }
+    const tokenHash = sha256Hex(rawToken);
+    const inv = await db.queryOne(
+      `SELECT ui.id, ui.user_id, ui.email, ui.username AS invite_username, ui.role_code,
+              ui.status, ui.expires_at, ui.activated_at, ui.revoked_at,
+              u.full_name, u.username AS current_username, u.is_active, u.invitation_status,
+              r.name AS role_name
+       FROM user_invitations ui
+       JOIN users u ON u.id = ui.user_id
+       JOIN roles r ON r.id = u.role_id
+       WHERE ui.token_hash = $1`,
+      [tokenHash]
+    );
+    if (!inv) {
+      res.status(404).json({ valid: false, status: "INVALID", detail: "Activation link is invalid or unrecognized." });
+      return;
+    }
+    if (inv.status === "ACTIVATED" || inv.activated_at || inv.is_active && inv.invitation_status === "ACTIVATED") {
+      res.status(400).json({
+        valid: false,
+        status: "ACTIVATED",
+        detail: "This account has already been activated. Please proceed to Sign In."
+      });
+      return;
+    }
+    if (inv.status === "REVOKED" || inv.revoked_at) {
+      res.status(400).json({
+        valid: false,
+        status: "REVOKED",
+        detail: "This invitation link has been revoked by an administrator. Request a new invitation if you still need access."
+      });
+      return;
+    }
+    if (inv.status === "EXPIRED" || new Date(inv.expires_at).getTime() <= Date.now()) {
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      await db.transaction(async (tx) => {
+        await tx.execute(`UPDATE user_invitations SET status = 'EXPIRED', updated_at = $1 WHERE id = $2`, [now, inv.id]);
+        await tx.execute(
+          `UPDATE users SET invitation_status = 'EXPIRED', updated_at = $1 WHERE id = $2 AND invitation_status <> 'ACTIVATED'`,
+          [now, inv.user_id]
+        );
+      });
+      res.status(400).json({
+        valid: false,
+        status: "EXPIRED",
+        detail: "This invitation link has expired. Please ask an administrator to resend a new invitation."
+      });
+      return;
+    }
+    const assignments = await db.query(
+      `SELECT uga.scope_level, rg.name AS region_name, zn.name AS zone_name, wr.name AS woreda_name, st.name AS settlement_name
+       FROM user_geographical_assignments uga
+       LEFT JOIN regions rg ON rg.id = uga.region_id
+       LEFT JOIN zones zn ON zn.id = uga.zone_id
+       LEFT JOIN woredas wr ON wr.id = uga.woreda_id
+       LEFT JOIN settlements st ON st.id = uga.settlement_id
+       WHERE uga.user_id = $1`,
+      [inv.user_id]
+    );
+    res.json({
+      valid: true,
+      account: {
+        fullName: inv.full_name,
+        email: inv.email,
+        username: inv.current_username,
+        roleCode: inv.role_code,
+        roleName: inv.role_name,
+        expiresAt: inv.expires_at,
+        assignments
+      }
+    });
+  });
+  router.post("/activate-account", async (req, res) => {
+    const { token, username, password, confirmPassword } = req.body ?? {};
+    const rawToken = String(token || "").trim();
+    const cleanPassword = String(password || "");
+    const cleanConfirm = String(confirmPassword || "");
+    if (!rawToken || rawToken.length < 16) {
+      res.status(400).json({ detail: "Activation token is missing or invalid." });
+      return;
+    }
+    if (cleanPassword !== cleanConfirm) {
+      res.status(400).json({ detail: "Password and confirm password do not match." });
+      return;
+    }
+    const pwErrors = [];
+    if (cleanPassword.length < 10) pwErrors.push("at least 10 characters");
+    if (!/[A-Z]/.test(cleanPassword)) pwErrors.push("an uppercase letter");
+    if (!/[a-z]/.test(cleanPassword)) pwErrors.push("a lowercase letter");
+    if (!/[0-9]/.test(cleanPassword)) pwErrors.push("a number");
+    if (!/[^A-Za-z0-9]/.test(cleanPassword)) pwErrors.push("a special character");
+    if (pwErrors.length > 0) {
+      res.status(400).json({
+        detail: `Password does not meet security policy. Required: ${pwErrors.join(", ")}.`
+      });
+      return;
+    }
+    const tokenHash = sha256Hex(rawToken);
+    const inv = await db.queryOne(
+      `SELECT ui.id, ui.user_id, ui.email, ui.username, ui.role_code, ui.status, ui.expires_at,
+              ui.activated_at, ui.revoked_at, u.username AS current_username, u.is_active, u.invitation_status
+       FROM user_invitations ui
+       JOIN users u ON u.id = ui.user_id
+       WHERE ui.token_hash = $1`,
+      [tokenHash]
+    );
+    if (!inv) {
+      res.status(404).json({ detail: "Invalid activation token." });
+      return;
+    }
+    if (inv.status === "ACTIVATED" || inv.activated_at || inv.is_active && inv.invitation_status === "ACTIVATED") {
+      res.status(400).json({ detail: "This account has already been activated. Each activation link can only be used once." });
+      return;
+    }
+    if (inv.status === "REVOKED" || inv.revoked_at) {
+      res.status(400).json({ detail: "This invitation link has been revoked by an administrator." });
+      return;
+    }
+    if (inv.status === "EXPIRED" || new Date(inv.expires_at).getTime() <= Date.now()) {
+      const nowExp = (/* @__PURE__ */ new Date()).toISOString();
+      await db.transaction(async (tx) => {
+        await tx.execute(`UPDATE user_invitations SET status = 'EXPIRED', updated_at = $1 WHERE id = $2`, [nowExp, inv.id]);
+        await tx.execute(
+          `UPDATE users SET invitation_status = 'EXPIRED', updated_at = $1 WHERE id = $2 AND invitation_status <> 'ACTIVATED'`,
+          [nowExp, inv.user_id]
+        );
+      });
+      res.status(400).json({ detail: "This invitation link has expired. Ask an administrator to resend your invitation." });
+      return;
+    }
+    const desiredUsername = String(username || inv.current_username || "").trim();
+    if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(desiredUsername)) {
+      res.status(400).json({ detail: "Username must be 3-40 characters using letters, numbers, dots, underscores, or hyphens." });
+      return;
+    }
+    const conflictingUser = await db.queryOne(
+      `SELECT id FROM users WHERE LOWER(username) = LOWER($1) AND id <> $2`,
+      [desiredUsername, inv.user_id]
+    );
+    if (conflictingUser) {
+      res.status(409).json({ detail: `Username "${desiredUsername}" is already in use. Choose another username.` });
+      return;
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const passwordHash = hashPassword(cleanPassword);
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE users
+         SET username = $1, password_hash = $2, is_active = 1, must_change_password = 0,
+             invitation_status = 'ACTIVATED', activated_at = $3, updated_at = $3
+         WHERE id = $4`,
+        [desiredUsername, passwordHash, now, inv.user_id]
+      );
+      await tx.execute(
+        `UPDATE user_invitations
+         SET status = 'ACTIVATED', username = $1, activated_at = $2, updated_at = $2
+         WHERE id = $3`,
+        [desiredUsername, now, inv.id]
+      );
+      await tx.execute(
+        `UPDATE user_invitations
+         SET status = 'REVOKED', revoked_at = $1, updated_at = $1
+         WHERE user_id = $2 AND id <> $3 AND status IN ('PENDING','SENT','FAILED')`,
+        [now, inv.user_id, inv.id]
+      );
+    });
+    await recordAuditLog(db, {
+      actorUserId: inv.user_id,
+      actorUsername: desiredUsername,
+      action: "USER_ACCOUNT_ACTIVATED",
+      entityType: "users",
+      entityId: inv.user_id,
+      afterState: {
+        invitationId: inv.id,
+        username: desiredUsername,
+        email: inv.email,
+        roleCode: inv.role_code,
+        activatedAt: now
+      },
+      req
+    });
+    res.json({
+      ok: true,
+      username: desiredUsername,
+      email: inv.email,
+      message: "Your OHB-PCMS account has been activated. You can now sign in with your password."
+    });
   });
   return router;
 }
@@ -4828,8 +5592,8 @@ function createGeographyRouter(db) {
 }
 
 // server/routes/imports.ts
-import fs5 from "node:fs";
-import path5 from "node:path";
+import fs6 from "node:fs";
+import path6 from "node:path";
 import express5 from "express";
 import ExcelJS2 from "exceljs";
 import multer from "multer";
@@ -6307,9 +7071,9 @@ function createReportsRouter(db) {
 
 // server/routes/imports.ts
 var maxUploadMb = Math.max(1, Number(process.env.MAX_UPLOAD_SIZE_MB || 25));
-var uploadDir = path5.resolve(process.cwd(), process.env.UPLOAD_DIR || "./uploads");
-if (!fs5.existsSync(uploadDir)) {
-  fs5.mkdirSync(uploadDir, { recursive: true });
+var uploadDir = path6.resolve(process.cwd(), process.env.UPLOAD_DIR || "./uploads");
+if (!fs6.existsSync(uploadDir)) {
+  fs6.mkdirSync(uploadDir, { recursive: true });
 }
 var upload = multer({
   storage: multer.memoryStorage(),
@@ -6932,7 +7696,7 @@ function createImportsRouter(db) {
 import express6 from "express";
 
 // server/routes/commandCenter.ts
-function buildGeoFilterClause(user, startIdx, regionId, zoneId, woredaId) {
+function buildGeoFilterClause(user, startIdx, regionId, zoneId, woredaId, allowedOldWoredaIds = null) {
   const scope = buildWoredaScopeFilter(user, startIdx, "w.id", "z.id", "z.region_id");
   const clauses = [scope.sql];
   const params = [...scope.params];
@@ -6949,7 +7713,114 @@ function buildGeoFilterClause(user, startIdx, regionId, zoneId, woredaId) {
     clauses.push(`w.id = $${idx++}`);
     params.push(woredaId);
   }
+  if (allowedOldWoredaIds !== null) {
+    if (allowedOldWoredaIds.length === 0) {
+      clauses.push("1 = 0");
+    } else {
+      const ph = allowedOldWoredaIds.map(() => `$${idx++}`).join(", ");
+      clauses.push(`w.id IN (${ph})`);
+      params.push(...allowedOldWoredaIds);
+    }
+  }
   return { sql: clauses.join(" AND "), params, nextIndex: idx };
+}
+async function resolveStructureSelection(db, user, rawStructure, zoneTownCity, administration, newUnitId) {
+  const up = String(rawStructure || "OLD").trim().toUpperCase();
+  const isNew = up === "NEW" || up === "NEW_OROMIA";
+  if (!isNew) {
+    const oldCounts = await db.queryOne(
+      `SELECT COUNT(*) AS total_units, COUNT(DISTINCT zone_id) AS zones_count FROM woredas WHERE is_active = 1`
+    );
+    return {
+      isNew: false,
+      allowedOldWoredaIds: null,
+      units: [],
+      structureMeta: {
+        code: "OLD",
+        structureCode: "OLD_OROMIA",
+        name: "Old Oromia Administrative Structure",
+        totalUnits: Number(oldCounts?.total_units || 0),
+        zonesCount: Number(oldCounts?.zones_count || 0),
+        administrationsCount: Number(oldCounts?.zones_count || 0),
+        mappedUnitsCount: Number(oldCounts?.total_units || 0),
+        unmappedUnitsCount: 0
+      }
+    };
+  }
+  const newStruct = await db.queryOne(
+    `SELECT id FROM administrative_structures WHERE code = 'NEW_OROMIA'`
+  );
+  if (!newStruct) {
+    return {
+      isNew: true,
+      allowedOldWoredaIds: [],
+      units: [],
+      structureMeta: {
+        code: "NEW",
+        structureCode: "NEW_OROMIA",
+        name: "New Oromia Administrative Structure",
+        totalUnits: 0,
+        zonesCount: 0,
+        administrationsCount: 0,
+        mappedUnitsCount: 0,
+        unmappedUnitsCount: 0
+      }
+    };
+  }
+  const params = [newStruct.id];
+  let idx = 2;
+  let where = `asu.structure_id = $1 AND asu.is_active = 1`;
+  if (zoneTownCity) {
+    where += ` AND asu.zone_town_city = $${idx++}`;
+    params.push(zoneTownCity);
+  }
+  if (administration) {
+    where += ` AND asu.administration = $${idx++}`;
+    params.push(administration);
+  }
+  if (newUnitId) {
+    where += ` AND asu.id = $${idx++}`;
+    params.push(newUnitId);
+  }
+  let scopeSql = "1 = 1";
+  let scopeParams = [];
+  if (!isNationalOrSuper(user)) {
+    const scope = buildWoredaScopeFilter(user, idx, "m.old_woreda_id", "ow.zone_id", "oz.region_id");
+    scopeSql = `(m.mapping_status = 'CONFIRMED' AND ${scope.sql})`;
+    scopeParams = scope.params;
+  }
+  const units = await db.query(
+    `SELECT asu.id, asu.zone_town_city, asu.administration, asu.administration_full_name, asu.woreda_name,
+            COALESCE(m.mapping_status, 'UNMAPPED') AS mapping_status, m.old_woreda_id
+     FROM administrative_structure_units asu
+     LEFT JOIN administrative_unit_mappings m ON m.new_unit_id = asu.id
+     LEFT JOIN woredas ow ON ow.id = m.old_woreda_id
+     LEFT JOIN zones oz ON oz.id = ow.zone_id
+     WHERE ${where} AND ${scopeSql}
+     ORDER BY COALESCE(asu.display_order, 9999), asu.zone_town_city, asu.administration, asu.woreda_name`,
+    [...params, ...scopeParams]
+  );
+  const mappedIds = Array.from(
+    new Set(
+      units.filter((u) => u.mapping_status === "CONFIRMED" && u.old_woreda_id != null).map((u) => Number(u.old_woreda_id))
+    )
+  );
+  const mappedUnitsCount = units.filter((u) => u.mapping_status === "CONFIRMED" && u.old_woreda_id != null).length;
+  return {
+    isNew: true,
+    allowedOldWoredaIds: mappedIds,
+    units,
+    structureMeta: {
+      code: "NEW",
+      structureCode: "NEW_OROMIA",
+      name: "New Oromia Administrative Structure",
+      totalUnits: units.length,
+      zonesCount: new Set(units.map((u) => u.zone_town_city)).size,
+      administrationsCount: new Set(units.map((u) => u.administration)).size,
+      mappedUnitsCount,
+      unmappedUnitsCount: units.length - mappedUnitsCount
+    }
+  };
 }
 async function getCampaignMeta(db, campaignId) {
   const campaign = await db.queryOne(`SELECT * FROM campaigns WHERE id = $1`, [campaignId]);
@@ -6983,8 +7854,34 @@ function registerCommandCenterRoutes(router, db) {
     const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
     const campaignDayId = req.query.campaignDayId ? Number(req.query.campaignDayId) : null;
+    const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : null;
+    const administration = req.query.administration ? String(req.query.administration).trim() : null;
+    const newUnitId = req.query.newUnitId ? Number(req.query.newUnitId) : null;
+    const structureCtx = await resolveStructureSelection(
+      db,
+      user,
+      req.query.structure,
+      zoneTownCity,
+      administration,
+      newUnitId
+    );
     const meta = await getCampaignMeta(db, campaignId);
-    const filter = buildGeoFilterClause(user, 2, regionId, zoneId, woredaId);
+    const filter = buildGeoFilterClause(
+      user,
+      2,
+      structureCtx.isNew ? null : regionId,
+      structureCtx.isNew ? null : zoneId,
+      structureCtx.isNew ? null : woredaId,
+      structureCtx.allowedOldWoredaIds
+    );
+    const shiftedFilter = buildGeoFilterClause(
+      user,
+      3,
+      structureCtx.isNew ? null : regionId,
+      structureCtx.isNew ? null : zoneId,
+      structureCtx.isNew ? null : woredaId,
+      structureCtx.allowedOldWoredaIds
+    );
     const geoTotals = await db.queryOne(
       `SELECT COUNT(DISTINCT w.id) AS total_woredas,
               COALESCE(SUM(ct.total_planned_target), 0) AS total_planned_target
@@ -7020,7 +7917,6 @@ function registerCommandCenterRoutes(router, db) {
     const targetDayForDaily = campaignDayId || meta.currentDay?.id || null;
     let dailySummary = { vaccinated_0_59m: 0, vaccinated_60_120m: 0, reports_count: 0 };
     if (targetDayForDaily) {
-      const shifted = buildGeoFilterClause(user, 3, regionId, zoneId, woredaId);
       const dRowSafe = await db.queryOne(
         `SELECT COUNT(DISTINCT dr.id) AS cnt,
                 COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS v059,
@@ -7029,8 +7925,8 @@ function registerCommandCenterRoutes(router, db) {
          JOIN woredas w ON w.id = dr.woreda_id
          JOIN zones z ON z.id = w.zone_id
          LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
-         WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND dr.campaign_day_id = $2 AND ${shifted.sql}`,
-        [campaignId, targetDayForDaily, ...shifted.params]
+         WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND dr.campaign_day_id = $2 AND ${shiftedFilter.sql}`,
+        [campaignId, targetDayForDaily, ...shiftedFilter.params]
       );
       dailySummary = {
         vaccinated_0_59m: Number(dRowSafe?.v059 || 0),
@@ -7057,12 +7953,12 @@ function registerCommandCenterRoutes(router, db) {
        JOIN daily_reports dr ON dr.id = vi.daily_report_id
        JOIN woredas w ON w.id = dr.woreda_id
        JOIN zones z ON z.id = w.zone_id
-       WHERE dr.campaign_id = $1 AND ${buildGeoFilterClause(user, 3, regionId, zoneId, woredaId).sql}
+       WHERE dr.campaign_id = $1 AND ${shiftedFilter.sql}
        GROUP BY vi.vaccine_type`,
       [
         campaignId,
         Number(meta.campaign?.wastage_alert_threshold_pct ?? 15),
-        ...buildGeoFilterClause(user, 3, regionId, zoneId, woredaId).params
+        ...shiftedFilter.params
       ]
     );
     const zeroDoseTotals = await db.queryOne(
@@ -7162,26 +8058,134 @@ function registerCommandCenterRoutes(router, db) {
         cumulative_coverage_pct: totalPlannedTarget > 0 ? Number((running059 / totalPlannedTarget * 100).toFixed(1)) : 0
       };
     });
-    const zonePerformance = await db.query(
-      `SELECT z.id AS zone_id, z.name AS zone_name, COUNT(DISTINCT w.id) AS woredas_count,
-              COALESCE(SUM(ct.total_planned_target), 0) AS planned_target,
-              COUNT(DISTINCT dr.id) AS reports_submitted,
-              SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_reports,
-              COALESCE(SUM(
-                vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before +
-                vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before
-              ), 0) AS vaccinated_0_59m,
-              COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
-       FROM zones z
-       JOIN woredas w ON w.zone_id = z.id
-       LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
-       LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
-       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
-       WHERE w.is_active = 1 AND ${filter.sql}
-       GROUP BY z.id, z.name
-       ORDER BY z.name`,
-      [campaignId, ...filter.params]
-    );
+    let zonePerformance = [];
+    let newStructurePerformance = [];
+    if (!structureCtx.isNew) {
+      zonePerformance = await db.query(
+        `SELECT z.id AS zone_id, z.name AS zone_name, COUNT(DISTINCT w.id) AS woredas_count,
+                COALESCE(SUM(ct.total_planned_target), 0) AS planned_target,
+                COUNT(DISTINCT dr.id) AS reports_submitted,
+                SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_reports,
+                COALESCE(SUM(
+                  vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before +
+                  vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before
+                ), 0) AS vaccinated_0_59m,
+                COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS vaccinated_60_120m
+         FROM zones z
+         JOIN woredas w ON w.zone_id = z.id
+         LEFT JOIN campaign_targets ct ON ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+         LEFT JOIN daily_reports dr ON dr.campaign_id = $1 AND dr.woreda_id = w.id AND dr.settlement_id IS NULL
+         LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+         WHERE w.is_active = 1 AND ${filter.sql}
+         GROUP BY z.id, z.name
+         ORDER BY z.name`,
+        [campaignId, ...filter.params]
+      );
+    } else {
+      const adminGroups = /* @__PURE__ */ new Map();
+      for (const u of structureCtx.units) {
+        const key = `${u.zone_town_city}|||${u.administration}`;
+        let g = adminGroups.get(key);
+        if (!g) {
+          g = {
+            zoneTownCity: u.zone_town_city,
+            administration: u.administration,
+            administrationFullName: u.administration_full_name,
+            totalUnits: 0,
+            mappedWoredaIds: /* @__PURE__ */ new Set(),
+            unmappedCount: 0
+          };
+          adminGroups.set(key, g);
+        }
+        g.totalUnits++;
+        if (u.mapping_status === "CONFIRMED" && u.old_woreda_id != null) {
+          g.mappedWoredaIds.add(Number(u.old_woreda_id));
+        } else {
+          g.unmappedCount++;
+        }
+      }
+      const woredaStatsMap = /* @__PURE__ */ new Map();
+      if (structureCtx.allowedOldWoredaIds && structureCtx.allowedOldWoredaIds.length > 0) {
+        const ph = structureCtx.allowedOldWoredaIds.map((_, i) => `$${i + 2}`).join(", ");
+        const wTargetRows = await db.query(
+          `SELECT ct.woreda_id, COALESCE(SUM(ct.total_planned_target), 0) AS planned
+           FROM campaign_targets ct
+           WHERE ct.campaign_id = $1 AND ct.settlement_id IS NULL AND ct.woreda_id IN (${ph})
+           GROUP BY ct.woreda_id`,
+          [campaignId, ...structureCtx.allowedOldWoredaIds]
+        );
+        for (const r of wTargetRows) {
+          woredaStatsMap.set(Number(r.woreda_id), {
+            planned: Number(r.planned || 0),
+            reports: 0,
+            approved: 0,
+            v059: 0,
+            v60: 0
+          });
+        }
+        const wRepRows = await db.query(
+          `SELECT dr.woreda_id,
+                  COUNT(DISTINCT dr.id) AS reports,
+                  SUM(CASE WHEN dr.status = 'APPROVED' THEN 1 ELSE 0 END) AS approved,
+                  COALESCE(SUM(vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before), 0) AS v059,
+                  COALESCE(SUM(vr.age_60_120m_vaccinated_before + vr.age_60_120m_not_vaccinated_before), 0) AS v60
+           FROM daily_reports dr
+           LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+           WHERE dr.campaign_id = $1 AND dr.settlement_id IS NULL AND dr.woreda_id IN (${ph})
+           GROUP BY dr.woreda_id`,
+          [campaignId, ...structureCtx.allowedOldWoredaIds]
+        );
+        for (const r of wRepRows) {
+          const cur = woredaStatsMap.get(Number(r.woreda_id)) ?? {
+            planned: 0,
+            reports: 0,
+            approved: 0,
+            v059: 0,
+            v60: 0
+          };
+          cur.reports = Number(r.reports || 0);
+          cur.approved = Number(r.approved || 0);
+          cur.v059 = Number(r.v059 || 0);
+          cur.v60 = Number(r.v60 || 0);
+          woredaStatsMap.set(Number(r.woreda_id), cur);
+        }
+      }
+      let idxCounter = 1;
+      for (const g of adminGroups.values()) {
+        let planned = 0;
+        let reports = 0;
+        let approved = 0;
+        let v059 = 0;
+        let v60 = 0;
+        for (const wid of g.mappedWoredaIds) {
+          const st = woredaStatsMap.get(wid);
+          if (st) {
+            planned += st.planned;
+            reports += st.reports;
+            approved += st.approved;
+            v059 += st.v059;
+            v60 += st.v60;
+          }
+        }
+        const row = {
+          zone_id: idxCounter++,
+          zone_name: g.administrationFullName,
+          zone_town_city: g.zoneTownCity,
+          administration: g.administration,
+          administration_full_name: g.administrationFullName,
+          woredas_count: g.totalUnits,
+          mapped_woredas_count: g.mappedWoredaIds.size,
+          unmapped_woredas_count: g.unmappedCount,
+          planned_target: planned,
+          reports_submitted: reports,
+          approved_reports: approved,
+          vaccinated_0_59m: v059,
+          vaccinated_60_120m: v60
+        };
+        newStructurePerformance.push(row);
+        zonePerformance.push(row);
+      }
+    }
     const a0_11_vb = Number(vaccTotals?.a0_11_vb || 0);
     const a0_11_nvb = Number(vaccTotals?.a0_11_nvb || 0);
     const a12_59_vb = Number(vaccTotals?.a12_59_vb || 0);
@@ -7190,8 +8194,8 @@ function registerCommandCenterRoutes(router, db) {
     const a60_120_nvb = Number(vaccTotals?.a60_120_nvb || 0);
     const total059 = a0_11_vb + a0_11_nvb + a12_59_vb + a12_59_nvb;
     const total60120 = a60_120_vb + a60_120_nvb;
-    const totalWoredas = Number(geoTotals?.total_woredas || 0);
-    const expectedReports = totalWoredas * (campaignDayId ? 1 : meta.elapsedDaysCount);
+    const totalWoredas = structureCtx.isNew ? structureCtx.structureMeta.totalUnits : Number(geoTotals?.total_woredas || 0);
+    const expectedReports = (structureCtx.isNew ? structureCtx.structureMeta.mappedUnitsCount : totalWoredas) * (campaignDayId ? 1 : meta.elapsedDaysCount);
     const totalReports = Number(vaccTotals?.total_reports || 0);
     const approvedReports = Number(vaccTotals?.approved_reports || 0);
     const pendingReviewReports = Number(vaccTotals?.pending_reports || 0);
@@ -7231,6 +8235,7 @@ function registerCommandCenterRoutes(router, db) {
     const afpRow = surveillanceSummary.find((s) => s.alert_type === "AFP");
     const aefiRow = surveillanceSummary.find((s) => s.alert_type === "AEFI");
     res.json({
+      structureMeta: structureCtx.structureMeta,
       campaignMeta: {
         currentDayNumber: meta.currentDay?.day_number || 1,
         currentDayLabel: meta.currentDay?.day_label || "Day 1",
@@ -7308,7 +8313,8 @@ function registerCommandCenterRoutes(router, db) {
       dailyTrend,
       securitySummary,
       surveillanceSummary,
-      zonePerformance
+      zonePerformance,
+      newStructurePerformance
     });
   });
   router.get("/analytics", async (req, res) => {
@@ -8377,6 +9383,17 @@ function registerCommandCenterRoutes(router, db) {
     const regionId = req.query.regionId ? Number(req.query.regionId) : null;
     const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
+    const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : null;
+    const administration = req.query.administration ? String(req.query.administration).trim() : null;
+    const newUnitId = req.query.newUnitId ? Number(req.query.newUnitId) : null;
+    const structureCtx = await resolveStructureSelection(
+      db,
+      user,
+      req.query.structure,
+      zoneTownCity,
+      administration,
+      newUnitId
+    );
     const yearRow = requestedYear ? await db.queryOne(`SELECT * FROM campaign_years WHERE year = $1`, [requestedYear]) : await db.queryOne(
       `SELECT * FROM campaign_years ORDER BY is_default DESC, is_active DESC, year DESC LIMIT 1`
     );
@@ -8392,7 +9409,14 @@ function registerCommandCenterRoutes(router, db) {
     );
     const computeRoundStats = async (c) => {
       const cid = Number(c.id);
-      const filter = buildGeoFilterClause(user, 2, regionId, zoneId, woredaId);
+      const filter = buildGeoFilterClause(
+        user,
+        2,
+        structureCtx.isNew ? null : regionId,
+        structureCtx.isNew ? null : zoneId,
+        structureCtx.isNew ? null : woredaId,
+        structureCtx.allowedOldWoredaIds
+      );
       const meta = await getCampaignMeta(db, cid);
       const geoTotals = await db.queryOne(
         `SELECT COUNT(DISTINCT w.id) AS total_woredas,
@@ -8458,7 +9482,7 @@ function registerCommandCenterRoutes(router, db) {
          WHERE saa.campaign_id = $1 AND ${filter.sql}`,
         [cid, ...filter.params]
       );
-      const totalWoredas = Number(geoTotals?.total_woredas || 0);
+      const totalWoredas = structureCtx.isNew ? structureCtx.structureMeta.totalUnits : Number(geoTotals?.total_woredas || 0);
       const plannedTarget = Number(geoTotals?.total_planned_target || 0);
       const v059 = Number(vaccRow?.v0_11 || 0) + Number(vaccRow?.v12_59 || 0);
       const v60120 = Number(vaccRow?.v60_120 || 0);
@@ -8466,7 +9490,7 @@ function registerCommandCenterRoutes(router, db) {
       const draftReports = Number(vaccRow?.draft_reports || 0);
       const submittedReports = Math.max(0, totalReports - draftReports);
       const approvedReports = Number(vaccRow?.approved_reports || 0);
-      const expectedReports = totalWoredas * meta.elapsedDaysCount;
+      const expectedReports = (structureCtx.isNew ? structureCtx.structureMeta.mappedUnitsCount : totalWoredas) * meta.elapsedDaysCount;
       const nopv2 = vacRows.find((r) => r.vaccine_type === "nOPV2");
       const bopv = vacRows.find((r) => r.vaccine_type === "bOPV");
       const afp = survRows.find((r) => r.alert_type === "AFP");
@@ -8513,22 +9537,109 @@ function registerCommandCenterRoutes(router, db) {
     const round2 = r2Camp ? await computeRoundStats(r2Camp) : null;
     const r1Id = round1?.campaignId || -1;
     const r2Id = round2?.campaignId || -1;
-    const zoneFilter = buildGeoFilterClause(user, 3, regionId, zoneId, woredaId);
-    const zoneRows = await db.query(
-      `SELECT z.id AS zone_id, z.name AS zone_name,
-              COALESCE((SELECT SUM(ct1.total_planned_target) FROM campaign_targets ct1 JOIN woredas w1 ON w1.id = ct1.woreda_id WHERE ct1.campaign_id = $1 AND ct1.settlement_id IS NULL AND w1.zone_id = z.id), 0) AS r1_target,
-              COALESCE((SELECT SUM(ct2.total_planned_target) FROM campaign_targets ct2 JOIN woredas w2 ON w2.id = ct2.woreda_id WHERE ct2.campaign_id = $2 AND ct2.settlement_id IS NULL AND w2.zone_id = z.id), 0) AS r2_target,
-              COALESCE(SUM(CASE WHEN dr.campaign_id = $1 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r1_v059,
-              COALESCE(SUM(CASE WHEN dr.campaign_id = $2 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r2_v059
-       FROM zones z
-       JOIN woredas w ON w.zone_id = z.id
-       LEFT JOIN daily_reports dr ON dr.woreda_id = w.id AND dr.settlement_id IS NULL AND dr.campaign_id IN ($1, $2)
-       LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
-       WHERE w.is_active = 1 AND ${zoneFilter.sql}
-       GROUP BY z.id, z.name
-       ORDER BY z.name`,
-      [r1Id, r2Id, ...zoneFilter.params]
-    );
+    let mappedZoneComparison = [];
+    if (!structureCtx.isNew) {
+      const zoneFilter = buildGeoFilterClause(user, 3, regionId, zoneId, woredaId);
+      const zoneRows = await db.query(
+        `SELECT z.id AS zone_id, z.name AS zone_name,
+                COALESCE((SELECT SUM(ct1.total_planned_target) FROM campaign_targets ct1 JOIN woredas w1 ON w1.id = ct1.woreda_id WHERE ct1.campaign_id = $1 AND ct1.settlement_id IS NULL AND w1.zone_id = z.id), 0) AS r1_target,
+                COALESCE((SELECT SUM(ct2.total_planned_target) FROM campaign_targets ct2 JOIN woredas w2 ON w2.id = ct2.woreda_id WHERE ct2.campaign_id = $2 AND ct2.settlement_id IS NULL AND w2.zone_id = z.id), 0) AS r2_target,
+                COALESCE(SUM(CASE WHEN dr.campaign_id = $1 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r1_v059,
+                COALESCE(SUM(CASE WHEN dr.campaign_id = $2 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r2_v059
+         FROM zones z
+         JOIN woredas w ON w.zone_id = z.id
+         LEFT JOIN daily_reports dr ON dr.woreda_id = w.id AND dr.settlement_id IS NULL AND dr.campaign_id IN ($1, $2)
+         LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+         WHERE w.is_active = 1 AND ${zoneFilter.sql}
+         GROUP BY z.id, z.name
+         ORDER BY z.name`,
+        [r1Id, r2Id, ...zoneFilter.params]
+      );
+      mappedZoneComparison = zoneRows.map((zr) => {
+        const zR1Target = Number(zr.r1_target || 0);
+        const zR2Target = Number(zr.r2_target || 0);
+        const zR1V = Number(zr.r1_v059 || 0);
+        const zR2V = Number(zr.r2_v059 || 0);
+        return {
+          zoneId: Number(zr.zone_id),
+          zoneName: String(zr.zone_name),
+          r1Target: zR1Target,
+          r1Vaccinated0_59m: zR1V,
+          r1CoveragePct: zR1Target > 0 ? Number((zR1V / zR1Target * 100).toFixed(1)) : 0,
+          r2Target: zR2Target,
+          r2Vaccinated0_59m: zR2V,
+          r2CoveragePct: zR2Target > 0 ? Number((zR2V / zR2Target * 100).toFixed(1)) : 0,
+          combinedTarget: zR1Target + zR2Target,
+          combinedVaccinated0_59m: zR1V + zR2V
+        };
+      });
+    } else {
+      const adminGroups = /* @__PURE__ */ new Map();
+      for (const u of structureCtx.units) {
+        const key = `${u.zone_town_city}|||${u.administration}`;
+        let g = adminGroups.get(key);
+        if (!g) {
+          g = { fullName: u.administration_full_name, mappedIds: /* @__PURE__ */ new Set() };
+          adminGroups.set(key, g);
+        }
+        if (u.mapping_status === "CONFIRMED" && u.old_woreda_id != null) {
+          g.mappedIds.add(Number(u.old_woreda_id));
+        }
+      }
+      const wMetrics = /* @__PURE__ */ new Map();
+      if (structureCtx.allowedOldWoredaIds && structureCtx.allowedOldWoredaIds.length > 0) {
+        const ph = structureCtx.allowedOldWoredaIds.map((_, i) => `$${i + 3}`).join(", ");
+        const rows = await db.query(
+          `SELECT w.id AS woreda_id,
+                  COALESCE((SELECT SUM(ct1.total_planned_target) FROM campaign_targets ct1 WHERE ct1.campaign_id = $1 AND ct1.woreda_id = w.id AND ct1.settlement_id IS NULL), 0) AS r1_t,
+                  COALESCE((SELECT SUM(ct2.total_planned_target) FROM campaign_targets ct2 WHERE ct2.campaign_id = $2 AND ct2.woreda_id = w.id AND ct2.settlement_id IS NULL), 0) AS r2_t,
+                  COALESCE(SUM(CASE WHEN dr.campaign_id = $1 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r1_v,
+                  COALESCE(SUM(CASE WHEN dr.campaign_id = $2 THEN vr.age_0_11m_vaccinated_before + vr.age_0_11m_not_vaccinated_before + vr.age_12_59m_vaccinated_before + vr.age_12_59m_not_vaccinated_before ELSE 0 END), 0) AS r2_v
+           FROM woredas w
+           LEFT JOIN daily_reports dr ON dr.woreda_id = w.id AND dr.settlement_id IS NULL AND dr.campaign_id IN ($1, $2)
+           LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
+           WHERE w.id IN (${ph})
+           GROUP BY w.id`,
+          [r1Id, r2Id, ...structureCtx.allowedOldWoredaIds]
+        );
+        for (const r of rows) {
+          wMetrics.set(Number(r.woreda_id), {
+            r1T: Number(r.r1_t || 0),
+            r2T: Number(r.r2_t || 0),
+            r1V: Number(r.r1_v || 0),
+            r2V: Number(r.r2_v || 0)
+          });
+        }
+      }
+      let idxCounter = 1;
+      for (const g of adminGroups.values()) {
+        let r1T = 0;
+        let r2T = 0;
+        let r1V = 0;
+        let r2V = 0;
+        for (const wid of g.mappedIds) {
+          const m = wMetrics.get(wid);
+          if (m) {
+            r1T += m.r1T;
+            r2T += m.r2T;
+            r1V += m.r1V;
+            r2V += m.r2V;
+          }
+        }
+        mappedZoneComparison.push({
+          zoneId: idxCounter++,
+          zoneName: g.fullName,
+          r1Target: r1T,
+          r1Vaccinated0_59m: r1V,
+          r1CoveragePct: r1T > 0 ? Number((r1V / r1T * 100).toFixed(1)) : 0,
+          r2Target: r2T,
+          r2Vaccinated0_59m: r2V,
+          r2CoveragePct: r2T > 0 ? Number((r2V / r2T * 100).toFixed(1)) : 0,
+          combinedTarget: r1T + r2T,
+          combinedVaccinated0_59m: r1V + r2V
+        });
+      }
+    }
     const r1Target = round1?.plannedTarget || 0;
     const r2Target = round2?.plannedTarget || 0;
     const r1Vacc = round1?.vaccinated0_59m || 0;
@@ -8539,6 +9650,7 @@ function registerCommandCenterRoutes(router, db) {
     const totalSubmitted = (round1?.submittedReports || 0) + (round2?.submittedReports || 0);
     const totalApproved = (round1?.approvedReports || 0) + (round2?.approvedReports || 0);
     res.json({
+      structureMeta: structureCtx.structureMeta,
       year: targetYear,
       yearMeta: yearRow ? {
         id: Number(yearRow.id),
@@ -8567,34 +9679,766 @@ function registerCommandCenterRoutes(router, db) {
         zeroDoseVaccinated: (round1?.zeroDoseVaccinated || 0) + (round2?.zeroDoseVaccinated || 0),
         householdsVisited: (round1?.householdsVisited || 0) + (round2?.householdsVisited || 0)
       },
-      zoneComparison: zoneRows.map((zr) => {
-        const zR1Target = Number(zr.r1_target || 0);
-        const zR2Target = Number(zr.r2_target || 0);
-        const zR1V = Number(zr.r1_v059 || 0);
-        const zR2V = Number(zr.r2_v059 || 0);
-        return {
-          zoneId: Number(zr.zone_id),
-          zoneName: String(zr.zone_name),
-          r1Target: zR1Target,
-          r1Vaccinated0_59m: zR1V,
-          r1CoveragePct: zR1Target > 0 ? Number((zR1V / zR1Target * 100).toFixed(1)) : 0,
-          r2Target: zR2Target,
-          r2Vaccinated0_59m: zR2V,
-          r2CoveragePct: zR2Target > 0 ? Number((zR2V / zR2Target * 100).toFixed(1)) : 0,
-          combinedTarget: zR1Target + zR2Target,
-          combinedVaccinated0_59m: zR1V + zR2V
-        };
-      })
+      zoneComparison: mappedZoneComparison
     });
   });
 }
 
 // server/routes/systemAdmin.ts
-import crypto4 from "node:crypto";
-import fs6 from "node:fs";
-import path6 from "node:path";
+import crypto6 from "node:crypto";
+import fs8 from "node:fs";
+import path8 from "node:path";
 import zlib from "node:zlib";
 import multer2 from "multer";
+
+// server/services/backupService.ts
+import crypto5 from "node:crypto";
+import fs7 from "node:fs";
+import path7 from "node:path";
+var BACKUP_APP_VERSION = "2.0.0";
+var REQUIRED_CORE_TABLES = [
+  "regions",
+  "zones",
+  "woredas",
+  "roles",
+  "permissions",
+  "campaigns",
+  "system_settings"
+];
+var SNAPSHOT_TABLES = [
+  { name: "schema_migrations", orderBy: "version" },
+  { name: "regions", orderBy: "id" },
+  { name: "zones", orderBy: "id" },
+  { name: "woredas", orderBy: "id" },
+  { name: "settlements", orderBy: "id" },
+  { name: "administrative_structures", orderBy: "id" },
+  { name: "administrative_structure_units", orderBy: "id" },
+  { name: "administrative_import_history", orderBy: "id" },
+  { name: "administrative_unit_mappings", orderBy: "id" },
+  { name: "roles", orderBy: "id" },
+  { name: "permissions", orderBy: "id" },
+  { name: "role_permissions" },
+  { name: "users", orderBy: "id" },
+  { name: "user_invitations", orderBy: "id" },
+  { name: "user_geographical_assignments", orderBy: "id" },
+  { name: "password_reset_tokens", orderBy: "id" },
+  { name: "campaign_years", orderBy: "id" },
+  { name: "campaigns", orderBy: "id" },
+  { name: "campaign_rounds", orderBy: "id" },
+  { name: "campaign_days", orderBy: "id" },
+  { name: "campaign_targets", orderBy: "id" },
+  { name: "import_batches", orderBy: "id" },
+  { name: "excel_sync_jobs", orderBy: "id" },
+  { name: "excel_sync_changes", orderBy: "id" },
+  { name: "daily_reports", orderBy: "id" },
+  { name: "vaccination_records", orderBy: "id" },
+  { name: "report_submissions", orderBy: "id" },
+  { name: "report_approvals", orderBy: "id" },
+  { name: "report_correction_requests", orderBy: "id" },
+  { name: "vaccine_inventory", orderBy: "id" },
+  { name: "vaccine_transactions", orderBy: "id" },
+  { name: "surveillance_alerts", orderBy: "id" },
+  { name: "security_affected_areas", orderBy: "id" },
+  { name: "zero_dose_records", orderBy: "id" },
+  { name: "under_vaccinated_records", orderBy: "id" },
+  { name: "vaccination_teams", orderBy: "id" },
+  { name: "social_mobilization_records", orderBy: "id" },
+  { name: "operational_alerts", orderBy: "id" },
+  { name: "system_settings", orderBy: "key" },
+  { name: "branding_settings", orderBy: "id" },
+  { name: "branding_assets", orderBy: "id" },
+  { name: "branding_history", orderBy: "id" },
+  { name: "role_settings_visibility", orderBy: "id" },
+  { name: "smtp_configurations", orderBy: "id" },
+  { name: "email_notification_settings", orderBy: "event_key" },
+  { name: "email_templates", orderBy: "event_key" },
+  { name: "email_delivery_logs", orderBy: "id" },
+  { name: "notifications", orderBy: "id" },
+  { name: "audit_logs", orderBy: "id" }
+];
+var DEFAULT_SCHEDULE_CONFIG = {
+  enabled: false,
+  intervalHours: 24,
+  retentionCount: 15,
+  lastRunAt: null,
+  nextRunAt: null
+};
+async function buildCompleteSnapshotPayload(db, actorUsername, backupType = "COMPLETE_FULL_BACKUP") {
+  const migrations = await db.query(
+    `SELECT version, name, applied_at FROM schema_migrations ORDER BY version`
+  ).catch(() => []);
+  const payload = {
+    metadata: {
+      app: "OHB-PCMS",
+      appVersion: BACKUP_APP_VERSION,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      dialect: db.dialect,
+      migrations,
+      requiredTables: REQUIRED_CORE_TABLES,
+      backupType,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      createdBy: actorUsername,
+      note: "Complete OHB-PCMS backup covering operational vaccination data, surveillance, security areas, teams, vaccines, New & Old administrative structures, user accounts, invitations, branding, SMTP/email configs, and system settings."
+    }
+  };
+  for (const tbl of SNAPSHOT_TABLES) {
+    const orderSql = tbl.orderBy ? ` ORDER BY ${tbl.orderBy}` : "";
+    payload[tbl.name] = await db.query(`SELECT * FROM ${tbl.name}${orderSql}`);
+  }
+  return payload;
+}
+function validateBackupPayload(db, snapshot, options) {
+  const errors = [];
+  const warnings = [];
+  const tableCounts = {};
+  let totalRows = 0;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    return {
+      valid: false,
+      errors: ["Backup archive root must be a valid JSON object."],
+      warnings: [],
+      metadata: {},
+      compatibility: {
+        appMatch: false,
+        dialectMatch: false,
+        sourceDialect: "unknown",
+        targetDialect: db.dialect,
+        sourceSchemaVersion: 0,
+        targetSchemaVersion: CURRENT_SCHEMA_VERSION,
+        checksumVerified: null
+      },
+      tableCounts: {},
+      totalRows: 0,
+      validatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  const record = snapshot;
+  const meta = record.metadata && typeof record.metadata === "object" ? record.metadata : {};
+  const appMatch = meta.app === "OHB-PCMS";
+  if (!appMatch) {
+    errors.push("Invalid backup archive: missing or mismatched OHB-PCMS metadata header.");
+  }
+  let checksumVerified = null;
+  if (options?.expectedChecksum) {
+    checksumVerified = options.expectedChecksum === options.actualChecksum;
+    if (!checksumVerified) {
+      errors.push("SHA-256 checksum verification failed: backup file may have been modified or corrupted.");
+    }
+  }
+  const sourceDialect = String(meta.dialect || "unknown");
+  const dialectMatch = sourceDialect === db.dialect;
+  if (sourceDialect !== "unknown" && !dialectMatch) {
+    warnings.push(`Cross-dialect snapshot: archive was created on "${sourceDialect}" and will be restored logically onto "${db.dialect}".`);
+  }
+  const sourceSchemaVersion = Number(meta.schemaVersion || 1);
+  if (sourceSchemaVersion > CURRENT_SCHEMA_VERSION) {
+    errors.push(
+      `Incompatible schema version: backup schema v${sourceSchemaVersion} is newer than running application schema v${CURRENT_SCHEMA_VERSION}.`
+    );
+  } else if (sourceSchemaVersion < CURRENT_SCHEMA_VERSION) {
+    warnings.push(
+      `Older backup schema (v${sourceSchemaVersion} -> current v${CURRENT_SCHEMA_VERSION}): tables introduced in newer migrations will be preserved safely.`
+    );
+  }
+  for (const reqTable of REQUIRED_CORE_TABLES) {
+    const val = record[reqTable];
+    if (!Array.isArray(val)) {
+      errors.push(`Missing required table dataset "${reqTable}" in backup archive.`);
+    } else if ((reqTable === "regions" || reqTable === "roles") && val.length === 0) {
+      errors.push(`Core reference table "${reqTable}" is empty in backup archive.`);
+    }
+  }
+  for (const [key, val] of Object.entries(record)) {
+    if (key === "metadata") continue;
+    if (!Array.isArray(val)) {
+      errors.push(`Corrupted dataset format for table "${key}": expected array of rows.`);
+      continue;
+    }
+    const invalidRow = val.some((row) => !row || typeof row !== "object" || Array.isArray(row));
+    if (invalidRow) {
+      errors.push(`Corrupted row entry detected inside table "${key}".`);
+      continue;
+    }
+    tableCounts[key] = val.length;
+    totalRows += val.length;
+  }
+  if (!Array.isArray(record.administrative_structure_units)) {
+    warnings.push("Archive pre-dates New/Old Oromia Administrative Structures; existing administrative structures will be retained.");
+  }
+  if (!Array.isArray(record.user_invitations)) {
+    warnings.push("Archive pre-dates automated user invitations table; user_invitations will be left intact.");
+  }
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    metadata: meta,
+    compatibility: {
+      appMatch,
+      dialectMatch,
+      sourceDialect,
+      targetDialect: db.dialect,
+      sourceSchemaVersion,
+      targetSchemaVersion: CURRENT_SCHEMA_VERSION,
+      checksumVerified
+    },
+    tableCounts,
+    totalRows,
+    validatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+async function createSnapshotFile(db, actorId, actorUsername, backupType, notes, isAutomatic = false) {
+  const backupDir = getBackupDir();
+  fs7.mkdirSync(backupDir, { recursive: true });
+  const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+  const suffix = crypto5.randomBytes(3).toString("hex");
+  const fileName = `ohb_pcms_full_backup_${stamp}_${suffix}.json`;
+  const filePath = path7.resolve(backupDir, path7.basename(fileName));
+  const snapshot = await buildCompleteSnapshotPayload(db, actorUsername, backupType);
+  const validation = validateBackupPayload(db, snapshot);
+  const payloadText = JSON.stringify(snapshot, null, 2);
+  fs7.writeFileSync(filePath, payloadText, "utf8");
+  const checksum = crypto5.createHash("sha256").update(payloadText).digest("hex");
+  const sizeBytes = Buffer.byteLength(payloadText, "utf8");
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  let sqliteCopyName = null;
+  if (db.dialect === "sqlite" && backupType === "PRE_RESTORE_SAFETY") {
+    const dbFile = resolveSqliteDbPath();
+    if (fs7.existsSync(dbFile)) {
+      sqliteCopyName = fileName.replace(/\.json$/i, ".db");
+      const sqliteCopyPath = path7.resolve(backupDir, sqliteCopyName);
+      await db.execute(`VACUUM INTO '${sqliteCopyPath.replace(/'/g, "''")}'`).catch(() => void 0);
+    }
+  }
+  const id = await db.insertReturningId(
+    `INSERT INTO backup_records (
+      backup_type, file_name, checksum_sha256, size_bytes, status, db_dialect,
+      schema_version, app_version, validation_status, last_validated_at, validation_summary_json,
+      is_automatic, triggered_by, notes
+    ) VALUES ($1, $2, $3, $4, 'COMPLETED', $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+    [
+      backupType,
+      path7.basename(fileName),
+      checksum,
+      sizeBytes,
+      db.dialect,
+      CURRENT_SCHEMA_VERSION,
+      BACKUP_APP_VERSION,
+      validation.valid ? "VALIDATED" : "WARNINGS",
+      now,
+      JSON.stringify({
+        totalRows: validation.totalRows,
+        tablesCount: Object.keys(validation.tableCounts).length,
+        errors: validation.errors,
+        warnings: validation.warnings
+      }),
+      isAutomatic ? 1 : 0,
+      actorId,
+      sqliteCopyName ? `${notes} (physical snapshot: ${sqliteCopyName})` : notes
+    ]
+  );
+  return { id, fileName: path7.basename(fileName), filePath, checksum, sizeBytes, snapshot, validation };
+}
+var RESTORE_DELETE_ORDER = [
+  "administrative_unit_mappings",
+  "administrative_import_history",
+  "administrative_structure_units",
+  "administrative_structures",
+  "report_approvals",
+  "report_correction_requests",
+  "report_submissions",
+  "vaccination_records",
+  "vaccine_inventory",
+  "vaccine_transactions",
+  "surveillance_alerts",
+  "zero_dose_records",
+  "under_vaccinated_records",
+  "vaccination_teams",
+  "social_mobilization_records",
+  "operational_alerts",
+  "security_affected_areas",
+  "daily_reports",
+  "excel_sync_changes",
+  "excel_sync_jobs",
+  "import_batches",
+  "campaign_targets",
+  "campaign_days",
+  "campaign_rounds",
+  "campaigns",
+  "campaign_years",
+  "user_geographical_assignments",
+  "user_invitations",
+  "password_reset_tokens",
+  "settlements",
+  "woredas",
+  "zones",
+  "regions",
+  "role_settings_visibility",
+  "branding_history",
+  "branding_assets",
+  "branding_settings",
+  "smtp_configurations",
+  "email_templates",
+  "email_notification_settings",
+  "notifications",
+  "system_settings"
+];
+var RESTORE_INSERT_ORDER = [
+  "system_settings",
+  "email_notification_settings",
+  "email_templates",
+  "smtp_configurations",
+  "branding_settings",
+  "branding_assets",
+  "role_settings_visibility",
+  "regions",
+  "zones",
+  "woredas",
+  "settlements",
+  "administrative_structures",
+  "administrative_structure_units",
+  "administrative_unit_mappings",
+  "administrative_import_history",
+  "campaign_years",
+  "campaigns",
+  "campaign_rounds",
+  "campaign_days",
+  "campaign_targets",
+  "import_batches",
+  "excel_sync_jobs",
+  "excel_sync_changes",
+  "daily_reports",
+  "security_affected_areas",
+  "operational_alerts",
+  "social_mobilization_records",
+  "vaccination_teams",
+  "under_vaccinated_records",
+  "zero_dose_records",
+  "surveillance_alerts",
+  "vaccine_transactions",
+  "vaccine_inventory",
+  "vaccination_records",
+  "report_submissions",
+  "report_correction_requests",
+  "report_approvals"
+];
+var USER_REF_COLUMNS = [
+  "created_by",
+  "submitted_by",
+  "reviewed_by",
+  "approved_by",
+  "uploaded_by",
+  "confirmed_by",
+  "rolled_back_by",
+  "actor_id",
+  "actor_user_id",
+  "requested_by",
+  "responsible_officer_id",
+  "recorded_by",
+  "assigned_by",
+  "invited_by",
+  "imported_by",
+  "mapped_by",
+  "updated_by",
+  "acknowledged_by",
+  "resolved_by"
+];
+var NOT_NULL_USER_REF_COLUMNS = /* @__PURE__ */ new Set(["submitted_by", "actor_id", "requested_by", "recipient_user_id"]);
+async function insertRowsSanitized(tx, tableName, rows, validUserIds, fallbackActorId) {
+  if (!Array.isArray(rows) || rows.length === 0) return 0;
+  let inserted = 0;
+  for (const rawRow of rows) {
+    const row = { ...rawRow };
+    for (const col of USER_REF_COLUMNS) {
+      if (col in row && row[col] != null) {
+        const uid = Number(row[col]);
+        if (!validUserIds.has(uid)) {
+          row[col] = NOT_NULL_USER_REF_COLUMNS.has(col) ? fallbackActorId : null;
+        }
+      }
+    }
+    if ("recipient_user_id" in row && row.recipient_user_id != null && !validUserIds.has(Number(row.recipient_user_id))) {
+      continue;
+    }
+    if (tableName === "daily_reports" && row.approved_by != null && row.submitted_by != null && Number(row.approved_by) === Number(row.submitted_by)) {
+      row.approved_by = null;
+    }
+    if (tableName === "excel_sync_jobs" && row.pre_import_backup_id != null) {
+      const bExists = await tx.queryOne(`SELECT id FROM backup_records WHERE id = $1`, [Number(row.pre_import_backup_id)]);
+      if (!bExists) row.pre_import_backup_id = null;
+    }
+    const keys = Object.keys(row).filter((k) => /^[a-zA-Z0-9_]+$/.test(k));
+    if (keys.length === 0) continue;
+    const colsSql = keys.join(", ");
+    const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(", ");
+    const values = keys.map((k) => row[k] === void 0 ? null : row[k]);
+    await tx.execute(`INSERT INTO ${tableName} (${colsSql}) VALUES (${placeholders})`, values);
+    inserted++;
+  }
+  return inserted;
+}
+async function executeRestoreTransaction(db, snapshot, actorId, options) {
+  let tablesRestored = 0;
+  let rowsRestored = 0;
+  await db.transaction(async (tx) => {
+    const existingAssignments = await tx.query(`SELECT * FROM user_geographical_assignments`);
+    for (const tbl of RESTORE_DELETE_ORDER) {
+      if (Array.isArray(snapshot[tbl])) {
+        await tx.execute(`DELETE FROM ${tbl}`);
+      } else if (tbl === "user_geographical_assignments" && Array.isArray(snapshot.woredas)) {
+        await tx.execute(`DELETE FROM user_geographical_assignments`);
+      }
+    }
+    const currentUsers = await tx.query(`SELECT id, username, email FROM users`);
+    const existingById = new Set(currentUsers.map((u) => Number(u.id)));
+    const existingByName = new Set(currentUsers.map((u) => u.username.toLowerCase()));
+    const existingByEmail = new Set(currentUsers.map((u) => u.email.toLowerCase()));
+    if (Array.isArray(snapshot.users)) {
+      for (const u of snapshot.users) {
+        const uid = Number(u.id);
+        const uname = String(u.username || "").toLowerCase();
+        const uemail = String(u.email || "").toLowerCase();
+        if (existingById.has(uid) || existingByName.has(uname) || existingByEmail.has(uemail)) continue;
+        if (!u.password_hash) continue;
+        const safeUser = {
+          ...u,
+          invitation_status: u.invitation_status || "ACTIVATED"
+        };
+        await insertRowsSanitized(tx, "users", [safeUser], existingById, actorId);
+        existingById.add(uid);
+        existingByName.add(uname);
+        existingByEmail.add(uemail);
+        rowsRestored++;
+      }
+    }
+    const validUserIds = new Set((await tx.query(`SELECT id FROM users`)).map((u) => Number(u.id)));
+    for (const tbl of RESTORE_INSERT_ORDER) {
+      const rows = snapshot[tbl];
+      if (Array.isArray(rows)) {
+        const count = await insertRowsSanitized(tx, tbl, rows, validUserIds, actorId);
+        tablesRestored++;
+        rowsRestored += count;
+      }
+    }
+    const validRegionIds = new Set((await tx.query(`SELECT id FROM regions`)).map((r) => Number(r.id)));
+    const validZoneIds = new Set((await tx.query(`SELECT id FROM zones`)).map((z) => Number(z.id)));
+    const validWoredaIds = new Set((await tx.query(`SELECT id FROM woredas`)).map((w) => Number(w.id)));
+    const validSettlementIds = new Set((await tx.query(`SELECT id FROM settlements`)).map((s) => Number(s.id)));
+    const assignSource = Array.isArray(snapshot.user_geographical_assignments) ? snapshot.user_geographical_assignments : existingAssignments;
+    const assignedUsersFromSource = /* @__PURE__ */ new Set();
+    for (const ga of assignSource) {
+      const uid = Number(ga.user_id);
+      if (!validUserIds.has(uid)) continue;
+      if (ga.region_id != null && !validRegionIds.has(Number(ga.region_id))) continue;
+      if (ga.zone_id != null && !validZoneIds.has(Number(ga.zone_id))) continue;
+      if (ga.woreda_id != null && !validWoredaIds.has(Number(ga.woreda_id))) continue;
+      if (ga.settlement_id != null && !validSettlementIds.has(Number(ga.settlement_id))) continue;
+      await insertRowsSanitized(tx, "user_geographical_assignments", [ga], validUserIds, actorId);
+      assignedUsersFromSource.add(uid);
+      rowsRestored++;
+    }
+    for (const preserved of existingAssignments) {
+      const uid = Number(preserved.user_id);
+      if (validUserIds.has(uid) && !assignedUsersFromSource.has(uid)) {
+        if (preserved.scope_level === "NATIONAL") {
+          await insertRowsSanitized(tx, "user_geographical_assignments", [{ ...preserved, id: void 0 }], validUserIds, actorId);
+        }
+      }
+    }
+    if (Array.isArray(snapshot.user_invitations)) {
+      const filteredInv = snapshot.user_invitations.filter(
+        (inv) => validUserIds.has(Number(inv.user_id))
+      );
+      rowsRestored += await insertRowsSanitized(tx, "user_invitations", filteredInv, validUserIds, actorId);
+      tablesRestored++;
+    }
+    if (Array.isArray(snapshot.branding_history)) {
+      rowsRestored += await insertRowsSanitized(
+        tx,
+        "branding_history",
+        snapshot.branding_history,
+        validUserIds,
+        actorId
+      );
+      tablesRestored++;
+    }
+    if (Array.isArray(snapshot.notifications)) {
+      rowsRestored += await insertRowsSanitized(
+        tx,
+        "notifications",
+        snapshot.notifications,
+        validUserIds,
+        actorId
+      );
+      tablesRestored++;
+    }
+    if (options?.simulateFailure) {
+      throw new Error("Simulated restore transaction failure for rollback verification.");
+    }
+    if (tx.dialect === "postgres") {
+      const seqTables = [
+        ...RESTORE_INSERT_ORDER,
+        "users",
+        "user_geographical_assignments",
+        "user_invitations",
+        "branding_history",
+        "notifications"
+      ];
+      for (const tbl of seqTables) {
+        if (["system_settings", "email_notification_settings", "email_templates", "schema_migrations"].includes(tbl)) continue;
+        await tx.execute(`SELECT setval(pg_get_serial_sequence('${tbl}', 'id'), COALESCE((SELECT MAX(id) FROM ${tbl}), 1), true)`).catch(() => void 0);
+      }
+    }
+  });
+  return { tablesRestored, rowsRestored };
+}
+async function verifyDatabaseIntegrity(db) {
+  const details = [];
+  if (db.dialect === "sqlite") {
+    const ic = await db.query(`PRAGMA integrity_check`);
+    if (!ic.length || ic[0].integrity_check !== "ok") {
+      details.push(`SQLite integrity_check failed: ${JSON.stringify(ic)}`);
+    }
+    const fkc = await db.query(`PRAGMA foreign_key_check`);
+    if (fkc.length > 0) {
+      details.push(`SQLite foreign_key_check reported ${fkc.length} constraint violation(s).`);
+    }
+  }
+  const regionsCnt = await db.queryOne(`SELECT COUNT(*) AS cnt FROM regions`);
+  const rolesCnt = await db.queryOne(`SELECT COUNT(*) AS cnt FROM roles`);
+  const superAdminCnt = await db.queryOne(
+    `SELECT COUNT(*) AS cnt FROM users u JOIN roles r ON r.id = u.role_id WHERE r.code = 'SUPER_ADMIN' AND u.is_active = 1`
+  );
+  if (Number(regionsCnt?.cnt || 0) === 0) details.push("Post-restore check failed: regions table is empty.");
+  if (Number(rolesCnt?.cnt || 0) === 0) details.push("Post-restore check failed: roles table is empty.");
+  if (Number(superAdminCnt?.cnt || 0) === 0) details.push("Post-restore check failed: no active SUPER_ADMIN user exists.");
+  return { ok: details.length === 0, details };
+}
+async function restoreSnapshotSafely(db, snapshot, options) {
+  const validation = validateBackupPayload(db, snapshot, {
+    expectedChecksum: options.expectedChecksum,
+    actualChecksum: options.actualChecksum
+  });
+  if (!validation.valid) {
+    throw new Error(`Backup validation failed: ${validation.errors.join(" ")}`);
+  }
+  const preBackup = await createSnapshotFile(
+    db,
+    options.actorId,
+    options.actorUsername,
+    "PRE_RESTORE_SAFETY",
+    "Automatic pre-restore safety snapshot before database restoration"
+  );
+  try {
+    const outcome = await executeRestoreTransaction(db, snapshot, options.actorId, {
+      simulateFailure: options.simulateFailure
+    });
+    const integrity = await verifyDatabaseIntegrity(db);
+    if (!integrity.ok) {
+      throw new Error(`Post-restore integrity verification failed: ${integrity.details.join(" ")}`);
+    }
+    return {
+      tablesRestored: outcome.tablesRestored,
+      rowsRestored: outcome.rowsRestored,
+      preRestoreBackupFile: preBackup.fileName,
+      validation,
+      integrityCheckOk: true
+    };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : "Unknown restore failure";
+    let rollbackSucceeded = false;
+    let rollbackError = null;
+    try {
+      await executeRestoreTransaction(db, preBackup.snapshot, options.actorId);
+      const postRollbackCheck = await verifyDatabaseIntegrity(db);
+      if (!postRollbackCheck.ok) {
+        throw new Error(postRollbackCheck.details.join(" "));
+      }
+      rollbackSucceeded = true;
+    } catch (rbErr) {
+      rollbackError = rbErr instanceof Error ? rbErr.message : "Rollback error";
+    }
+    await recordAuditLog(db, {
+      actorUserId: options.actorId,
+      actorUsername: options.actorUsername,
+      action: rollbackSucceeded ? "DATABASE_RESTORE_FAILED_ROLLED_BACK" : "DATABASE_RESTORE_CRITICAL_FAILURE",
+      entityType: "backup_records",
+      entityId: preBackup.id,
+      afterState: {
+        error: errMsg,
+        rollbackSucceeded,
+        rollbackError,
+        safetyBackupFile: preBackup.fileName
+      }
+    }).catch(() => void 0);
+    if (rollbackSucceeded) {
+      throw new Error(
+        `Restore aborted (${errMsg}). Database was automatically rolled back cleanly to pre-restore snapshot "${preBackup.fileName}".`
+      );
+    }
+    throw new Error(
+      `Restore failed (${errMsg}) and automatic rollback encountered an error (${rollbackError}). Safety snapshot retained at "${preBackup.fileName}".`
+    );
+  }
+}
+async function getBackupScheduleConfig(db) {
+  const row = await db.queryOne(
+    `SELECT value_json FROM system_settings WHERE key = 'backup_schedule_config'`
+  );
+  if (!row) return { ...DEFAULT_SCHEDULE_CONFIG };
+  try {
+    const parsed = JSON.parse(row.value_json);
+    return {
+      enabled: Boolean(parsed.enabled),
+      intervalHours: Math.max(1, Math.min(720, Number(parsed.intervalHours || 24))),
+      retentionCount: Math.max(1, Math.min(100, Number(parsed.retentionCount || 15))),
+      lastRunAt: parsed.lastRunAt || null,
+      nextRunAt: parsed.nextRunAt || null
+    };
+  } catch {
+    return { ...DEFAULT_SCHEDULE_CONFIG };
+  }
+}
+async function saveBackupScheduleConfig(db, config, actorId) {
+  const existing = await getBackupScheduleConfig(db);
+  const intervalHours = Math.max(1, Math.min(720, Number(config.intervalHours ?? existing.intervalHours)));
+  const retentionCount = Math.max(1, Math.min(100, Number(config.retentionCount ?? existing.retentionCount)));
+  const enabled = config.enabled !== void 0 ? Boolean(config.enabled) : existing.enabled;
+  const lastRunAt = config.lastRunAt !== void 0 ? config.lastRunAt : existing.lastRunAt;
+  const nextRunAt = enabled ? new Date((lastRunAt ? new Date(lastRunAt).getTime() : Date.now()) + intervalHours * 3600 * 1e3).toISOString() : null;
+  const finalCfg = {
+    enabled,
+    intervalHours,
+    retentionCount,
+    lastRunAt,
+    nextRunAt
+  };
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const existsRow = await db.queryOne(`SELECT key FROM system_settings WHERE key = 'backup_schedule_config'`);
+  if (existsRow) {
+    await db.execute(
+      `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = 'backup_schedule_config'`,
+      [JSON.stringify(finalCfg), actorId, now]
+    );
+  } else {
+    await db.execute(
+      `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
+       VALUES ('backup_schedule_config', $1, 'Automated scheduled backup configuration', $2, $3)`,
+      [JSON.stringify(finalCfg), actorId, now]
+    );
+  }
+  return finalCfg;
+}
+async function runScheduledBackupIfDue(db, force = false, actorId = null, actorUsername = "system-scheduler") {
+  if (process.env.ENABLE_BACKUP?.toLowerCase() === "false") return null;
+  const cfg = await getBackupScheduleConfig(db);
+  if (!force && !cfg.enabled) return null;
+  const due = force || !cfg.lastRunAt || Date.now() - new Date(cfg.lastRunAt).getTime() >= cfg.intervalHours * 3600 * 1e3;
+  if (!due) return null;
+  const created = await createSnapshotFile(
+    db,
+    actorId,
+    actorUsername,
+    "AUTOMATIC_SCHEDULED",
+    force ? "Scheduled backup executed immediately by Super Administrator" : "Automatic scheduled OHB-PCMS database backup",
+    true
+  );
+  const autoRows = await db.query(
+    `SELECT id, file_name FROM backup_records WHERE backup_type = 'AUTOMATIC_SCHEDULED' ORDER BY created_at DESC, id DESC`
+  );
+  if (autoRows.length > cfg.retentionCount) {
+    const toDelete = autoRows.slice(cfg.retentionCount);
+    for (const old of toDelete) {
+      const safeName = path7.basename(old.file_name);
+      const fullPath = path7.resolve(getBackupDir(), safeName);
+      if (fs7.existsSync(fullPath)) fs7.unlinkSync(fullPath);
+      await db.execute(`DELETE FROM backup_records WHERE id = $1`, [old.id]);
+    }
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const nextRunAt = cfg.enabled ? new Date(Date.now() + cfg.intervalHours * 3600 * 1e3).toISOString() : null;
+  const nextCfg = { ...cfg, lastRunAt: now, nextRunAt };
+  await db.execute(`UPDATE system_settings SET value_json = $1, updated_at = $2 WHERE key = 'backup_schedule_config'`, [
+    JSON.stringify(nextCfg),
+    now
+  ]).catch(() => void 0);
+  await recordAuditLog(db, {
+    actorUserId: actorId,
+    actorUsername,
+    action: "DATABASE_AUTOMATIC_BACKUP_CREATED",
+    entityType: "backup_records",
+    entityId: created.id,
+    afterState: { fileName: created.fileName, checksum: created.checksum, sizeBytes: created.sizeBytes }
+  });
+  return created;
+}
+async function getBackupHealth(db) {
+  const lastSuccess = await db.queryOne(
+    `SELECT id, backup_type, file_name, size_bytes, checksum_sha256, validation_status, created_at
+     FROM backup_records
+     WHERE status = 'COMPLETED'
+     ORDER BY created_at DESC, id DESC LIMIT 1`
+  );
+  const stats = await db.queryOne(
+    `SELECT COUNT(*) AS total_count,
+            SUM(CASE WHEN status <> 'COMPLETED' OR validation_status = 'FAILED' THEN 1 ELSE 0 END) AS failed_count,
+            SUM(CASE WHEN validation_status = 'VALIDATED' THEN 1 ELSE 0 END) AS validated_count
+     FROM backup_records`
+  );
+  const schedule = await getBackupScheduleConfig(db);
+  const migrations = await db.query(
+    `SELECT version, name, applied_at FROM schema_migrations ORDER BY version`
+  );
+  let healthStatus = "HEALTHY";
+  let healthMessage = "Database backup archive is verified and up to date.";
+  if (!lastSuccess) {
+    healthStatus = "CRITICAL";
+    healthMessage = "No completed backup snapshot exists yet. Create a manual snapshot immediately.";
+  } else {
+    const safeName = path7.basename(lastSuccess.file_name);
+    const existsOnDisk = fs7.existsSync(path7.resolve(getBackupDir(), safeName));
+    const ageHours = (Date.now() - new Date(lastSuccess.created_at).getTime()) / 36e5;
+    if (!existsOnDisk) {
+      healthStatus = "CRITICAL";
+      healthMessage = `Latest backup file "${safeName}" is missing from disk.`;
+    } else if (lastSuccess.validation_status === "FAILED" || Number(stats?.failed_count || 0) > 0) {
+      healthStatus = "WARNING";
+      healthMessage = "One or more backup records failed validation or integrity checks.";
+    } else if (ageHours > 168) {
+      healthStatus = "WARNING";
+      healthMessage = "Last successful backup is more than 7 days old.";
+    }
+  }
+  return {
+    healthStatus,
+    healthMessage,
+    lastSuccessfulBackup: lastSuccess || null,
+    totalBackups: Number(stats?.total_count || 0),
+    failedBackups: Number(stats?.failed_count || 0),
+    validatedBackups: Number(stats?.validated_count || 0),
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    dialect: db.dialect,
+    migrations,
+    schedule
+  };
+}
+var backupSchedulerHandle = null;
+function startScheduledBackupWorker(db) {
+  if (backupSchedulerHandle) return;
+  if (process.env.ENABLE_BACKUP?.toLowerCase() === "false") return;
+  backupSchedulerHandle = setInterval(() => {
+    void runScheduledBackupIfDue(db, false).catch((err) => {
+      if (process.env.DEBUG === "true") {
+        console.error("[Backup Scheduler Error]", err);
+      }
+    });
+  }, 15 * 60 * 1e3);
+  if (typeof backupSchedulerHandle.unref === "function") {
+    backupSchedulerHandle.unref();
+  }
+}
+
+// server/routes/systemAdmin.ts
 var restoreUpload = multer2({
   storage: multer2.memoryStorage(),
   limits: { fileSize: 50 * 1024 * 1024 }
@@ -8680,249 +10524,31 @@ function rowsToCsv(rows) {
   };
   return [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\n");
 }
-async function buildCompleteSnapshotPayload(db, actorUsername) {
+function loadBackupSnapshotFromDisk(fileName, expectedChecksum) {
+  const safeName = path8.basename(fileName);
+  const fullPath = path8.resolve(getBackupDir(), safeName);
+  const resolvedBackupDir = path8.resolve(getBackupDir());
+  if (!fullPath.startsWith(resolvedBackupDir + path8.sep) && fullPath !== resolvedBackupDir) {
+    throw new Error("Invalid backup file path.");
+  }
+  if (!fs8.existsSync(fullPath)) {
+    throw new Error("Backup file no longer exists on disk.");
+  }
+  const raw = fs8.readFileSync(fullPath, "utf8");
+  const actualChecksum = crypto6.createHash("sha256").update(raw).digest("hex");
+  let snapshot;
+  try {
+    snapshot = JSON.parse(raw);
+  } catch {
+    throw new Error("Corrupted backup archive: file is not valid JSON.");
+  }
   return {
-    metadata: {
-      app: "OHB-PCMS",
-      schemaVersion: 2,
-      dialect: db.dialect,
-      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-      createdBy: actorUsername,
-      note: "Complete OHB-PCMS backup including administrative reports, vaccination data, teams, vaccines, surveillance, security areas, geography, campaigns, roles, user accounts, branding, and system configurations."
-    },
-    regions: await db.query(`SELECT * FROM regions ORDER BY id`),
-    zones: await db.query(`SELECT * FROM zones ORDER BY id`),
-    woredas: await db.query(`SELECT * FROM woredas ORDER BY id`),
-    settlements: await db.query(`SELECT * FROM settlements ORDER BY id`),
-    roles: await db.query(`SELECT * FROM roles ORDER BY id`),
-    permissions: await db.query(`SELECT * FROM permissions ORDER BY id`),
-    role_permissions: await db.query(`SELECT * FROM role_permissions`),
-    users: await db.query(
-      `SELECT id, username, email, full_name, phone_number, password_hash, role_id, is_active, must_change_password, last_login_at, created_at, updated_at FROM users ORDER BY id`
-    ),
-    user_geographical_assignments: await db.query(`SELECT * FROM user_geographical_assignments ORDER BY id`),
-    campaign_years: await db.query(`SELECT * FROM campaign_years ORDER BY id`),
-    campaigns: await db.query(`SELECT * FROM campaigns ORDER BY id`),
-    campaign_rounds: await db.query(`SELECT * FROM campaign_rounds ORDER BY id`),
-    campaign_days: await db.query(`SELECT * FROM campaign_days ORDER BY id`),
-    campaign_targets: await db.query(`SELECT * FROM campaign_targets ORDER BY id`),
-    import_batches: await db.query(`SELECT * FROM import_batches ORDER BY id`),
-    excel_sync_jobs: await db.query(`SELECT * FROM excel_sync_jobs ORDER BY id`),
-    excel_sync_changes: await db.query(`SELECT * FROM excel_sync_changes ORDER BY id`),
-    daily_reports: await db.query(`SELECT * FROM daily_reports ORDER BY id`),
-    vaccination_records: await db.query(`SELECT * FROM vaccination_records ORDER BY id`),
-    report_submissions: await db.query(`SELECT * FROM report_submissions ORDER BY id`),
-    report_approvals: await db.query(`SELECT * FROM report_approvals ORDER BY id`),
-    report_correction_requests: await db.query(`SELECT * FROM report_correction_requests ORDER BY id`),
-    vaccine_inventory: await db.query(`SELECT * FROM vaccine_inventory ORDER BY id`),
-    vaccine_transactions: await db.query(`SELECT * FROM vaccine_transactions ORDER BY id`),
-    surveillance_alerts: await db.query(`SELECT * FROM surveillance_alerts ORDER BY id`),
-    security_affected_areas: await db.query(`SELECT * FROM security_affected_areas ORDER BY id`),
-    zero_dose_records: await db.query(`SELECT * FROM zero_dose_records ORDER BY id`),
-    under_vaccinated_records: await db.query(`SELECT * FROM under_vaccinated_records ORDER BY id`),
-    vaccination_teams: await db.query(`SELECT * FROM vaccination_teams ORDER BY id`),
-    social_mobilization_records: await db.query(`SELECT * FROM social_mobilization_records ORDER BY id`),
-    operational_alerts: await db.query(`SELECT * FROM operational_alerts ORDER BY id`),
-    system_settings: await db.query(`SELECT * FROM system_settings ORDER BY key`),
-    branding_settings: await db.query(`SELECT * FROM branding_settings ORDER BY id`),
-    branding_assets: await db.query(`SELECT * FROM branding_assets ORDER BY id`),
-    branding_history: await db.query(`SELECT * FROM branding_history ORDER BY id`),
-    role_settings_visibility: await db.query(`SELECT * FROM role_settings_visibility ORDER BY id`),
-    smtp_configurations: await db.query(`SELECT * FROM smtp_configurations ORDER BY id`),
-    email_notification_settings: await db.query(`SELECT * FROM email_notification_settings ORDER BY event_key`),
-    email_templates: await db.query(`SELECT * FROM email_templates ORDER BY event_key`),
-    notifications: await db.query(`SELECT * FROM notifications ORDER BY id`),
-    audit_logs: await db.query(`SELECT * FROM audit_logs ORDER BY id`)
+    safeName,
+    fullPath,
+    actualChecksum,
+    expectedChecksum: expectedChecksum || null,
+    snapshot
   };
-}
-async function createSnapshotFile(db, actorId, actorUsername, backupType, notes) {
-  const backupDir = getBackupDir();
-  fs6.mkdirSync(backupDir, { recursive: true });
-  const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
-  const fileName = `ohb_pcms_full_backup_${stamp}.json`;
-  const filePath = path6.join(backupDir, fileName);
-  const snapshot = await buildCompleteSnapshotPayload(db, actorUsername);
-  const payloadText = JSON.stringify(snapshot, null, 2);
-  fs6.writeFileSync(filePath, payloadText, "utf8");
-  const checksum = crypto4.createHash("sha256").update(payloadText).digest("hex");
-  const sizeBytes = Buffer.byteLength(payloadText, "utf8");
-  const id = await db.insertReturningId(
-    `INSERT INTO backup_records (backup_type, file_name, checksum_sha256, size_bytes, status, triggered_by, notes)
-     VALUES ($1, $2, $3, $4, 'COMPLETED', $5, $6)`,
-    [backupType, fileName, checksum, sizeBytes, actorId, notes]
-  );
-  return { id, fileName, filePath, checksum, sizeBytes, snapshot };
-}
-var RESTORE_DELETE_ORDER = [
-  "report_approvals",
-  "report_correction_requests",
-  "report_submissions",
-  "vaccination_records",
-  "vaccine_inventory",
-  "vaccine_transactions",
-  "surveillance_alerts",
-  "zero_dose_records",
-  "under_vaccinated_records",
-  "vaccination_teams",
-  "social_mobilization_records",
-  "operational_alerts",
-  "security_affected_areas",
-  "daily_reports",
-  "excel_sync_changes",
-  "excel_sync_jobs",
-  "import_batches",
-  "campaign_targets",
-  "campaign_days",
-  "campaign_rounds",
-  "campaigns",
-  "campaign_years",
-  "settlements",
-  "woredas",
-  "zones",
-  "regions",
-  "role_settings_visibility",
-  "branding_history",
-  "branding_assets",
-  "branding_settings",
-  "smtp_configurations",
-  "email_templates",
-  "email_notification_settings",
-  "notifications",
-  "system_settings"
-];
-var RESTORE_INSERT_ORDER = [
-  "system_settings",
-  "email_notification_settings",
-  "email_templates",
-  "smtp_configurations",
-  "branding_settings",
-  "branding_assets",
-  "role_settings_visibility",
-  "regions",
-  "zones",
-  "woredas",
-  "settlements",
-  "campaign_years",
-  "campaigns",
-  "campaign_rounds",
-  "campaign_days",
-  "campaign_targets",
-  "import_batches",
-  "excel_sync_jobs",
-  "excel_sync_changes",
-  "daily_reports",
-  "security_affected_areas",
-  "operational_alerts",
-  "social_mobilization_records",
-  "vaccination_teams",
-  "under_vaccinated_records",
-  "zero_dose_records",
-  "surveillance_alerts",
-  "vaccine_transactions",
-  "vaccine_inventory",
-  "vaccination_records",
-  "report_submissions",
-  "report_correction_requests",
-  "report_approvals"
-];
-async function insertRowsIntoTable(tx, tableName, rows) {
-  if (!Array.isArray(rows) || rows.length === 0) return 0;
-  let inserted = 0;
-  for (const row of rows) {
-    const keys = Object.keys(row).filter((k) => /^[a-zA-Z0-9_]+$/.test(k));
-    if (keys.length === 0) continue;
-    const colsSql = keys.join(", ");
-    const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(", ");
-    const values = keys.map((k) => row[k] === void 0 ? null : row[k]);
-    await tx.execute(`INSERT INTO ${tableName} (${colsSql}) VALUES (${placeholders})`, values);
-    inserted++;
-  }
-  return inserted;
-}
-async function applySnapshotRestore(db, snapshot, actorId, actorUsername) {
-  const meta = snapshot.metadata;
-  if (!meta || meta.app !== "OHB-PCMS") {
-    throw new Error("Invalid backup archive: missing OHB-PCMS metadata header.");
-  }
-  if (!Array.isArray(snapshot.regions) || !Array.isArray(snapshot.campaigns)) {
-    throw new Error("Backup snapshot is incomplete: missing core regions or campaigns datasets.");
-  }
-  const preBackup = await createSnapshotFile(
-    db,
-    actorId,
-    actorUsername,
-    "PRE_RESTORE_SAFETY",
-    "Automatic pre-restore safety snapshot"
-  );
-  let tablesRestored = 0;
-  let rowsRestored = 0;
-  await db.transaction(async (tx) => {
-    for (const tbl of RESTORE_DELETE_ORDER) {
-      if (Array.isArray(snapshot[tbl])) {
-        await tx.execute(`DELETE FROM ${tbl}`);
-      }
-    }
-    for (const tbl of RESTORE_INSERT_ORDER) {
-      const rows = snapshot[tbl];
-      if (Array.isArray(rows)) {
-        const count = await insertRowsIntoTable(tx, tbl, rows);
-        tablesRestored++;
-        rowsRestored += count;
-      }
-    }
-    if (Array.isArray(snapshot.users) && Array.isArray(snapshot.user_geographical_assignments)) {
-      const existingUsers = await tx.query(`SELECT id, username FROM users`);
-      const existingById = new Set(existingUsers.map((u) => Number(u.id)));
-      const existingByName = new Set(existingUsers.map((u) => u.username.toLowerCase()));
-      for (const u of snapshot.users) {
-        const uid = Number(u.id);
-        const uname = String(u.username || "").toLowerCase();
-        if (existingById.has(uid) || existingByName.has(uname)) continue;
-        if (!u.password_hash) continue;
-        await insertRowsIntoTable(tx, "users", [u]);
-        rowsRestored++;
-      }
-      for (const ga of snapshot.user_geographical_assignments) {
-        const uid = Number(ga.user_id);
-        if (existingById.has(uid)) continue;
-        const userExists = await tx.queryOne(`SELECT id FROM users WHERE id = $1`, [uid]);
-        if (userExists) {
-          await insertRowsIntoTable(tx, "user_geographical_assignments", [ga]);
-          rowsRestored++;
-        }
-      }
-    }
-    if (Array.isArray(snapshot.branding_history)) {
-      const validUserIds = new Set(
-        (await tx.query(`SELECT id FROM users`)).map((u) => Number(u.id))
-      );
-      const safeHistory = snapshot.branding_history.map((row) => ({
-        ...row,
-        actor_user_id: row.actor_user_id != null && validUserIds.has(Number(row.actor_user_id)) ? row.actor_user_id : actorId
-      }));
-      rowsRestored += await insertRowsIntoTable(tx, "branding_history", safeHistory);
-      tablesRestored++;
-    }
-    if (Array.isArray(snapshot.notifications)) {
-      const validUserIds = new Set(
-        (await tx.query(`SELECT id FROM users`)).map((u) => Number(u.id))
-      );
-      const safeNotes = snapshot.notifications.filter(
-        (row) => row.recipient_user_id != null && validUserIds.has(Number(row.recipient_user_id))
-      );
-      rowsRestored += await insertRowsIntoTable(tx, "notifications", safeNotes);
-      tablesRestored++;
-    }
-    if (tx.dialect === "postgres") {
-      for (const tbl of [...RESTORE_INSERT_ORDER, "users", "user_geographical_assignments", "branding_history", "notifications"]) {
-        if (["system_settings", "email_notification_settings", "email_templates"].includes(tbl)) continue;
-        await tx.execute(
-          `SELECT setval(pg_get_serial_sequence('${tbl}', 'id'), COALESCE((SELECT MAX(id) FROM ${tbl}), 1), true)`
-        ).catch(() => void 0);
-      }
-    }
-  });
-  return { tablesRestored, rowsRestored, preRestoreBackupFile: preBackup.fileName };
 }
 function registerSystemAdminRoutes(router, db) {
   router.get("/settings-visibility", requireSuperAdmin, async (_req, res) => {
@@ -8998,15 +10624,28 @@ function registerSystemAdminRoutes(router, db) {
   });
   router.get("/backups", requireSuperAdmin, async (_req, res) => {
     const backups = await db.query(
-      `SELECT br.*, u.full_name AS triggered_by_name
+      `SELECT br.*, COALESCE(u.full_name, 'System Scheduler') AS triggered_by_name
        FROM backup_records br
        LEFT JOIN users u ON u.id = br.triggered_by
-       ORDER BY br.created_at DESC, br.id DESC LIMIT 50`
+       ORDER BY br.created_at DESC, br.id DESC LIMIT 60`
     );
+    const enriched = backups.map((b) => {
+      const safeName = path8.basename(String(b.file_name || ""));
+      const existsOnDisk = safeName ? fs8.existsSync(path8.resolve(getBackupDir(), safeName)) : false;
+      let validationSummary = {};
+      try {
+        validationSummary = b.validation_summary_json ? JSON.parse(String(b.validation_summary_json)) : {};
+      } catch {
+        validationSummary = {};
+      }
+      return { ...b, existsOnDisk, validationSummary };
+    });
+    const health = await getBackupHealth(db);
     res.json({
-      backups,
+      backups: enriched,
       backupEnabled: process.env.ENABLE_BACKUP?.toLowerCase() !== "false",
-      dialect: db.dialect
+      dialect: db.dialect,
+      health
     });
   });
   router.post("/backups/snapshot", requireSuperAdmin, async (req, res) => {
@@ -9016,23 +10655,165 @@ function registerSystemAdminRoutes(router, db) {
       return;
     }
     const notes = String(req.body?.notes || "Complete Super Administrator system & campaign backup");
-    const created = await createSnapshotFile(db, actor.id, actor.username, "COMPLETE_FULL_BACKUP", notes);
+    const created = await createSnapshotFile(db, actor.id, actor.username, "COMPLETE_FULL_BACKUP", notes, false);
     await recordAuditLog(db, {
       actorUserId: actor.id,
       actorUsername: actor.username,
       action: "DATABASE_BACKUP_CREATED",
       entityType: "backup_records",
       entityId: created.id,
-      afterState: { fileName: created.fileName, checksum: created.checksum, sizeBytes: created.sizeBytes },
+      afterState: {
+        fileName: created.fileName,
+        checksum: created.checksum,
+        sizeBytes: created.sizeBytes,
+        totalRows: created.validation.totalRows
+      },
       req
     });
     res.status(201).json({
       id: created.id,
       fileName: created.fileName,
       checksum: created.checksum,
-      sizeBytes: created.sizeBytes
+      sizeBytes: created.sizeBytes,
+      validation: created.validation
     });
   });
+  router.put("/backups/schedule", requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const { enabled, intervalHours, retentionCount, runNow } = req.body ?? {};
+    const schedule = await saveBackupScheduleConfig(
+      db,
+      {
+        enabled: Boolean(enabled),
+        intervalHours: Number(intervalHours || 24),
+        retentionCount: Number(retentionCount || 15)
+      },
+      actor.id
+    );
+    let immediateBackup = null;
+    if (runNow) {
+      const created = await runScheduledBackupIfDue(db, true, actor.id, actor.username);
+      if (created) {
+        immediateBackup = { id: created.id, fileName: created.fileName, sizeBytes: created.sizeBytes };
+      }
+    }
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "BACKUP_SCHEDULE_UPDATED",
+      entityType: "system_settings",
+      afterState: { schedule, immediateBackup },
+      req
+    });
+    res.json({ ok: true, schedule: await getBackupHealth(db).then((h) => h.schedule), immediateBackup });
+  });
+  router.post("/backups/:id/validate", requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const backup = await db.queryOne(
+      `SELECT id, file_name, checksum_sha256 FROM backup_records WHERE id = $1`,
+      [Number(req.params.id)]
+    );
+    if (!backup) {
+      res.status(404).json({ detail: "Backup record not found." });
+      return;
+    }
+    try {
+      const loaded = loadBackupSnapshotFromDisk(backup.file_name, backup.checksum_sha256);
+      const report = validateBackupPayload(db, loaded.snapshot, {
+        expectedChecksum: loaded.expectedChecksum,
+        actualChecksum: loaded.actualChecksum
+      });
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const status = report.valid ? report.warnings.length > 0 ? "WARNINGS" : "VALIDATED" : "FAILED";
+      await db.execute(
+        `UPDATE backup_records
+         SET validation_status = $1, last_validated_at = $2, validation_summary_json = $3
+         WHERE id = $4`,
+        [
+          status,
+          now,
+          JSON.stringify({
+            totalRows: report.totalRows,
+            tablesCount: Object.keys(report.tableCounts).length,
+            errors: report.errors,
+            warnings: report.warnings
+          }),
+          backup.id
+        ]
+      );
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: "DATABASE_BACKUP_VALIDATED",
+        entityType: "backup_records",
+        entityId: backup.id,
+        afterState: { fileName: backup.file_name, validationStatus: status, valid: report.valid, totalRows: report.totalRows },
+        req
+      });
+      res.json({ ok: true, validationStatus: status, report });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Validation failed.";
+      await db.execute(
+        `UPDATE backup_records SET validation_status = 'FAILED', last_validated_at = $1, validation_summary_json = $2 WHERE id = $3`,
+        [(/* @__PURE__ */ new Date()).toISOString(), JSON.stringify({ errors: [msg], warnings: [] }), backup.id]
+      );
+      res.status(400).json({ detail: msg });
+    }
+  });
+  router.get("/backups/:id/preview", requireSuperAdmin, async (req, res) => {
+    const backup = await db.queryOne(
+      `SELECT id, file_name, checksum_sha256, created_at, backup_type FROM backup_records WHERE id = $1`,
+      [Number(req.params.id)]
+    );
+    if (!backup) {
+      res.status(404).json({ detail: "Backup record not found." });
+      return;
+    }
+    try {
+      const loaded = loadBackupSnapshotFromDisk(backup.file_name, backup.checksum_sha256);
+      const report = validateBackupPayload(db, loaded.snapshot, {
+        expectedChecksum: loaded.expectedChecksum,
+        actualChecksum: loaded.actualChecksum
+      });
+      res.json({
+        backupId: backup.id,
+        fileName: backup.file_name,
+        backupType: backup.backup_type,
+        createdAt: backup.created_at,
+        checksumSha256: loaded.actualChecksum,
+        report
+      });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : "Failed to load backup preview." });
+    }
+  });
+  router.post(
+    "/backups/preview-upload",
+    requireSuperAdmin,
+    restoreUpload.single("file"),
+    async (req, res) => {
+      if (!req.file) {
+        res.status(400).json({ detail: "Backup JSON file is required for preview." });
+        return;
+      }
+      const raw = req.file.buffer.toString("utf8");
+      const actualChecksum = crypto6.createHash("sha256").update(raw).digest("hex");
+      let snapshot;
+      try {
+        snapshot = JSON.parse(raw);
+      } catch {
+        res.status(400).json({ detail: "Uploaded file is not valid JSON." });
+        return;
+      }
+      const report = validateBackupPayload(db, snapshot, { actualChecksum });
+      res.json({
+        fileName: req.file.originalname,
+        sizeBytes: req.file.size,
+        checksumSha256: actualChecksum,
+        report
+      });
+    }
+  );
   router.get("/backups/:id/download", requireSuperAdmin, async (req, res) => {
     const backup = await db.queryOne(
       `SELECT id, file_name FROM backup_records WHERE id = $1`,
@@ -9043,14 +10824,14 @@ function registerSystemAdminRoutes(router, db) {
       return;
     }
     const format = String(req.query.format || "json").toLowerCase();
-    const safeName = path6.basename(backup.file_name);
-    const fullPath = path6.resolve(getBackupDir(), safeName);
-    if (!fs6.existsSync(fullPath)) {
+    const safeName = path8.basename(backup.file_name);
+    const fullPath = path8.resolve(getBackupDir(), safeName);
+    if (!fs8.existsSync(fullPath)) {
       res.status(404).json({ detail: "Backup file no longer exists on disk." });
       return;
     }
     if (format === "zip") {
-      const jsonRaw = fs6.readFileSync(fullPath, "utf8");
+      const jsonRaw = fs8.readFileSync(fullPath, "utf8");
       const parsed = JSON.parse(jsonRaw);
       const zipEntries = [
         { name: safeName, data: Buffer.from(jsonRaw, "utf8") }
@@ -9065,7 +10846,9 @@ function registerSystemAdminRoutes(router, db) {
         "vaccination_teams",
         "social_mobilization_records",
         "zero_dose_records",
-        "campaigns"
+        "campaigns",
+        "administrative_structure_units",
+        "administrative_unit_mappings"
       ];
       for (const t of csvTables) {
         if (Array.isArray(parsed[t])) {
@@ -9082,7 +10865,7 @@ function registerSystemAdminRoutes(router, db) {
     }
     if (format === "db" && db.dialect === "sqlite") {
       const sqlitePath = resolveSqliteDbPath();
-      if (!fs6.existsSync(sqlitePath)) {
+      if (!fs8.existsSync(sqlitePath)) {
         res.status(404).json({ detail: "Embedded SQLite database file unavailable." });
         return;
       }
@@ -9097,7 +10880,7 @@ function registerSystemAdminRoutes(router, db) {
   });
   router.post("/backups/:id/restore", requireSuperAdmin, async (req, res) => {
     const actor = req.authUser;
-    const { confirmationText } = req.body ?? {};
+    const { confirmationText, simulateFailure } = req.body ?? {};
     if (String(confirmationText || "").trim() !== "RESTORE_CONFIRMED") {
       res.status(400).json({ detail: 'Explicit confirmation phrase "RESTORE_CONFIRMED" is required.' });
       return;
@@ -9110,34 +10893,28 @@ function registerSystemAdminRoutes(router, db) {
       res.status(404).json({ detail: "Backup record not found." });
       return;
     }
-    const safeName = path6.basename(backup.file_name);
-    const fullPath = path6.resolve(getBackupDir(), safeName);
-    if (!fs6.existsSync(fullPath)) {
-      res.status(404).json({ detail: "Backup file missing on disk." });
-      return;
-    }
-    const raw = fs6.readFileSync(fullPath, "utf8");
-    const actualChecksum = crypto4.createHash("sha256").update(raw).digest("hex");
-    if (backup.checksum_sha256 && actualChecksum !== backup.checksum_sha256) {
-      res.status(400).json({ detail: "Backup integrity verification failed (SHA-256 mismatch)." });
-      return;
-    }
-    let snapshot;
     try {
-      snapshot = JSON.parse(raw);
-    } catch {
-      res.status(400).json({ detail: "Corrupted backup JSON archive." });
-      return;
-    }
-    try {
-      const outcome = await applySnapshotRestore(db, snapshot, actor.id, actor.username);
+      const loaded = loadBackupSnapshotFromDisk(backup.file_name, backup.checksum_sha256);
+      const outcome = await restoreSnapshotSafely(db, loaded.snapshot, {
+        actorId: actor.id,
+        actorUsername: actor.username,
+        expectedChecksum: loaded.expectedChecksum,
+        actualChecksum: loaded.actualChecksum,
+        simulateFailure: Boolean(simulateFailure)
+      });
       await recordAuditLog(db, {
         actorUserId: actor.id,
         actorUsername: actor.username,
         action: "DATABASE_RESTORED_FROM_BACKUP",
         entityType: "backup_records",
         entityId: backup.id,
-        afterState: { fileName: backup.file_name, ...outcome },
+        afterState: {
+          fileName: backup.file_name,
+          tablesRestored: outcome.tablesRestored,
+          rowsRestored: outcome.rowsRestored,
+          preRestoreBackupFile: outcome.preRestoreBackupFile,
+          integrityCheckOk: outcome.integrityCheckOk
+        },
         req
       });
       res.json({ ok: true, ...outcome });
@@ -9160,21 +10937,33 @@ function registerSystemAdminRoutes(router, db) {
         res.status(400).json({ detail: "Backup JSON file is required." });
         return;
       }
+      const raw = req.file.buffer.toString("utf8");
+      const actualChecksum = crypto6.createHash("sha256").update(raw).digest("hex");
       let snapshot;
       try {
-        snapshot = JSON.parse(req.file.buffer.toString("utf8"));
+        snapshot = JSON.parse(raw);
       } catch {
         res.status(400).json({ detail: "Uploaded file is not valid JSON." });
         return;
       }
       try {
-        const outcome = await applySnapshotRestore(db, snapshot, actor.id, actor.username);
+        const outcome = await restoreSnapshotSafely(db, snapshot, {
+          actorId: actor.id,
+          actorUsername: actor.username,
+          actualChecksum
+        });
         await recordAuditLog(db, {
           actorUserId: actor.id,
           actorUsername: actor.username,
           action: "DATABASE_RESTORED_FROM_UPLOAD",
           entityType: "backup_records",
-          afterState: { uploadedFilename: req.file.originalname, ...outcome },
+          afterState: {
+            uploadedFilename: req.file.originalname,
+            tablesRestored: outcome.tablesRestored,
+            rowsRestored: outcome.rowsRestored,
+            preRestoreBackupFile: outcome.preRestoreBackupFile,
+            integrityCheckOk: outcome.integrityCheckOk
+          },
           req
         });
         res.json({ ok: true, ...outcome });
@@ -9183,6 +10972,44 @@ function registerSystemAdminRoutes(router, db) {
       }
     }
   );
+  router.delete("/backups/:id", requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const backupId = Number(req.params.id);
+    const confirmBody = req.body ?? {};
+    if (confirmBody.confirm !== true && String(confirmBody.confirmationText || "").trim() !== "DELETE_BACKUP_CONFIRMED") {
+      res.status(400).json({ detail: "Explicit confirmation is required to delete a backup snapshot." });
+      return;
+    }
+    const backup = await db.queryOne(
+      `SELECT id, file_name, backup_type, size_bytes FROM backup_records WHERE id = $1`,
+      [backupId]
+    );
+    if (!backup) {
+      res.status(404).json({ detail: "Backup record not found." });
+      return;
+    }
+    const safeName = path8.basename(backup.file_name);
+    const backupDir = path8.resolve(getBackupDir());
+    const fullPath = path8.resolve(backupDir, safeName);
+    if ((fullPath.startsWith(backupDir + path8.sep) || fullPath === backupDir) && fs8.existsSync(fullPath)) {
+      fs8.unlinkSync(fullPath);
+    }
+    const pairedDbPath = path8.resolve(backupDir, safeName.replace(/\.json$/i, ".db"));
+    if (pairedDbPath !== fullPath && pairedDbPath.startsWith(backupDir + path8.sep) && fs8.existsSync(pairedDbPath)) {
+      fs8.unlinkSync(pairedDbPath);
+    }
+    await db.execute(`DELETE FROM backup_records WHERE id = $1`, [backupId]);
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "DATABASE_BACKUP_DELETED",
+      entityType: "backup_records",
+      entityId: backupId,
+      beforeState: backup,
+      req
+    });
+    res.json({ ok: true, deletedId: backupId, fileName: safeName });
+  });
   router.post("/data-reset", requireSuperAdmin, async (req, res) => {
     const actor = req.authUser;
     const { confirmationText, campaignId } = req.body ?? {};
@@ -9646,8 +11473,8 @@ function createAdminRouter(db) {
 }
 
 // server/routes/branding.ts
-import fs7 from "node:fs";
-import path7 from "node:path";
+import fs9 from "node:fs";
+import path9 from "node:path";
 import express7 from "express";
 import multer3 from "multer";
 var upload2 = multer3({
@@ -9713,7 +11540,7 @@ function createBrandingRouter(db) {
       return;
     }
     const safePath = resolveSafeBrandingAssetPath(row.relative_path || row.stored_filename);
-    if (!safePath || !fs7.existsSync(safePath)) {
+    if (!safePath || !fs9.existsSync(safePath)) {
       res.status(404).json({ detail: "Branding asset file missing on disk." });
       return;
     }
@@ -9926,8 +11753,8 @@ function createBrandingRouter(db) {
       const dir = getBrandingUploadDir();
       const checksum = sha256Buffer(validated.buffer);
       const storedFilename = `${rawSlot}_${checksum.slice(0, 12)}${validated.ext}`;
-      const diskPath = path7.resolve(dir, storedFilename);
-      if (!diskPath.startsWith(dir + path7.sep)) {
+      const diskPath = path9.resolve(dir, storedFilename);
+      if (!diskPath.startsWith(dir + path9.sep)) {
         res.status(400).json({ detail: "Invalid destination path." });
         return;
       }
@@ -9935,11 +11762,11 @@ function createBrandingRouter(db) {
         `SELECT stored_filename, relative_path, original_filename FROM branding_assets WHERE asset_slot = $1`,
         [rawSlot]
       );
-      fs7.writeFileSync(diskPath, validated.buffer);
+      fs9.writeFileSync(diskPath, validated.buffer);
       if (prevAsset && prevAsset.stored_filename !== storedFilename) {
         const oldPath = resolveSafeBrandingAssetPath(prevAsset.relative_path || prevAsset.stored_filename);
-        if (oldPath && fs7.existsSync(oldPath)) {
-          fs7.unlinkSync(oldPath);
+        if (oldPath && fs9.existsSync(oldPath)) {
+          fs9.unlinkSync(oldPath);
         }
       }
       const now = (/* @__PURE__ */ new Date()).toISOString();
@@ -10020,8 +11847,8 @@ function createBrandingRouter(db) {
     );
     if (prevAsset) {
       const diskPath = resolveSafeBrandingAssetPath(prevAsset.relative_path || prevAsset.stored_filename);
-      if (diskPath && fs7.existsSync(diskPath)) {
-        fs7.unlinkSync(diskPath);
+      if (diskPath && fs9.existsSync(diskPath)) {
+        fs9.unlinkSync(diskPath);
       }
       await db.execute(`DELETE FROM branding_assets WHERE asset_slot = $1`, [rawSlot]);
       await db.execute(
@@ -10053,8 +11880,8 @@ function createBrandingRouter(db) {
       );
       for (const a of assets) {
         const diskPath = resolveSafeBrandingAssetPath(a.relative_path || a.stored_filename);
-        if (diskPath && fs7.existsSync(diskPath)) {
-          fs7.unlinkSync(diskPath);
+        if (diskPath && fs9.existsSync(diskPath)) {
+          fs9.unlinkSync(diskPath);
         }
       }
       await db.execute(`DELETE FROM branding_assets`);
@@ -10147,7 +11974,7 @@ function createBrandingRouter(db) {
 }
 
 // server/routes/excelSync.ts
-import fs9 from "node:fs";
+import fs11 from "node:fs";
 import express8 from "express";
 import multer4 from "multer";
 
@@ -10843,24 +12670,24 @@ function detectBestDatasetType(columns, isOhbPositionalLayout) {
 }
 
 // server/services/excelSyncService.ts
-import fs8 from "node:fs";
-import path8 from "node:path";
+import fs10 from "node:fs";
+import path10 from "node:path";
 import ExcelJS4 from "exceljs";
-var EXCEL_SYNC_UPLOAD_DIR = path8.resolve(process.cwd(), process.env.UPLOAD_DIR || "./uploads", "excel_sync");
+var EXCEL_SYNC_UPLOAD_DIR = path10.resolve(process.cwd(), process.env.UPLOAD_DIR || "./uploads", "excel_sync");
 function ensureSyncUploadDir() {
-  fs8.mkdirSync(EXCEL_SYNC_UPLOAD_DIR, { recursive: true });
+  fs10.mkdirSync(EXCEL_SYNC_UPLOAD_DIR, { recursive: true });
   return EXCEL_SYNC_UPLOAD_DIR;
 }
 function resolveSafeSyncFilePath(storedPath) {
   const root = ensureSyncUploadDir();
-  const resolved = path8.resolve(root, path8.basename(storedPath));
-  if (!resolved.startsWith(root + path8.sep)) {
+  const resolved = path10.resolve(root, path10.basename(storedPath));
+  if (!resolved.startsWith(root + path10.sep)) {
     throw new Error("Unsafe file path rejected.");
   }
   return resolved;
 }
 function sanitizeUploadFilename(originalName) {
-  const base = path8.basename(originalName || "upload.xlsx");
+  const base = path10.basename(originalName || "upload.xlsx");
   return base.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 140) || "upload.xlsx";
 }
 async function loadGeoCache(db) {
@@ -11048,11 +12875,11 @@ async function createInitialSyncJob(db, params) {
   const uploadDir2 = ensureSyncUploadDir();
   const safeBase = sanitizeUploadFilename(params.fileName);
   const storedFileName = `${Date.now()}_${params.checksum.slice(0, 10)}_${safeBase}`;
-  const storedPath = path8.join(uploadDir2, storedFileName);
-  if (!storedPath.startsWith(uploadDir2 + path8.sep)) {
+  const storedPath = path10.join(uploadDir2, storedFileName);
+  if (!storedPath.startsWith(uploadDir2 + path10.sep)) {
     throw new Error("Unsafe upload storage path rejected.");
   }
-  fs8.writeFileSync(storedPath, params.fileBuffer);
+  fs10.writeFileSync(storedPath, params.fileBuffer);
   const primaryDataSheet = parsed.sheets.find((s) => !s.isSummarySheet) || parsed.sheets[0];
   const detectedDatasetType = params.datasetType && DATASET_DEFINITIONS[params.datasetType] ? params.datasetType : detectBestDatasetType(parsed.allColumns, primaryDataSheet.isOhbPositionalLayout);
   const auto = autoMapColumns(detectedDatasetType, parsed.allColumns, primaryDataSheet.isOhbPositionalLayout);
@@ -11104,10 +12931,10 @@ async function validateSyncJob(db, opts) {
   const conflictMode = ["INSERT_NEW", "UPDATE_EXISTING", "UPSERT"].includes(String(opts.conflictMode)) ? opts.conflictMode : String(job.conflict_mode || "UPSERT");
   const targetReportStatus = ["DRAFT", "SUBMITTED", "APPROVED"].includes(String(opts.targetReportStatus)) ? opts.targetReportStatus : String(job.target_report_status || "APPROVED");
   const fullPath = resolveSafeSyncFilePath(String(job.stored_file_path));
-  if (!fs8.existsSync(fullPath)) {
+  if (!fs10.existsSync(fullPath)) {
     throw new Error("Stored source Excel file is missing from server storage.");
   }
-  const fileBuf = fs8.readFileSync(fullPath);
+  const fileBuf = fs10.readFileSync(fullPath);
   const parsed = await parseUploadedSpreadsheet(fileBuf, String(job.file_ext));
   const selectedWorksheets = Array.isArray(opts.selectedWorksheets) && opts.selectedWorksheets.length > 0 ? opts.selectedWorksheets.map(String) : JSON.parse(String(job.selected_worksheets_json || "[]"));
   const wsSet = new Set(
@@ -12720,7 +14547,7 @@ function createExcelSyncRouter(db) {
     if (kind === "original") {
       try {
         const fullPath = resolveSafeSyncFilePath(String(job.stored_file_path));
-        if (!fs9.existsSync(fullPath)) {
+        if (!fs11.existsSync(fullPath)) {
           res.status(404).json({ detail: "Original uploaded file is no longer available on disk." });
           return;
         }
@@ -13517,7 +15344,7 @@ function createSurveillanceRouter(db) {
 }
 
 // server/routes/users.ts
-import crypto5 from "node:crypto";
+import crypto7 from "node:crypto";
 import express12 from "express";
 var VALID_SCOPES = /* @__PURE__ */ new Set(["NATIONAL", "REGION", "ZONE", "WOREDA", "SETTLEMENT"]);
 async function normalizeAndValidateAssignments(db, actor, roleCode, rawAssignments) {
@@ -13619,8 +15446,8 @@ function validateActorRoleGovernance(actor, requestedRoleCode) {
 }
 async function getTargetUserSnapshot(db, targetId) {
   const user = await db.queryOne(
-    `SELECT u.id, u.username, u.email, u.full_name, u.phone_number, u.role_id,
-            r.code AS role_code, r.name AS role_name, u.is_active
+    `SELECT u.id, u.username, u.email, u.full_name, u.phone_number, u.password_hash, u.role_id,
+            r.code AS role_code, r.name AS role_name, u.is_active, u.invitation_status, u.activated_at
      FROM users u
      JOIN roles r ON r.id = u.role_id
      WHERE u.id = $1`,
@@ -13639,6 +15466,32 @@ async function getTargetUserSnapshot(db, targetId) {
     [targetId]
   );
   return { ...user, assignments };
+}
+function resolveBaseAppUrl(req) {
+  return (process.env.APP_URL || `${req.protocol}://${req.get("host") || "localhost:3000"}`).replace(/\/$/, "");
+}
+function formatAssignmentsSummary(assignments) {
+  if (!assignments || assignments.length === 0) return "Oromia Regional Scope";
+  return assignments.map((a) => {
+    const level = a.scope_level || a.scopeLevel || "WOREDA";
+    if (level === "NATIONAL") return "National / Regional (All Oromia)";
+    if (level === "SETTLEMENT") return `Settlement: ${a.settlement_name || ""} (${a.woreda_name || ""}, ${a.zone_name || ""})`;
+    if (level === "WOREDA") return `Woreda: ${a.woreda_name || ""} (${a.zone_name || ""})`;
+    if (level === "ZONE") return `Zone: ${a.zone_name || ""}`;
+    return `Region: ${a.region_name || "Oromia"}`;
+  }).join("; ");
+}
+function computeEffectiveInvitationStatus(userRow, latestInv) {
+  if (Boolean(userRow.is_active) && (!userRow.invitation_status || userRow.invitation_status === "ACTIVATED")) {
+    return "ACTIVATED";
+  }
+  const rawStatus = latestInv?.status || userRow.invitation_status || "PENDING";
+  if ((rawStatus === "PENDING" || rawStatus === "SENT") && latestInv?.expires_at) {
+    if (new Date(latestInv.expires_at).getTime() <= Date.now()) {
+      return "EXPIRED";
+    }
+  }
+  return rawStatus;
 }
 async function actorCanManageTargetUser(db, actor, target) {
   if (actor.roleCode === "SUPER_ADMIN") return { ok: true };
@@ -13699,7 +15552,8 @@ function createUsersRouter(db) {
     const user = req.authUser;
     const users = await db.query(
       `SELECT u.id, u.username, u.email, u.full_name, u.phone_number, u.role_id,
-              r.code AS role_code, r.name AS role_name, u.is_active, u.last_login_at, u.created_at
+              r.code AS role_code, r.name AS role_name, u.is_active,
+              u.invitation_status, u.activated_at, u.last_login_at, u.created_at
        FROM users u
        JOIN roles r ON r.id = u.role_id
        ORDER BY u.id DESC`
@@ -13713,17 +15567,44 @@ function createUsersRouter(db) {
        LEFT JOIN woredas wr ON wr.id = uga.woreda_id
        LEFT JOIN settlements st ON st.id = uga.settlement_id`
     );
+    const latestInvitations = await db.query(
+      `SELECT id, user_id, status, expires_at, sent_at, activated_at, revoked_at, attempt_count, last_error, created_at
+       FROM user_invitations
+       ORDER BY id DESC`
+    );
     const assignMap = /* @__PURE__ */ new Map();
     for (const a of assignments) {
       const list = assignMap.get(a.user_id) ?? [];
       list.push(a);
       assignMap.set(a.user_id, list);
     }
-    let enriched = users.map((u) => ({
-      ...u,
-      is_active: Boolean(u.is_active),
-      assignments: assignMap.get(u.id) ?? []
-    }));
+    const latestInvMap = /* @__PURE__ */ new Map();
+    for (const inv of latestInvitations) {
+      if (!latestInvMap.has(inv.user_id)) {
+        latestInvMap.set(inv.user_id, inv);
+      }
+    }
+    let enriched = users.map((u) => {
+      const inv = latestInvMap.get(u.id) || null;
+      const effectiveInvitationStatus = computeEffectiveInvitationStatus(u, inv);
+      return {
+        ...u,
+        is_active: Boolean(u.is_active),
+        invitation_status: effectiveInvitationStatus,
+        invitation: inv ? {
+          id: inv.id,
+          status: effectiveInvitationStatus,
+          expires_at: inv.expires_at,
+          sent_at: inv.sent_at,
+          activated_at: inv.activated_at,
+          revoked_at: inv.revoked_at,
+          attempt_count: inv.attempt_count,
+          last_error: inv.last_error,
+          created_at: inv.created_at
+        } : null,
+        assignments: assignMap.get(u.id) ?? []
+      };
+    });
     if (!isNationalOrSuper(user)) {
       const myZones = new Set(user.assignments.map((a) => a.zone_id).filter(Boolean));
       const myWoredas = new Set(user.assignments.map((a) => a.woreda_id).filter(Boolean));
@@ -13739,44 +15620,65 @@ function createUsersRouter(db) {
   });
   router.post("/", requirePermission("user:manage"), async (req, res) => {
     const actor = req.authUser;
-    const { username, email, fullName, phoneNumber, password, roleCode, assignments } = req.body ?? {};
-    if (!username || !email || !fullName || !password || String(password).length < 8 || !roleCode) {
-      res.status(400).json({ detail: "Username, email, fullName, roleCode, and password (min 8 chars) are required." });
+    const { username, email, fullName, phoneNumber, roleCode, assignments, expirationHours } = req.body ?? {};
+    const cleanUsername = String(username || "").trim();
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const cleanFullName = String(fullName || "").trim();
+    const cleanRoleCode = String(roleCode || "").trim();
+    if (!cleanUsername || !cleanEmail || !cleanFullName || !cleanRoleCode) {
+      res.status(400).json({ detail: "Full name, username, official email address, and role are required." });
       return;
     }
-    const govError = validateActorRoleGovernance(actor, String(roleCode));
+    if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(cleanUsername)) {
+      res.status(400).json({ detail: "Username must be 3-40 characters using letters, numbers, dots, underscores, or hyphens." });
+      return;
+    }
+    if (!isValidEmail(cleanEmail)) {
+      res.status(400).json({ detail: "Enter a valid official email address." });
+      return;
+    }
+    const govError = validateActorRoleGovernance(actor, cleanRoleCode);
     if (govError) {
       res.status(403).json({ detail: govError });
       return;
     }
-    const role = await db.queryOne(`SELECT id FROM roles WHERE code = $1`, [String(roleCode)]);
+    const role = await db.queryOne(`SELECT id, name FROM roles WHERE code = $1`, [cleanRoleCode]);
     if (!role) {
-      res.status(400).json({ detail: `Unknown role code: ${roleCode}` });
+      res.status(400).json({ detail: `Unknown role code: ${cleanRoleCode}` });
       return;
     }
     const existing = await db.queryOne(
-      `SELECT id FROM users WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2)`,
-      [String(username).trim(), String(email).trim()]
+      `SELECT id, username, email, invitation_status FROM users WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2)`,
+      [cleanUsername, cleanEmail]
     );
     if (existing) {
-      res.status(409).json({ detail: "Username or email already exists." });
+      const sameEmail = existing.email.toLowerCase() === cleanEmail;
+      res.status(409).json({
+        detail: sameEmail ? `An account or pending invitation already exists for email "${cleanEmail}". Use Resend Invitation if the user has not activated yet.` : `Username "${cleanUsername}" is already taken.`
+      });
       return;
     }
-    const geoCheck = await normalizeAndValidateAssignments(db, actor, String(roleCode), assignments);
+    const geoCheck = await normalizeAndValidateAssignments(db, actor, cleanRoleCode, assignments);
     if (!geoCheck.ok) {
       res.status(geoCheck.status).json({ detail: geoCheck.detail });
       return;
     }
-    const newUserId = await db.transaction(async (tx) => {
+    const expHours = Math.max(1, Math.min(720, Number(expirationHours || process.env.INVITATION_EXPIRY_HOURS || 72)));
+    const expiresAt = new Date(Date.now() + expHours * 3600 * 1e3).toISOString();
+    const rawToken = crypto7.randomBytes(32).toString("base64url");
+    const tokenHash = sha256Hex(rawToken);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const pendingPlaceholderHash = `INVITE_PENDING:${crypto7.randomBytes(32).toString("hex")}`;
+    const created = await db.transaction(async (tx) => {
       const uid = await tx.insertReturningId(
-        `INSERT INTO users (username, email, full_name, phone_number, password_hash, role_id, is_active, must_change_password)
-         VALUES ($1, $2, $3, $4, $5, $6, 1, 1)`,
+        `INSERT INTO users (username, email, full_name, phone_number, password_hash, role_id, is_active, must_change_password, invitation_status)
+         VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 'PENDING')`,
         [
-          String(username).trim(),
-          String(email).trim().toLowerCase(),
-          String(fullName).trim(),
+          cleanUsername,
+          cleanEmail,
+          cleanFullName,
           phoneNumber ? String(phoneNumber).trim() : null,
-          hashPassword(String(password)),
+          pendingPlaceholderHash,
           role.id
         ]
       );
@@ -13787,28 +15689,236 @@ function createUsersRouter(db) {
           [uid, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, actor.id]
         );
       }
-      return uid;
+      const invId = await tx.insertReturningId(
+        `INSERT INTO user_invitations (
+          user_id, email, username, role_code, token_hash, status, expires_at, attempt_count, invited_by, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, 'PENDING', $6, 1, $7, $8, $8)`,
+        [uid, cleanEmail, cleanUsername, cleanRoleCode, tokenHash, expiresAt, actor.id, now]
+      );
+      return { uid, invId };
+    });
+    const snapshot = await getTargetUserSnapshot(db, created.uid);
+    const geoSummary = formatAssignmentsSummary(snapshot?.assignments || []);
+    const baseAppUrl = resolveBaseAppUrl(req);
+    const activationLink = `${baseAppUrl}/activate-account?token=${encodeURIComponent(rawToken)}`;
+    const emailRes = await sendUserInvitationEmail(db, {
+      recipientEmail: cleanEmail,
+      recipientName: cleanFullName,
+      username: cleanUsername,
+      roleName: role.name,
+      geoScope: geoSummary,
+      activationLink,
+      expiresAt,
+      expirationHours: expHours,
+      baseAppUrl,
+      triggeredByUserId: actor.id,
+      secretsToRedact: [rawToken]
+    });
+    const doneAt = (/* @__PURE__ */ new Date()).toISOString();
+    const finalStatus = emailRes.ok ? "SENT" : "FAILED";
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE user_invitations
+         SET status = $1, sent_at = $2, last_error = $3, updated_at = $4
+         WHERE id = $5`,
+        [finalStatus, emailRes.ok ? doneAt : null, emailRes.errorMessage || null, doneAt, created.invId]
+      );
+      await tx.execute(
+        `UPDATE users SET invitation_status = $1, updated_at = $2 WHERE id = $3`,
+        [finalStatus, doneAt, created.uid]
+      );
     });
     await recordAuditLog(db, {
       actorUserId: actor.id,
       actorUsername: actor.username,
-      action: "USER_CREATED",
-      entityType: "users",
-      entityId: newUserId,
-      afterState: { username, roleCode, assignments: geoCheck.assignments },
+      action: emailRes.ok ? "USER_INVITATION_CREATED_AND_SENT" : "USER_INVITATION_CREATED_EMAIL_FAILED",
+      entityType: "user_invitations",
+      entityId: created.invId,
+      afterState: {
+        userId: created.uid,
+        username: cleanUsername,
+        email: cleanEmail,
+        roleCode: cleanRoleCode,
+        expiresAt,
+        invitationStatus: finalStatus,
+        emailError: emailRes.errorMessage || null,
+        assignments: geoCheck.assignments
+      },
       req
     });
-    void sendEmailNotification(db, {
-      eventKey: "NEW_USER_CREATED",
-      recipients: [{ email: String(email).trim().toLowerCase(), name: String(fullName).trim() }],
-      variables: {
-        user_name: String(fullName).trim(),
-        username: String(username).trim()
+    res.status(201).json({
+      id: created.uid,
+      invitationId: created.invId,
+      invitationStatus: finalStatus,
+      emailSent: emailRes.ok,
+      emailError: emailRes.errorMessage,
+      expiresAt
+    });
+  });
+  router.get("/:id/invitation", requirePermission("user:read"), async (req, res) => {
+    const actor = req.authUser;
+    const targetId = Number(req.params.id);
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: "User not found." });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok && target.id !== actor.id) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
+    const invitations = await db.query(
+      `SELECT id, email, username, role_code, status, expires_at, sent_at, activated_at, revoked_at, attempt_count, last_error, created_at
+       FROM user_invitations
+       WHERE user_id = $1
+       ORDER BY id DESC LIMIT 10`,
+      [targetId]
+    );
+    const effective = invitations.map((inv) => ({
+      ...inv,
+      status: computeEffectiveInvitationStatus(target, inv)
+    }));
+    res.json({
+      user: {
+        id: target.id,
+        username: target.username,
+        email: target.email,
+        fullName: target.full_name,
+        roleCode: target.role_code,
+        roleName: target.role_name,
+        isActive: Boolean(target.is_active),
+        invitationStatus: computeEffectiveInvitationStatus(target, invitations[0] || null),
+        activatedAt: target.activated_at
       },
-      dedupKey: `user_created:${newUserId}`,
-      triggeredByUserId: actor.id
-    }).catch(() => void 0);
-    res.status(201).json({ id: newUserId });
+      invitations: effective
+    });
+  });
+  router.post("/:id/resend-invitation", requirePermission("user:manage"), async (req, res) => {
+    const actor = req.authUser;
+    const targetId = Number(req.params.id);
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: "User not found." });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
+    if (Boolean(target.is_active) && target.invitation_status === "ACTIVATED") {
+      res.status(400).json({ detail: "This user account is already activated. Use Password Reset if the user needs to change credentials." });
+      return;
+    }
+    const expHours = Math.max(1, Math.min(720, Number(req.body?.expirationHours || process.env.INVITATION_EXPIRY_HOURS || 72)));
+    const expiresAt = new Date(Date.now() + expHours * 3600 * 1e3).toISOString();
+    const rawToken = crypto7.randomBytes(32).toString("base64url");
+    const tokenHash = sha256Hex(rawToken);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const prevCountRow = await db.queryOne(
+      `SELECT COALESCE(MAX(attempt_count), 0) AS max_att FROM user_invitations WHERE user_id = $1`,
+      [targetId]
+    );
+    const nextAttempt = Number(prevCountRow?.max_att || 0) + 1;
+    const invId = await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE user_invitations
+         SET status = 'REVOKED', revoked_at = $1, updated_at = $1
+         WHERE user_id = $2 AND status IN ('PENDING','SENT','FAILED')`,
+        [now, targetId]
+      );
+      await tx.execute(
+        `UPDATE users SET is_active = 0, invitation_status = 'PENDING', updated_at = $1 WHERE id = $2`,
+        [now, targetId]
+      );
+      return tx.insertReturningId(
+        `INSERT INTO user_invitations (
+          user_id, email, username, role_code, token_hash, status, expires_at, attempt_count, invited_by, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, 'PENDING', $6, $7, $8, $9, $9)`,
+        [targetId, target.email, target.username, target.role_code, tokenHash, expiresAt, nextAttempt, actor.id, now]
+      );
+    });
+    const baseAppUrl = resolveBaseAppUrl(req);
+    const activationLink = `${baseAppUrl}/activate-account?token=${encodeURIComponent(rawToken)}`;
+    const geoSummary = formatAssignmentsSummary(target.assignments);
+    const emailRes = await sendUserInvitationEmail(db, {
+      recipientEmail: target.email,
+      recipientName: target.full_name,
+      username: target.username,
+      roleName: target.role_name,
+      geoScope: geoSummary,
+      activationLink,
+      expiresAt,
+      expirationHours: expHours,
+      baseAppUrl,
+      triggeredByUserId: actor.id,
+      secretsToRedact: [rawToken]
+    });
+    const doneAt = (/* @__PURE__ */ new Date()).toISOString();
+    const finalStatus = emailRes.ok ? "SENT" : "FAILED";
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE user_invitations SET status = $1, sent_at = $2, last_error = $3, updated_at = $4 WHERE id = $5`,
+        [finalStatus, emailRes.ok ? doneAt : null, emailRes.errorMessage || null, doneAt, invId]
+      );
+      await tx.execute(`UPDATE users SET invitation_status = $1, updated_at = $2 WHERE id = $3`, [finalStatus, doneAt, targetId]);
+    });
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: emailRes.ok ? "USER_INVITATION_RESENT" : "USER_INVITATION_RESEND_FAILED",
+      entityType: "user_invitations",
+      entityId: invId,
+      afterState: { userId: targetId, email: target.email, invitationStatus: finalStatus, emailError: emailRes.errorMessage || null },
+      req
+    });
+    res.json({
+      ok: emailRes.ok,
+      invitationId: invId,
+      invitationStatus: finalStatus,
+      emailSent: emailRes.ok,
+      emailError: emailRes.errorMessage,
+      expiresAt
+    });
+  });
+  router.post("/:id/revoke-invitation", requirePermission("user:manage"), async (req, res) => {
+    const actor = req.authUser;
+    const targetId = Number(req.params.id);
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: "User not found." });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
+    if (Boolean(target.is_active) && target.invitation_status === "ACTIVATED") {
+      res.status(400).json({ detail: "Cannot revoke invitation for an already activated user. Use Deactivate instead." });
+      return;
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE user_invitations
+         SET status = 'REVOKED', revoked_at = $1, updated_at = $1
+         WHERE user_id = $2 AND status IN ('PENDING','SENT','FAILED')`,
+        [now, targetId]
+      );
+      await tx.execute(`UPDATE users SET is_active = 0, invitation_status = 'REVOKED', updated_at = $1 WHERE id = $2`, [now, targetId]);
+    });
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "USER_INVITATION_REVOKED",
+      entityType: "users",
+      entityId: targetId,
+      afterState: { username: target.username, email: target.email },
+      req
+    });
+    res.json({ ok: true, invitationStatus: "REVOKED" });
   });
   router.put("/:id", requirePermission("user:manage"), async (req, res) => {
     const actor = req.authUser;
@@ -13907,6 +16017,12 @@ function createUsersRouter(db) {
     }
     const { isActive } = req.body ?? {};
     const activeInt = isActive ? 1 : 0;
+    if (activeInt === 1 && !String(target.password_hash || "").startsWith("scrypt:")) {
+      res.status(400).json({
+        detail: "This invited user has not completed account activation and password setup yet. Use Resend Invitation instead."
+      });
+      return;
+    }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     await db.transaction(async (tx) => {
       await tx.execute(`UPDATE users SET is_active = $1, updated_at = $2 WHERE id = $3`, [activeInt, now, targetId]);
@@ -13939,7 +16055,7 @@ function createUsersRouter(db) {
       res.status(manageCheck.status).json({ detail: manageCheck.detail });
       return;
     }
-    const rawToken = crypto5.randomBytes(24).toString("base64url");
+    const rawToken = crypto7.randomBytes(24).toString("base64url");
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1e3).toISOString();
     await db.execute(
       `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at, created_by)
@@ -14175,6 +16291,429 @@ function createVaccinesRouter(db) {
   return router;
 }
 
+// server/routes/adminStructures.ts
+import fs12 from "node:fs";
+import express14 from "express";
+import multer5 from "multer";
+var csvUpload = multer5({
+  storage: multer5.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 }
+});
+function normalizeStructureCode(raw) {
+  const up = String(raw || "").trim().toUpperCase();
+  if (up === "NEW" || up === "NEW_OROMIA") return "NEW_OROMIA";
+  if (up === "OLD" || up === "OLD_OROMIA") return "OLD_OROMIA";
+  return null;
+}
+function normalizeNameForSuggestion(value) {
+  return String(value || "").toLowerCase().replace(/\b(woreda|town|city|admin|administration|zone)\b/g, " ").replace(/[^a-z0-9]/g, "");
+}
+function createAdminStructuresRouter(db) {
+  const router = express14.Router();
+  const requireAuth = createAuthMiddleware(db);
+  router.use(requireAuth);
+  router.get("/", async (_req, res) => {
+    const structures = await db.query(`SELECT * FROM administrative_structures ORDER BY CASE WHEN code = 'NEW_OROMIA' THEN 0 ELSE 1 END, id`);
+    const enriched = [];
+    for (const st of structures) {
+      const counts = await db.queryOne(
+        `SELECT COUNT(*) AS total_units,
+                COUNT(DISTINCT zone_town_city) AS zones_count,
+                COUNT(DISTINCT administration) AS administrations_count,
+                COUNT(DISTINCT woreda_name) AS woredas_distinct_count
+         FROM administrative_structure_units
+         WHERE structure_id = $1 AND is_active = 1`,
+        [st.id]
+      );
+      let mappedCount = Number(counts?.total_units || 0);
+      let unmappedCount = 0;
+      let unmatchedCount = 0;
+      if (st.code === "NEW_OROMIA") {
+        const mCounts = await db.queryOne(
+          `SELECT SUM(CASE WHEN m.mapping_status = 'CONFIRMED' AND m.old_woreda_id IS NOT NULL THEN 1 ELSE 0 END) AS confirmed,
+                  SUM(CASE WHEN COALESCE(m.mapping_status, 'UNMAPPED') = 'UNMAPPED' THEN 1 ELSE 0 END) AS unmapped,
+                  SUM(CASE WHEN m.mapping_status = 'UNMATCHED' THEN 1 ELSE 0 END) AS unmatched
+           FROM administrative_structure_units u
+           LEFT JOIN administrative_unit_mappings m ON m.new_unit_id = u.id
+           WHERE u.structure_id = $1 AND u.is_active = 1`,
+          [st.id]
+        );
+        mappedCount = Number(mCounts?.confirmed || 0);
+        unmappedCount = Number(mCounts?.unmapped || 0);
+        unmatchedCount = Number(mCounts?.unmatched || 0);
+      }
+      enriched.push({
+        id: st.id,
+        code: st.code,
+        shortCode: st.code === "NEW_OROMIA" ? "NEW" : "OLD",
+        name: st.name,
+        description: st.description,
+        isSystemPreserved: Boolean(st.is_system_preserved),
+        isActive: Boolean(st.is_active),
+        updatedAt: st.updated_at,
+        stats: {
+          totalUnits: Number(counts?.total_units || 0),
+          zonesCount: Number(counts?.zones_count || 0),
+          administrationsCount: Number(counts?.administrations_count || 0),
+          distinctWoredasCount: Number(counts?.woredas_distinct_count || 0),
+          mappedCount,
+          unmappedCount,
+          unmatchedCount
+        }
+      });
+    }
+    res.json({ structures: enriched });
+  });
+  router.get("/compare", requireSuperAdmin, async (_req, res) => {
+    const newStruct = await db.queryOne(
+      `SELECT id, name FROM administrative_structures WHERE code = 'NEW_OROMIA'`
+    );
+    const oldStruct = await db.queryOne(
+      `SELECT id, name FROM administrative_structures WHERE code = 'OLD_OROMIA'`
+    );
+    const newUnits = newStruct ? await db.query(
+      `SELECT u.id, u.zone_town_city, u.administration, u.administration_full_name, u.woreda_name,
+                  u.display_order, COALESCE(m.mapping_status, 'UNMAPPED') AS mapping_status,
+                  m.old_woreda_id, m.notes AS mapping_notes,
+                  ow.name AS mapped_old_woreda_name, oz.name AS mapped_old_zone_name
+           FROM administrative_structure_units u
+           LEFT JOIN administrative_unit_mappings m ON m.new_unit_id = u.id
+           LEFT JOIN woredas ow ON ow.id = m.old_woreda_id
+           LEFT JOIN zones oz ON oz.id = ow.zone_id
+           WHERE u.structure_id = $1 AND u.is_active = 1
+           ORDER BY COALESCE(u.display_order, 9999), u.zone_town_city, u.administration, u.woreda_name`,
+      [newStruct.id]
+    ) : [];
+    const oldWoredas = await db.query(
+      `SELECT w.id AS woreda_id, w.name AS woreda_name, z.id AS zone_id, z.name AS zone_name, r.name AS region_name
+       FROM woredas w
+       JOIN zones z ON z.id = w.zone_id
+       JOIN regions r ON r.id = z.region_id
+       WHERE w.is_active = 1
+       ORDER BY z.name, w.name`
+    );
+    const oldZones = await db.query(
+      `SELECT id, name, zone_type FROM zones WHERE is_active = 1 ORDER BY name`
+    );
+    const oldByNorm = /* @__PURE__ */ new Map();
+    for (const ow of oldWoredas) {
+      const key = normalizeNameForSuggestion(ow.woreda_name);
+      const list = oldByNorm.get(key) ?? [];
+      list.push(ow);
+      oldByNorm.set(key, list);
+    }
+    const mappedOldWoredaIds = new Set(
+      newUnits.filter((u) => u.mapping_status === "CONFIRMED" && u.old_woreda_id != null).map((u) => Number(u.old_woreda_id))
+    );
+    const woredaNameCount = /* @__PURE__ */ new Map();
+    for (const u of newUnits) {
+      const arr = woredaNameCount.get(u.woreda_name) ?? [];
+      arr.push(u);
+      woredaNameCount.set(u.woreda_name, arr);
+    }
+    const duplicateWoredasAcrossNew = Array.from(woredaNameCount.entries()).filter(([, arr]) => arr.length > 1).map(([woredaName, occurrences]) => ({
+      woredaName,
+      occurrences: occurrences.map((o) => ({
+        id: o.id,
+        zoneTownCity: o.zone_town_city,
+        administration: o.administration,
+        administrationFullName: o.administration_full_name
+      }))
+    }));
+    const unitsWithSuggestions = newUnits.map((u) => {
+      const norm = normalizeNameForSuggestion(u.woreda_name);
+      const candidates = oldByNorm.get(norm) ?? [];
+      const exactCandidate = candidates.length === 1 ? {
+        woredaId: candidates[0].woreda_id,
+        woredaName: candidates[0].woreda_name,
+        zoneName: candidates[0].zone_name
+      } : null;
+      return {
+        ...u,
+        exactCandidate
+      };
+    });
+    const unmappedOldWoredas = oldWoredas.filter((ow) => !mappedOldWoredaIds.has(ow.woreda_id));
+    res.json({
+      summary: {
+        newTotalUnits: newUnits.length,
+        newZonesCount: new Set(newUnits.map((u) => u.zone_town_city)).size,
+        newAdministrationsCount: new Set(newUnits.map((u) => u.administration)).size,
+        newDistinctWoredasCount: woredaNameCount.size,
+        oldZonesCount: oldZones.length,
+        oldWoredasCount: oldWoredas.length,
+        oldStructureUnitCount: oldStruct ? oldWoredas.length : 0,
+        confirmedMappings: newUnits.filter((u) => u.mapping_status === "CONFIRMED" && u.old_woreda_id != null).length,
+        unmappedNewUnits: newUnits.filter((u) => u.mapping_status === "UNMAPPED").length,
+        unmatchedNewUnits: newUnits.filter((u) => u.mapping_status === "UNMATCHED").length,
+        unmappedOldWoredasCount: unmappedOldWoredas.length
+      },
+      duplicateWoredasAcrossNew,
+      newUnits: unitsWithSuggestions,
+      oldWoredas,
+      unmappedOldWoredas
+    });
+  });
+  router.get("/imports", requireSuperAdmin, async (_req, res) => {
+    const history = await db.query(
+      `SELECT h.*, s.code AS structure_code, s.name AS structure_name,
+              COALESCE(u.full_name, 'System Seed') AS imported_by_name
+       FROM administrative_import_history h
+       JOIN administrative_structures s ON s.id = h.structure_id
+       LEFT JOIN users u ON u.id = h.imported_by
+       ORDER BY h.created_at DESC, h.id DESC LIMIT 30`
+    );
+    res.json({ history });
+  });
+  router.post(
+    "/new/validate",
+    requireSuperAdmin,
+    csvUpload.single("file"),
+    async (req, res) => {
+      let rawCsv = "";
+      let fileName = NEW_OROMIA_CSV_FILENAME;
+      if (req.file) {
+        rawCsv = req.file.buffer.toString("utf8");
+        fileName = req.file.originalname;
+      } else if (req.body?.useBundled) {
+        const csvPath = resolveBundledNewStructureCsvPath();
+        if (!fs12.existsSync(csvPath)) {
+          res.status(404).json({ detail: "Bundled Oromia aligned CSV file not found on server." });
+          return;
+        }
+        rawCsv = fs12.readFileSync(csvPath, "utf8");
+      } else {
+        res.status(400).json({ detail: "Provide a CSV file upload or set useBundled=true." });
+        return;
+      }
+      const report = parseAndValidateAdminStructureCsv(rawCsv, fileName);
+      const { rows, ...summary } = report;
+      res.json({
+        validation: summary,
+        previewRows: rows.slice(0, 30)
+      });
+    }
+  );
+  router.post(
+    "/new/import",
+    requireSuperAdmin,
+    csvUpload.single("file"),
+    async (req, res) => {
+      const actor = req.authUser;
+      let rawCsv = "";
+      let fileName = NEW_OROMIA_CSV_FILENAME;
+      if (req.file) {
+        rawCsv = req.file.buffer.toString("utf8");
+        fileName = req.file.originalname;
+      } else if (req.body?.useBundled) {
+        const csvPath = resolveBundledNewStructureCsvPath();
+        if (!fs12.existsSync(csvPath)) {
+          res.status(404).json({ detail: "Bundled Oromia aligned CSV file not found on server." });
+          return;
+        }
+        rawCsv = fs12.readFileSync(csvPath, "utf8");
+      } else {
+        res.status(400).json({ detail: "Provide a CSV file upload or set useBundled=true." });
+        return;
+      }
+      const result = await importNewStructureFromCsv(db, rawCsv, fileName, actor.id);
+      await recordAuditLog(db, {
+        actorUserId: actor.id,
+        actorUsername: actor.username,
+        action: result.validation.ok ? "ADMIN_STRUCTURE_CSV_IMPORTED" : "ADMIN_STRUCTURE_CSV_IMPORT_FAILED",
+        entityType: "administrative_import_history",
+        entityId: result.importHistoryId,
+        afterState: {
+          fileName,
+          importedCount: result.importedCount,
+          preservedMappingsCount: result.preservedMappingsCount,
+          valid: result.validation.ok,
+          errorRows: result.validation.errorRows
+        },
+        req
+      });
+      if (!result.validation.ok) {
+        res.status(400).json({
+          detail: `CSV validation failed with ${result.validation.errorRows} error(s). Existing records were preserved untouched.`,
+          ...result
+        });
+        return;
+      }
+      res.json({ ok: true, ...result });
+    }
+  );
+  router.put("/mappings", requireSuperAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const { mappings } = req.body ?? {};
+    if (!Array.isArray(mappings) || mappings.length === 0) {
+      res.status(400).json({ detail: "mappings array is required." });
+      return;
+    }
+    const newStruct = await db.queryOne(
+      `SELECT id FROM administrative_structures WHERE code = 'NEW_OROMIA'`
+    );
+    if (!newStruct) {
+      res.status(404).json({ detail: "New Oromia Administrative Structure is not initialized." });
+      return;
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    let updatedCount = 0;
+    try {
+      await db.transaction(async (tx) => {
+        for (const item of mappings) {
+          const newUnitId = Number(item?.newUnitId);
+          const status = String(item?.mappingStatus || "UNMAPPED").toUpperCase();
+          const oldWoredaId = item?.oldWoredaId != null && item.oldWoredaId !== "" ? Number(item.oldWoredaId) : null;
+          const notes = item?.notes ? String(item.notes).trim() : null;
+          if (!newUnitId || !["UNMAPPED", "CONFIRMED", "UNMATCHED"].includes(status)) {
+            throw new Error(`Invalid mapping entry for newUnitId=${newUnitId}, status=${status}.`);
+          }
+          const unitRow = await tx.queryOne(
+            `SELECT id FROM administrative_structure_units WHERE id = $1 AND structure_id = $2`,
+            [newUnitId, newStruct.id]
+          );
+          if (!unitRow) {
+            throw new Error(`New structure unit id=${newUnitId} not found.`);
+          }
+          if (status === "CONFIRMED") {
+            if (!oldWoredaId) {
+              throw new Error(`An Old Woreda selection is required when confirming mapping for unit id=${newUnitId}.`);
+            }
+            const oldW = await tx.queryOne(`SELECT id FROM woredas WHERE id = $1`, [oldWoredaId]);
+            if (!oldW) {
+              throw new Error(`Old Woreda id=${oldWoredaId} not found.`);
+            }
+          }
+          const existing = await tx.queryOne(
+            `SELECT id FROM administrative_unit_mappings WHERE new_unit_id = $1`,
+            [newUnitId]
+          );
+          if (existing) {
+            await tx.execute(
+              `UPDATE administrative_unit_mappings
+               SET old_woreda_id = $1, mapping_status = $2, notes = $3, mapped_by = $4, updated_at = $5
+               WHERE id = $6`,
+              [status === "CONFIRMED" ? oldWoredaId : null, status, notes, actor.id, now, existing.id]
+            );
+          } else {
+            await tx.execute(
+              `INSERT INTO administrative_unit_mappings (new_unit_id, old_woreda_id, mapping_status, notes, mapped_by, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $6)`,
+              [newUnitId, status === "CONFIRMED" ? oldWoredaId : null, status, notes, actor.id, now]
+            );
+          }
+          updatedCount++;
+        }
+      });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : "Failed to update administrative mappings." });
+      return;
+    }
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: "ADMIN_STRUCTURE_MAPPING_UPDATED",
+      entityType: "administrative_unit_mappings",
+      afterState: { updatedCount },
+      req
+    });
+    res.json({ ok: true, updatedCount });
+  });
+  router.get("/:code/hierarchy", async (req, res) => {
+    const user = req.authUser;
+    const canonicalCode = normalizeStructureCode(String(req.params.code || ""));
+    if (!canonicalCode) {
+      res.status(400).json({ detail: "Invalid structure code. Use NEW or OLD." });
+      return;
+    }
+    const structure = await db.queryOne(`SELECT id, code, name, description, is_system_preserved FROM administrative_structures WHERE code = $1`, [canonicalCode]);
+    if (!structure) {
+      res.status(404).json({ detail: `Structure ${canonicalCode} not found.` });
+      return;
+    }
+    const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : null;
+    const administration = req.query.administration ? String(req.query.administration).trim() : null;
+    if (canonicalCode === "OLD_OROMIA") {
+      const params2 = [structure.id];
+      let idx2 = 2;
+      let where2 = `asu.structure_id = $1 AND asu.is_active = 1`;
+      if (zoneTownCity) {
+        where2 += ` AND asu.zone_town_city = $${idx2++}`;
+        params2.push(zoneTownCity);
+      }
+      if (administration) {
+        where2 += ` AND asu.administration = $${idx2++}`;
+        params2.push(administration);
+      }
+      const scope = buildWoredaScopeFilter(user, idx2, "asu.old_woreda_id", "asu.old_zone_id", "oz.region_id");
+      const units2 = await db.query(
+        `SELECT asu.id, asu.zone_town_city, asu.administration, asu.administration_full_name, asu.woreda_name,
+                asu.old_zone_id, asu.old_woreda_id, 'CONFIRMED' AS mapping_status,
+                oz.name AS old_zone_name, ow.name AS old_woreda_name
+         FROM administrative_structure_units asu
+         LEFT JOIN woredas ow ON ow.id = asu.old_woreda_id
+         LEFT JOIN zones oz ON oz.id = asu.old_zone_id
+         WHERE ${where2} AND ${scope.sql}
+         ORDER BY asu.zone_town_city, COALESCE(asu.display_order, 9999), asu.woreda_name`,
+        [...params2, ...scope.params]
+      );
+      const zoneTownCities2 = Array.from(new Set(units2.map((u) => String(u.zone_town_city)))).sort();
+      const administrations2 = Array.from(
+        new Map(
+          units2.map((u) => [String(u.administration), { code: String(u.administration), fullName: String(u.administration_full_name), zoneTownCity: String(u.zone_town_city) }])
+        ).values()
+      );
+      res.json({ structure, units: units2, zoneTownCities: zoneTownCities2, administrations: administrations2 });
+      return;
+    }
+    const params = [structure.id];
+    let idx = 2;
+    let where = `asu.structure_id = $1 AND asu.is_active = 1`;
+    if (zoneTownCity) {
+      where += ` AND asu.zone_town_city = $${idx++}`;
+      params.push(zoneTownCity);
+    }
+    if (administration) {
+      where += ` AND asu.administration = $${idx++}`;
+      params.push(administration);
+    }
+    let scopeSql = "1=1";
+    let scopeParams = [];
+    if (!isNationalOrSuper(user)) {
+      const scope = buildWoredaScopeFilter(user, idx, "m.old_woreda_id", "ow.zone_id", "oz.region_id");
+      scopeSql = `(m.mapping_status = 'CONFIRMED' AND ${scope.sql})`;
+      scopeParams = scope.params;
+    }
+    const units = await db.query(
+      `SELECT asu.id, asu.zone_town_city, asu.administration, asu.administration_full_name, asu.woreda_name,
+              asu.display_order, COALESCE(m.mapping_status, 'UNMAPPED') AS mapping_status,
+              m.old_woreda_id, ow.name AS mapped_old_woreda_name, oz.name AS mapped_old_zone_name
+       FROM administrative_structure_units asu
+       LEFT JOIN administrative_unit_mappings m ON m.new_unit_id = asu.id
+       LEFT JOIN woredas ow ON ow.id = m.old_woreda_id
+       LEFT JOIN zones oz ON oz.id = ow.zone_id
+       WHERE ${where} AND ${scopeSql}
+       ORDER BY COALESCE(asu.display_order, 9999), asu.zone_town_city, asu.administration, asu.woreda_name`,
+      [...params, ...scopeParams]
+    );
+    const zoneTownCities = Array.from(new Set(units.map((u) => String(u.zone_town_city))));
+    const administrations = Array.from(
+      new Map(
+        units.map((u) => [
+          String(u.administration),
+          {
+            code: String(u.administration),
+            fullName: String(u.administration_full_name),
+            zoneTownCity: String(u.zone_town_city)
+          }
+        ])
+      ).values()
+    );
+    res.json({ structure, units, zoneTownCities, administrations });
+  });
+  return router;
+}
+
 // server.ts
 function getAllowedCorsOrigins() {
   const raw = process.env.CORS_ORIGINS || process.env.CORS_ORIGIN || "";
@@ -14189,9 +16728,9 @@ async function startServer() {
   const db = await initDb();
   await ensureSchema(db);
   await seedDatabase(db);
-  const app = express14();
+  const app = express15();
   app.set("trust proxy", 1);
-  app.use(express14.json({ limit: `${Math.max(10, Number(process.env.MAX_UPLOAD_SIZE_MB || 25))}mb` }));
+  app.use(express15.json({ limit: `${Math.max(10, Number(process.env.MAX_UPLOAD_SIZE_MB || 25))}mb` }));
   const allowedOrigins = getAllowedCorsOrigins();
   app.use((req, res, next) => {
     const origin = req.headers.origin;
@@ -14234,6 +16773,7 @@ async function startServer() {
     app.use(`${prefix}/admin`, createAdminRouter(db));
     app.use(`${prefix}/smtp`, createSmtpRouter(db));
     app.use(`${prefix}/branding`, createBrandingRouter(db));
+    app.use(`${prefix}/admin-structures`, createAdminStructuresRouter(db));
   };
   mountApi("/api/v1");
   mountApi("/api");
@@ -14319,15 +16859,16 @@ export class ErrorOverlay {
       });
       app.use(vite.middlewares);
     } else {
-      const distDir = path9.resolve(process.cwd(), "dist");
-      app.use(express14.static(distDir));
+      const distDir = path11.resolve(process.cwd(), "dist");
+      app.use(express15.static(distDir));
       app.get("*", (_req, res) => {
-        res.sendFile(path9.join(distDir, "index.html"));
+        res.sendFile(path11.join(distDir, "index.html"));
       });
     }
   }
   const host = standaloneBackend ? process.env.BACKEND_HOST || "127.0.0.1" : "0.0.0.0";
   const port = standaloneBackend ? Number(process.env.BACKEND_PORT || 4949) : Number(process.env.PORT || 3e3);
+  startScheduledBackupWorker(db);
   app.listen(port, host, () => {
     console.log(
       `${process.env.APP_NAME || "OHB-PCMS"} server running on http://${host}:${port} (env=${process.env.APP_ENV || "development"}, db=${db.dialect})`

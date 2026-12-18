@@ -10,6 +10,7 @@ import { hashPassword, sha256Hex } from '../utils/security.ts';
 import { syncExistingCampaignYearsAndRounds } from './campaignSetup.ts';
 import { seedEmailSettingsAndTemplates } from '../services/emailService.ts';
 import { seedBrandingAndVisibilityDefaults } from '../services/brandingService.ts';
+import { ensureAdministrativeStructuresSeeded } from '../services/adminStructureService.ts';
 
 export const ROLES_SEED = [
   { code: 'SUPER_ADMIN', name: 'Super Administrator', description: 'Global system governance, security, roles, settings, and full administrative authority.', isReadOnly: 0 },
@@ -256,6 +257,7 @@ export async function seedDatabase(db: DbClient): Promise<void> {
   const regionCount = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM regions');
   if (Number(regionCount?.cnt ?? 0) > 0) {
     await syncExistingCampaignYearsAndRounds(db);
+    await ensureAdministrativeStructuresSeeded(db);
     return;
   }
 
@@ -475,4 +477,5 @@ export async function seedDatabase(db: DbClient): Promise<void> {
   });
 
   await syncExistingCampaignYearsAndRounds(db);
+  await ensureAdministrativeStructuresSeeded(db);
 }

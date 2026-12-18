@@ -11,8 +11,8 @@ import {
   requirePermission,
   requireSettingVisible,
 } from '../middleware/auth.ts';
-import { hashPassword, sha256Hex } from '../utils/security.ts';
-import { sendEmailNotification } from '../services/emailService.ts';
+import { sha256Hex } from '../utils/security.ts';
+import { isValidEmail, sendEmailNotification, sendUserInvitationEmail } from '../services/emailService.ts';
 
 interface NormalizedGeoAssignment {
   scopeLevel: 'NATIONAL' | 'REGION' | 'ZONE' | 'WOREDA' | 'SETTLEMENT';
@@ -149,13 +149,16 @@ async function getTargetUserSnapshot(db: DbClient, targetId: number) {
     email: string;
     full_name: string;
     phone_number: string | null;
+    password_hash: string;
     role_id: number;
     role_code: string;
     role_name: string;
     is_active: number;
+    invitation_status: string | null;
+    activated_at: string | null;
   }>(
-    `SELECT u.id, u.username, u.email, u.full_name, u.phone_number, u.role_id,
-            r.code AS role_code, r.name AS role_name, u.is_active
+    `SELECT u.id, u.username, u.email, u.full_name, u.phone_number, u.password_hash, u.role_id,
+            r.code AS role_code, r.name AS role_name, u.is_active, u.invitation_status, u.activated_at
      FROM users u
      JOIN roles r ON r.id = u.role_id
      WHERE u.id = $1`,
@@ -187,6 +190,49 @@ async function getTargetUserSnapshot(db: DbClient, targetId: number) {
   );
 
   return { ...user, assignments };
+}
+
+function resolveBaseAppUrl(req: Request): string {
+  return (process.env.APP_URL || `${req.protocol}://${req.get('host') || 'localhost:3000'}`).replace(/\/$/, '');
+}
+
+function formatAssignmentsSummary(
+  assignments: Array<{
+    scope_level?: string;
+    scopeLevel?: string;
+    region_name?: string | null;
+    zone_name?: string | null;
+    woreda_name?: string | null;
+    settlement_name?: string | null;
+  }>
+): string {
+  if (!assignments || assignments.length === 0) return 'Oromia Regional Scope';
+  return assignments
+    .map((a) => {
+      const level = a.scope_level || a.scopeLevel || 'WOREDA';
+      if (level === 'NATIONAL') return 'National / Regional (All Oromia)';
+      if (level === 'SETTLEMENT') return `Settlement: ${a.settlement_name || ''} (${a.woreda_name || ''}, ${a.zone_name || ''})`;
+      if (level === 'WOREDA') return `Woreda: ${a.woreda_name || ''} (${a.zone_name || ''})`;
+      if (level === 'ZONE') return `Zone: ${a.zone_name || ''}`;
+      return `Region: ${a.region_name || 'Oromia'}`;
+    })
+    .join('; ');
+}
+
+function computeEffectiveInvitationStatus(
+  userRow: { is_active: number | boolean; invitation_status?: string | null },
+  latestInv?: { status: string; expires_at: string } | null
+): string {
+  if (Boolean(userRow.is_active) && (!userRow.invitation_status || userRow.invitation_status === 'ACTIVATED')) {
+    return 'ACTIVATED';
+  }
+  const rawStatus = latestInv?.status || userRow.invitation_status || 'PENDING';
+  if ((rawStatus === 'PENDING' || rawStatus === 'SENT') && latestInv?.expires_at) {
+    if (new Date(latestInv.expires_at).getTime() <= Date.now()) {
+      return 'EXPIRED';
+    }
+  }
+  return rawStatus;
 }
 
 async function actorCanManageTargetUser(
@@ -277,11 +323,14 @@ export function createUsersRouter(db: DbClient) {
       role_code: string;
       role_name: string;
       is_active: number;
+      invitation_status: string | null;
+      activated_at: string | null;
       last_login_at: string | null;
       created_at: string;
     }>(
       `SELECT u.id, u.username, u.email, u.full_name, u.phone_number, u.role_id,
-              r.code AS role_code, r.name AS role_name, u.is_active, u.last_login_at, u.created_at
+              r.code AS role_code, r.name AS role_name, u.is_active,
+              u.invitation_status, u.activated_at, u.last_login_at, u.created_at
        FROM users u
        JOIN roles r ON r.id = u.role_id
        ORDER BY u.id DESC`
@@ -309,6 +358,23 @@ export function createUsersRouter(db: DbClient) {
        LEFT JOIN settlements st ON st.id = uga.settlement_id`
     );
 
+    const latestInvitations = await db.query<{
+      id: number;
+      user_id: number;
+      status: string;
+      expires_at: string;
+      sent_at: string | null;
+      activated_at: string | null;
+      revoked_at: string | null;
+      attempt_count: number;
+      last_error: string | null;
+      created_at: string;
+    }>(
+      `SELECT id, user_id, status, expires_at, sent_at, activated_at, revoked_at, attempt_count, last_error, created_at
+       FROM user_invitations
+       ORDER BY id DESC`
+    );
+
     const assignMap = new Map<number, typeof assignments>();
     for (const a of assignments) {
       const list = assignMap.get(a.user_id) ?? [];
@@ -316,11 +382,36 @@ export function createUsersRouter(db: DbClient) {
       assignMap.set(a.user_id, list);
     }
 
-    let enriched = users.map((u) => ({
-      ...u,
-      is_active: Boolean(u.is_active),
-      assignments: assignMap.get(u.id) ?? [],
-    }));
+    const latestInvMap = new Map<number, typeof latestInvitations[number]>();
+    for (const inv of latestInvitations) {
+      if (!latestInvMap.has(inv.user_id)) {
+        latestInvMap.set(inv.user_id, inv);
+      }
+    }
+
+    let enriched = users.map((u) => {
+      const inv = latestInvMap.get(u.id) || null;
+      const effectiveInvitationStatus = computeEffectiveInvitationStatus(u, inv);
+      return {
+        ...u,
+        is_active: Boolean(u.is_active),
+        invitation_status: effectiveInvitationStatus,
+        invitation: inv
+          ? {
+              id: inv.id,
+              status: effectiveInvitationStatus,
+              expires_at: inv.expires_at,
+              sent_at: inv.sent_at,
+              activated_at: inv.activated_at,
+              revoked_at: inv.revoked_at,
+              attempt_count: inv.attempt_count,
+              last_error: inv.last_error,
+              created_at: inv.created_at,
+            }
+          : null,
+        assignments: assignMap.get(u.id) ?? [],
+      };
+    });
 
     if (!isNationalOrSuper(user)) {
       const myZones = new Set(user.assignments.map((a) => a.zone_id).filter(Boolean));
@@ -340,52 +431,78 @@ export function createUsersRouter(db: DbClient) {
     res.json({ users: enriched });
   });
 
-  // Create user + geographical assignment
+  // Create user via Automated Invitation & Account Activation (no manual password creation)
   router.post('/', requirePermission('user:manage'), async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const { username, email, fullName, phoneNumber, password, roleCode, assignments } = req.body ?? {};
-    if (!username || !email || !fullName || !password || String(password).length < 8 || !roleCode) {
-      res.status(400).json({ detail: 'Username, email, fullName, roleCode, and password (min 8 chars) are required.' });
+    const { username, email, fullName, phoneNumber, roleCode, assignments, expirationHours } = req.body ?? {};
+    const cleanUsername = String(username || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanFullName = String(fullName || '').trim();
+    const cleanRoleCode = String(roleCode || '').trim();
+
+    if (!cleanUsername || !cleanEmail || !cleanFullName || !cleanRoleCode) {
+      res.status(400).json({ detail: 'Full name, username, official email address, and role are required.' });
+      return;
+    }
+    if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(cleanUsername)) {
+      res.status(400).json({ detail: 'Username must be 3-40 characters using letters, numbers, dots, underscores, or hyphens.' });
+      return;
+    }
+    if (!isValidEmail(cleanEmail)) {
+      res.status(400).json({ detail: 'Enter a valid official email address.' });
       return;
     }
 
-    const govError = validateActorRoleGovernance(actor, String(roleCode));
+    const govError = validateActorRoleGovernance(actor, cleanRoleCode);
     if (govError) {
       res.status(403).json({ detail: govError });
       return;
     }
 
-    const role = await db.queryOne<{ id: number }>(`SELECT id FROM roles WHERE code = $1`, [String(roleCode)]);
+    const role = await db.queryOne<{ id: number; name: string }>(`SELECT id, name FROM roles WHERE code = $1`, [cleanRoleCode]);
     if (!role) {
-      res.status(400).json({ detail: `Unknown role code: ${roleCode}` });
+      res.status(400).json({ detail: `Unknown role code: ${cleanRoleCode}` });
       return;
     }
 
-    const existing = await db.queryOne<{ id: number }>(
-      `SELECT id FROM users WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2)`,
-      [String(username).trim(), String(email).trim()]
+    const existing = await db.queryOne<{ id: number; username: string; email: string; invitation_status: string | null }>(
+      `SELECT id, username, email, invitation_status FROM users WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2)`,
+      [cleanUsername, cleanEmail]
     );
     if (existing) {
-      res.status(409).json({ detail: 'Username or email already exists.' });
+      const sameEmail = existing.email.toLowerCase() === cleanEmail;
+      res.status(409).json({
+        detail: sameEmail
+          ? `An account or pending invitation already exists for email "${cleanEmail}". Use Resend Invitation if the user has not activated yet.`
+          : `Username "${cleanUsername}" is already taken.`,
+      });
       return;
     }
 
-    const geoCheck = await normalizeAndValidateAssignments(db, actor, String(roleCode), assignments);
+    const geoCheck = await normalizeAndValidateAssignments(db, actor, cleanRoleCode, assignments);
     if (!geoCheck.ok) {
       res.status(geoCheck.status).json({ detail: geoCheck.detail });
       return;
     }
 
-    const newUserId = await db.transaction(async (tx) => {
+    const expHours = Math.max(1, Math.min(720, Number(expirationHours || process.env.INVITATION_EXPIRY_HOURS || 72)));
+    const expiresAt = new Date(Date.now() + expHours * 3600 * 1000).toISOString();
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = sha256Hex(rawToken);
+    const now = new Date().toISOString();
+    // Unusable placeholder until the invited user completes account activation and creates their own password
+    const pendingPlaceholderHash = `INVITE_PENDING:${crypto.randomBytes(32).toString('hex')}`;
+
+    const created = await db.transaction(async (tx) => {
       const uid = await tx.insertReturningId(
-        `INSERT INTO users (username, email, full_name, phone_number, password_hash, role_id, is_active, must_change_password)
-         VALUES ($1, $2, $3, $4, $5, $6, 1, 1)`,
+        `INSERT INTO users (username, email, full_name, phone_number, password_hash, role_id, is_active, must_change_password, invitation_status)
+         VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 'PENDING')`,
         [
-          String(username).trim(),
-          String(email).trim().toLowerCase(),
-          String(fullName).trim(),
+          cleanUsername,
+          cleanEmail,
+          cleanFullName,
           phoneNumber ? String(phoneNumber).trim() : null,
-          hashPassword(String(password)),
+          pendingPlaceholderHash,
           role.id,
         ]
       );
@@ -397,31 +514,272 @@ export function createUsersRouter(db: DbClient) {
           [uid, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, actor.id]
         );
       }
-      return uid;
+
+      const invId = await tx.insertReturningId(
+        `INSERT INTO user_invitations (
+          user_id, email, username, role_code, token_hash, status, expires_at, attempt_count, invited_by, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, 'PENDING', $6, 1, $7, $8, $8)`,
+        [uid, cleanEmail, cleanUsername, cleanRoleCode, tokenHash, expiresAt, actor.id, now]
+      );
+      return { uid, invId };
+    });
+
+    const snapshot = await getTargetUserSnapshot(db, created.uid);
+    const geoSummary = formatAssignmentsSummary(snapshot?.assignments || []);
+    const baseAppUrl = resolveBaseAppUrl(req);
+    const activationLink = `${baseAppUrl}/activate-account?token=${encodeURIComponent(rawToken)}`;
+
+    const emailRes = await sendUserInvitationEmail(db, {
+      recipientEmail: cleanEmail,
+      recipientName: cleanFullName,
+      username: cleanUsername,
+      roleName: role.name,
+      geoScope: geoSummary,
+      activationLink,
+      expiresAt,
+      expirationHours: expHours,
+      baseAppUrl,
+      triggeredByUserId: actor.id,
+      secretsToRedact: [rawToken],
+    });
+
+    const doneAt = new Date().toISOString();
+    const finalStatus = emailRes.ok ? 'SENT' : 'FAILED';
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE user_invitations
+         SET status = $1, sent_at = $2, last_error = $3, updated_at = $4
+         WHERE id = $5`,
+        [finalStatus, emailRes.ok ? doneAt : null, emailRes.errorMessage || null, doneAt, created.invId]
+      );
+      await tx.execute(
+        `UPDATE users SET invitation_status = $1, updated_at = $2 WHERE id = $3`,
+        [finalStatus, doneAt, created.uid]
+      );
     });
 
     await recordAuditLog(db, {
       actorUserId: actor.id,
       actorUsername: actor.username,
-      action: 'USER_CREATED',
-      entityType: 'users',
-      entityId: newUserId,
-      afterState: { username, roleCode, assignments: geoCheck.assignments },
+      action: emailRes.ok ? 'USER_INVITATION_CREATED_AND_SENT' : 'USER_INVITATION_CREATED_EMAIL_FAILED',
+      entityType: 'user_invitations',
+      entityId: created.invId,
+      afterState: {
+        userId: created.uid,
+        username: cleanUsername,
+        email: cleanEmail,
+        roleCode: cleanRoleCode,
+        expiresAt,
+        invitationStatus: finalStatus,
+        emailError: emailRes.errorMessage || null,
+        assignments: geoCheck.assignments,
+      },
       req,
     });
 
-    void sendEmailNotification(db, {
-      eventKey: 'NEW_USER_CREATED',
-      recipients: [{ email: String(email).trim().toLowerCase(), name: String(fullName).trim() }],
-      variables: {
-        user_name: String(fullName).trim(),
-        username: String(username).trim(),
-      },
-      dedupKey: `user_created:${newUserId}`,
-      triggeredByUserId: actor.id,
-    }).catch(() => undefined);
+    res.status(201).json({
+      id: created.uid,
+      invitationId: created.invId,
+      invitationStatus: finalStatus,
+      emailSent: emailRes.ok,
+      emailError: emailRes.errorMessage,
+      expiresAt,
+    });
+  });
 
-    res.status(201).json({ id: newUserId });
+  // View latest & historical invitations for a user
+  router.get('/:id/invitation', requirePermission('user:read'), async (req: Request, res: Response) => {
+    const actor = req.authUser!;
+    const targetId = Number(req.params.id);
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: 'User not found.' });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok && target.id !== actor.id) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
+    const invitations = await db.query<{
+      id: number;
+      email: string;
+      username: string;
+      role_code: string;
+      status: string;
+      expires_at: string;
+      sent_at: string | null;
+      activated_at: string | null;
+      revoked_at: string | null;
+      attempt_count: number;
+      last_error: string | null;
+      created_at: string;
+    }>(
+      `SELECT id, email, username, role_code, status, expires_at, sent_at, activated_at, revoked_at, attempt_count, last_error, created_at
+       FROM user_invitations
+       WHERE user_id = $1
+       ORDER BY id DESC LIMIT 10`,
+      [targetId]
+    );
+    const effective = invitations.map((inv) => ({
+      ...inv,
+      status: computeEffectiveInvitationStatus(target, inv),
+    }));
+    res.json({
+      user: {
+        id: target.id,
+        username: target.username,
+        email: target.email,
+        fullName: target.full_name,
+        roleCode: target.role_code,
+        roleName: target.role_name,
+        isActive: Boolean(target.is_active),
+        invitationStatus: computeEffectiveInvitationStatus(target, invitations[0] || null),
+        activatedAt: target.activated_at,
+      },
+      invitations: effective,
+    });
+  });
+
+  // Resend / Retry User Invitation (invalidates prior unused tokens, issues new CSPRNG token)
+  router.post('/:id/resend-invitation', requirePermission('user:manage'), async (req: Request, res: Response) => {
+    const actor = req.authUser!;
+    const targetId = Number(req.params.id);
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: 'User not found.' });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
+    if (Boolean(target.is_active) && target.invitation_status === 'ACTIVATED') {
+      res.status(400).json({ detail: 'This user account is already activated. Use Password Reset if the user needs to change credentials.' });
+      return;
+    }
+
+    const expHours = Math.max(1, Math.min(720, Number(req.body?.expirationHours || process.env.INVITATION_EXPIRY_HOURS || 72)));
+    const expiresAt = new Date(Date.now() + expHours * 3600 * 1000).toISOString();
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = sha256Hex(rawToken);
+    const now = new Date().toISOString();
+
+    const prevCountRow = await db.queryOne<{ max_att: number }>(
+      `SELECT COALESCE(MAX(attempt_count), 0) AS max_att FROM user_invitations WHERE user_id = $1`,
+      [targetId]
+    );
+    const nextAttempt = Number(prevCountRow?.max_att || 0) + 1;
+
+    const invId = await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE user_invitations
+         SET status = 'REVOKED', revoked_at = $1, updated_at = $1
+         WHERE user_id = $2 AND status IN ('PENDING','SENT','FAILED')`,
+        [now, targetId]
+      );
+      await tx.execute(
+        `UPDATE users SET is_active = 0, invitation_status = 'PENDING', updated_at = $1 WHERE id = $2`,
+        [now, targetId]
+      );
+      return tx.insertReturningId(
+        `INSERT INTO user_invitations (
+          user_id, email, username, role_code, token_hash, status, expires_at, attempt_count, invited_by, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, 'PENDING', $6, $7, $8, $9, $9)`,
+        [targetId, target.email, target.username, target.role_code, tokenHash, expiresAt, nextAttempt, actor.id, now]
+      );
+    });
+
+    const baseAppUrl = resolveBaseAppUrl(req);
+    const activationLink = `${baseAppUrl}/activate-account?token=${encodeURIComponent(rawToken)}`;
+    const geoSummary = formatAssignmentsSummary(target.assignments);
+
+    const emailRes = await sendUserInvitationEmail(db, {
+      recipientEmail: target.email,
+      recipientName: target.full_name,
+      username: target.username,
+      roleName: target.role_name,
+      geoScope: geoSummary,
+      activationLink,
+      expiresAt,
+      expirationHours: expHours,
+      baseAppUrl,
+      triggeredByUserId: actor.id,
+      secretsToRedact: [rawToken],
+    });
+
+    const doneAt = new Date().toISOString();
+    const finalStatus = emailRes.ok ? 'SENT' : 'FAILED';
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE user_invitations SET status = $1, sent_at = $2, last_error = $3, updated_at = $4 WHERE id = $5`,
+        [finalStatus, emailRes.ok ? doneAt : null, emailRes.errorMessage || null, doneAt, invId]
+      );
+      await tx.execute(`UPDATE users SET invitation_status = $1, updated_at = $2 WHERE id = $3`, [finalStatus, doneAt, targetId]);
+    });
+
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: emailRes.ok ? 'USER_INVITATION_RESENT' : 'USER_INVITATION_RESEND_FAILED',
+      entityType: 'user_invitations',
+      entityId: invId,
+      afterState: { userId: targetId, email: target.email, invitationStatus: finalStatus, emailError: emailRes.errorMessage || null },
+      req,
+    });
+
+    res.json({
+      ok: emailRes.ok,
+      invitationId: invId,
+      invitationStatus: finalStatus,
+      emailSent: emailRes.ok,
+      emailError: emailRes.errorMessage,
+      expiresAt,
+    });
+  });
+
+  // Revoke Pending User Invitation
+  router.post('/:id/revoke-invitation', requirePermission('user:manage'), async (req: Request, res: Response) => {
+    const actor = req.authUser!;
+    const targetId = Number(req.params.id);
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: 'User not found.' });
+      return;
+    }
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
+    if (Boolean(target.is_active) && target.invitation_status === 'ACTIVATED') {
+      res.status(400).json({ detail: 'Cannot revoke invitation for an already activated user. Use Deactivate instead.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE user_invitations
+         SET status = 'REVOKED', revoked_at = $1, updated_at = $1
+         WHERE user_id = $2 AND status IN ('PENDING','SENT','FAILED')`,
+        [now, targetId]
+      );
+      await tx.execute(`UPDATE users SET is_active = 0, invitation_status = 'REVOKED', updated_at = $1 WHERE id = $2`, [now, targetId]);
+    });
+
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: 'USER_INVITATION_REVOKED',
+      entityType: 'users',
+      entityId: targetId,
+      afterState: { username: target.username, email: target.email },
+      req,
+    });
+
+    res.json({ ok: true, invitationStatus: 'REVOKED' });
   });
 
   // Update user role, profile, or geographical assignments (Change Role & Geographical Assignment)
@@ -535,6 +893,12 @@ export function createUsersRouter(db: DbClient) {
 
     const { isActive } = req.body ?? {};
     const activeInt = isActive ? 1 : 0;
+    if (activeInt === 1 && !String(target.password_hash || '').startsWith('scrypt:')) {
+      res.status(400).json({
+        detail: 'This invited user has not completed account activation and password setup yet. Use Resend Invitation instead.',
+      });
+      return;
+    }
     const now = new Date().toISOString();
 
     await db.transaction(async (tx) => {

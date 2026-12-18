@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Download, Layers, Monitor } from 'lucide-react';
+import { Download, Layers, Monitor, Network } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiRequest, ApiError, downloadProtectedFile } from '../lib/api.ts';
 import type { Campaign, RegionItem, WoredaItem, ZoneItem } from '../types/pcms.ts';
@@ -21,7 +21,29 @@ interface VaccineSummary {
   highWastageCount: number;
 }
 
+interface StructureMeta {
+  code: 'OLD' | 'NEW';
+  structureCode: 'OLD_OROMIA' | 'NEW_OROMIA';
+  name: string;
+  totalUnits: number;
+  zonesCount: number;
+  administrationsCount: number;
+  mappedUnitsCount: number;
+  unmappedUnitsCount: number;
+}
+
+interface NewHierarchyUnit {
+  id: number;
+  zone_town_city: string;
+  administration: string;
+  administration_full_name: string;
+  woreda_name: string;
+  mapping_status: string;
+  old_woreda_id: number | null;
+}
+
 interface DashboardData {
+  structureMeta?: StructureMeta;
   campaignMeta: {
     currentDayNumber: number;
     currentDayLabel: string;
@@ -97,7 +119,12 @@ interface DashboardData {
   zonePerformance: Array<{
     zone_id: number;
     zone_name: string;
+    zone_town_city?: string;
+    administration?: string;
+    administration_full_name?: string;
     woredas_count: number;
+    mapped_woredas_count?: number;
+    unmapped_woredas_count?: number;
     planned_target: number;
     reports_submitted: number;
     approved_reports: number;
@@ -140,6 +167,7 @@ interface AnnualRoundStats {
 }
 
 interface AnnualOverviewPayload {
+  structureMeta?: StructureMeta;
   year: number;
   round1: AnnualRoundStats | null;
   round2: AnnualRoundStats | null;
@@ -188,10 +216,15 @@ export function DashboardPage({
   onOpenCommandRoom?: () => void;
 }) {
   const { t, hasPermission } = useAuth();
+  const [structureType, setStructureType] = useState<'OLD' | 'NEW'>('OLD');
   const [viewMode, setViewMode] = useState<'round' | 'annual'>('round');
   const [regionId, setRegionId] = useState<string>('');
   const [zoneId, setZoneId] = useState<string>('');
   const [woredaId, setWoredaId] = useState<string>('');
+  const [zoneTownCity, setZoneTownCity] = useState<string>('');
+  const [administration, setAdministration] = useState<string>('');
+  const [newUnitId, setNewUnitId] = useState<string>('');
+  const [newHierarchyUnits, setNewHierarchyUnits] = useState<NewHierarchyUnit[]>([]);
   const [campaignDayId, setCampaignDayId] = useState<string>('');
   const [comparisonMode, setComparisonMode] = useState<'cumulative' | 'daily'>('cumulative');
 
@@ -200,6 +233,18 @@ export function DashboardPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ units: NewHierarchyUnit[] }>('/admin-structures/NEW/hierarchy')
+      .then((res) => {
+        if (active) setNewHierarchyUnits(res.units || []);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const filteredZones = useMemo(
     () => (regionId ? zones.filter((z) => String(z.region_id) === regionId) : zones),
@@ -210,6 +255,28 @@ export function DashboardPage({
     () => (zoneId ? woredas.filter((w) => String(w.zone_id) === zoneId) : woredas),
     [woredas, zoneId]
   );
+
+  const newZoneTownCities = useMemo(
+    () => Array.from(new Set(newHierarchyUnits.map((u) => u.zone_town_city))),
+    [newHierarchyUnits]
+  );
+
+  const newAdministrations = useMemo(() => {
+    const scoped = zoneTownCity
+      ? newHierarchyUnits.filter((u) => u.zone_town_city === zoneTownCity)
+      : newHierarchyUnits;
+    return Array.from(
+      new Map(scoped.map((u) => [u.administration, u.administration_full_name])).entries()
+    );
+  }, [newHierarchyUnits, zoneTownCity]);
+
+  const filteredNewWoredas = useMemo(() => {
+    return newHierarchyUnits.filter((u) => {
+      if (zoneTownCity && u.zone_town_city !== zoneTownCity) return false;
+      if (administration && u.administration !== administration) return false;
+      return true;
+    });
+  }, [newHierarchyUnits, zoneTownCity, administration]);
 
   useEffect(() => {
     setCampaignDayId('');
@@ -222,10 +289,19 @@ export function DashboardPage({
     setError(null);
 
     if (viewMode === 'annual') {
-      const qs = new URLSearchParams({ year: String(campaign.campaign_year) });
-      if (regionId) qs.set('regionId', regionId);
-      if (zoneId) qs.set('zoneId', zoneId);
-      if (woredaId) qs.set('woredaId', woredaId);
+      const qs = new URLSearchParams({
+        year: String(campaign.campaign_year),
+        structure: structureType,
+      });
+      if (structureType === 'OLD') {
+        if (regionId) qs.set('regionId', regionId);
+        if (zoneId) qs.set('zoneId', zoneId);
+        if (woredaId) qs.set('woredaId', woredaId);
+      } else {
+        if (zoneTownCity) qs.set('zoneTownCity', zoneTownCity);
+        if (administration) qs.set('administration', administration);
+        if (newUnitId) qs.set('newUnitId', newUnitId);
+      }
 
       apiRequest<AnnualOverviewPayload>(`/admin/annual-overview?${qs.toString()}`)
         .then((res) => {
@@ -238,10 +314,19 @@ export function DashboardPage({
           if (active) setLoading(false);
         });
     } else {
-      const qs = new URLSearchParams({ campaignId: String(campaign.id) });
-      if (regionId) qs.set('regionId', regionId);
-      if (zoneId) qs.set('zoneId', zoneId);
-      if (woredaId) qs.set('woredaId', woredaId);
+      const qs = new URLSearchParams({
+        campaignId: String(campaign.id),
+        structure: structureType,
+      });
+      if (structureType === 'OLD') {
+        if (regionId) qs.set('regionId', regionId);
+        if (zoneId) qs.set('zoneId', zoneId);
+        if (woredaId) qs.set('woredaId', woredaId);
+      } else {
+        if (zoneTownCity) qs.set('zoneTownCity', zoneTownCity);
+        if (administration) qs.set('administration', administration);
+        if (newUnitId) qs.set('newUnitId', newUnitId);
+      }
       if (campaignDayId) qs.set('campaignDayId', campaignDayId);
 
       apiRequest<DashboardData>(`/admin/dashboard?${qs.toString()}`)
@@ -259,7 +344,7 @@ export function DashboardPage({
     return () => {
       active = false;
     };
-  }, [campaign, viewMode, regionId, zoneId, woredaId, campaignDayId]);
+  }, [campaign, viewMode, structureType, regionId, zoneId, woredaId, zoneTownCity, administration, newUnitId, campaignDayId]);
 
   async function handleExport(fmt: 'xlsx' | 'csv' | 'pdf') {
     if (!campaign) return;
@@ -395,62 +480,189 @@ export function DashboardPage({
         </div>
       </div>
 
+      {/* Administrative Structure Selector (New vs Old Oromia Administrative Structure) */}
+      <div className="bg-white border border-slate-200 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-2.5">
+          <Network className="h-4 w-4 text-[#485EA9] shrink-0" />
+          <div>
+            <div className="font-bold text-slate-900">Administrative Structure Perspective</div>
+            <div className="text-[11px] text-slate-500">
+              {structureType === 'NEW'
+                ? 'Showing New Oromia Administrative Structure (Zone / Town / City → Administration → Woreda). Uses only verified mappings.'
+                : 'Showing Old Oromia Administrative Structure (preserved historical reporting hierarchy).'}
+            </div>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex border border-slate-300 rounded overflow-hidden bg-white">
+            <button
+              type="button"
+              onClick={() => {
+                setStructureType('NEW');
+                setRegionId('');
+                setZoneId('');
+                setWoredaId('');
+              }}
+              className={`px-3 py-1.5 font-bold transition-colors ${
+                structureType === 'NEW' ? 'bg-[#3A99CF] text-white' : 'text-slate-700 hover:bg-[#F5F7FA]'
+              }`}
+            >
+              New Oromia Administrative Structure
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setStructureType('OLD');
+                setZoneTownCity('');
+                setAdministration('');
+                setNewUnitId('');
+              }}
+              className={`px-3 py-1.5 font-bold transition-colors ${
+                structureType === 'OLD' ? 'bg-[#485EA9] text-white' : 'text-slate-700 hover:bg-[#F5F7FA]'
+              }`}
+            >
+              Old Oromia Administrative Structure
+            </button>
+          </div>
+          {(viewMode === 'annual' ? annualData?.structureMeta : data?.structureMeta) && (() => {
+            const metaInfo = (viewMode === 'annual' ? annualData?.structureMeta : data?.structureMeta)!;
+            return (
+              <span className="px-2.5 py-1 rounded bg-[#F5F7FA] border border-slate-200 font-mono text-[11px] text-slate-700 tabular-nums">
+                {metaInfo.zonesCount} Groupings · {metaInfo.totalUnits} Units
+                {metaInfo.code === 'NEW' ? ` · ${metaInfo.mappedUnitsCount} Mapped` : ''}
+              </span>
+            );
+          })()}
+        </div>
+      </div>
+
+      {structureType === 'NEW' &&
+        (viewMode === 'annual' ? annualData?.structureMeta : data?.structureMeta)?.unmappedUnitsCount ? (
+        <div className="bg-[#D29441]/10 border border-[#D29441]/50 rounded-lg px-4 py-2.5 text-xs text-slate-800">
+          <strong className="text-[#D29441]">New Structure Mapping Notice:</strong>{' '}
+          {(viewMode === 'annual' ? annualData?.structureMeta : data?.structureMeta)!.mappedUnitsCount} of{' '}
+          {(viewMode === 'annual' ? annualData?.structureMeta : data?.structureMeta)!.totalUnits} New Oromia units are confirmed against historical woredas.{' '}
+          {(viewMode === 'annual' ? annualData?.structureMeta : data?.structureMeta)!.unmappedUnitsCount} unmapped unit(s) are explicitly excluded from aggregation rather than fuzzy-matched.
+        </div>
+      ) : null}
+
       {/* Geographical Cascade Filters + Mode */}
       <div className="bg-white border border-slate-200 rounded-lg p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
-        <div>
-          <label className="block text-slate-500 mb-1">{t('region')}</label>
-          <select
-            value={regionId}
-            onChange={(e) => {
-              setRegionId(e.target.value);
-              setZoneId('');
-              setWoredaId('');
-            }}
-            className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-          >
-            <option value="">{t('allRegions')}</option>
-            {regions.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.name}
-              </option>
-            ))}
-          </select>
-        </div>
+        {structureType === 'OLD' ? (
+          <>
+            <div>
+              <label className="block text-slate-500 mb-1">{t('region')}</label>
+              <select
+                value={regionId}
+                onChange={(e) => {
+                  setRegionId(e.target.value);
+                  setZoneId('');
+                  setWoredaId('');
+                }}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+              >
+                <option value="">{t('allRegions')}</option>
+                {regions.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-        <div>
-          <label className="block text-slate-500 mb-1">{t('zone')}</label>
-          <select
-            value={zoneId}
-            onChange={(e) => {
-              setZoneId(e.target.value);
-              setWoredaId('');
-            }}
-            className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-          >
-            <option value="">{t('allZones')}</option>
-            {filteredZones.map((z) => (
-              <option key={z.id} value={z.id}>
-                {z.name}
-              </option>
-            ))}
-          </select>
-        </div>
+            <div>
+              <label className="block text-slate-500 mb-1">{t('zone')}</label>
+              <select
+                value={zoneId}
+                onChange={(e) => {
+                  setZoneId(e.target.value);
+                  setWoredaId('');
+                }}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+              >
+                <option value="">{t('allZones')}</option>
+                {filteredZones.map((z) => (
+                  <option key={z.id} value={z.id}>
+                    {z.name}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-        <div>
-          <label className="block text-slate-500 mb-1">{t('woreda')}</label>
-          <select
-            value={woredaId}
-            onChange={(e) => setWoredaId(e.target.value)}
-            className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-          >
-            <option value="">{t('allWoredas')}</option>
-            {filteredWoredas.map((w) => (
-              <option key={w.id} value={w.id}>
-                {w.name}
-              </option>
-            ))}
-          </select>
-        </div>
+            <div>
+              <label className="block text-slate-500 mb-1">{t('woreda')}</label>
+              <select
+                value={woredaId}
+                onChange={(e) => setWoredaId(e.target.value)}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+              >
+                <option value="">{t('allWoredas')}</option>
+                {filteredWoredas.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </>
+        ) : (
+          <>
+            <div>
+              <label className="block text-slate-500 mb-1">Zone / Town / City</label>
+              <select
+                value={zoneTownCity}
+                onChange={(e) => {
+                  setZoneTownCity(e.target.value);
+                  setAdministration('');
+                  setNewUnitId('');
+                }}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+              >
+                <option value="">All Zone / Town / City ({newZoneTownCities.length})</option>
+                {newZoneTownCities.map((ztc) => (
+                  <option key={ztc} value={ztc}>
+                    {ztc}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-slate-500 mb-1">Administration</label>
+              <select
+                value={administration}
+                onChange={(e) => {
+                  setAdministration(e.target.value);
+                  setNewUnitId('');
+                }}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+              >
+                <option value="">All Administrations ({newAdministrations.length})</option>
+                {newAdministrations.map(([code, fullName]) => (
+                  <option key={code} value={code}>
+                    {fullName}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-slate-500 mb-1">New Woreda Unit</label>
+              <select
+                value={newUnitId}
+                onChange={(e) => setNewUnitId(e.target.value)}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+              >
+                <option value="">All New Woredas ({filteredNewWoredas.length})</option>
+                {filteredNewWoredas.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.woreda_name} ({u.administration})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </>
+        )}
 
         {viewMode === 'round' ? (
           <>
@@ -867,11 +1079,13 @@ export function DashboardPage({
               </div>
             </div>
 
-            {/* Zone Performance Table */}
+            {/* Zone / Administration Performance Table */}
             <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
               <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
                 <h3 className="text-sm font-bold text-[#485EA9]">
-                  Zone &amp; City Administration Performance ({campaign.campaign_year} · {campaign.round_label || `Round ${campaign.round_number}`})
+                  {structureType === 'NEW'
+                    ? `New Oromia Administration Performance (${campaign.campaign_year} · ${campaign.round_label || `Round ${campaign.round_number}`})`
+                    : `Zone & City Administration Performance (${campaign.campaign_year} · ${campaign.round_label || `Round ${campaign.round_number}`})`}
                 </h3>
                 <span className="text-xs text-slate-500 tabular-nums">{zonePerformance.length} Administrative Units</span>
               </div>
@@ -879,8 +1093,13 @@ export function DashboardPage({
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-[#F5F7FA] border-b border-slate-200 text-slate-700">
-                      <th className="py-2.5 px-4 font-bold">Zone / Town / City</th>
-                      <th className="py-2.5 px-4 font-bold text-right">Woredas</th>
+                      {structureType === 'NEW' && <th className="py-2.5 px-4 font-bold">Zone / Town / City</th>}
+                      <th className="py-2.5 px-4 font-bold">
+                        {structureType === 'NEW' ? 'Administration (Full Name)' : 'Zone / Town / City'}
+                      </th>
+                      <th className="py-2.5 px-4 font-bold text-right">
+                        {structureType === 'NEW' ? 'New Woredas (Mapped)' : 'Woredas'}
+                      </th>
                       <th className="py-2.5 px-4 font-bold text-right">Planned Target</th>
                       <th className="py-2.5 px-4 font-bold text-right">Vaccinated (0–59m)</th>
                       <th className="py-2.5 px-4 font-bold text-right">60–120m</th>
@@ -895,8 +1114,17 @@ export function DashboardPage({
                       const pct = target > 0 ? ((vacc / target) * 100).toFixed(1) : '0.0';
                       return (
                         <tr key={z.zone_id} className="hover:bg-[#F5F7FA]">
-                          <td className="py-2 px-4 font-medium text-slate-900">{z.zone_name}</td>
-                          <td className="py-2 px-4 text-right font-mono tabular-nums text-slate-600">{z.woredas_count}</td>
+                          {structureType === 'NEW' && (
+                            <td className="py-2 px-4 text-slate-600 font-medium">{z.zone_town_city}</td>
+                          )}
+                          <td className="py-2 px-4 font-medium text-slate-900">
+                            {structureType === 'NEW' ? z.administration_full_name || z.zone_name : z.zone_name}
+                          </td>
+                          <td className="py-2 px-4 text-right font-mono tabular-nums text-slate-600">
+                            {structureType === 'NEW'
+                              ? `${z.woredas_count} (${z.mapped_woredas_count ?? 0})`
+                              : z.woredas_count}
+                          </td>
                           <td className="py-2 px-4 text-right font-mono tabular-nums text-slate-700">{target.toLocaleString()}</td>
                           <td className="py-2 px-4 text-right font-mono tabular-nums text-[#485EA9] font-bold">{vacc.toLocaleString()}</td>
                           <td className="py-2 px-4 text-right font-mono tabular-nums text-slate-600">{Number(z.vaccinated_60_120m || 0).toLocaleString()}</td>

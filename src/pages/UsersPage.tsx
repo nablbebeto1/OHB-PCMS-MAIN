@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { KeyRound, Lock, Plus, ShieldOff, UserCog } from 'lucide-react';
+import { Ban, Info, KeyRound, Lock, Mail, Plus, Send, ShieldOff, UserCog } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiRequest, ApiError } from '../lib/api.ts';
 import type { SettlementItem, WoredaItem, ZoneItem } from '../types/pcms.ts';
@@ -17,6 +17,18 @@ interface GeoAssignmentRow {
   settlement_name: string | null;
 }
 
+interface InvitationSummary {
+  id: number;
+  status: string;
+  expires_at: string;
+  sent_at: string | null;
+  activated_at: string | null;
+  revoked_at: string | null;
+  attempt_count: number;
+  last_error: string | null;
+  created_at: string;
+}
+
 interface UserRow {
   id: number;
   username: string;
@@ -26,6 +38,9 @@ interface UserRow {
   role_code: string;
   role_name: string;
   is_active: boolean;
+  invitation_status?: string;
+  activated_at?: string | null;
+  invitation?: InvitationSummary | null;
   last_login_at: string | null;
   assignments: GeoAssignmentRow[];
 }
@@ -51,18 +66,35 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
   const [message, setMessage] = useState<string | null>(null);
   const [resetTokenBanner, setResetTokenBanner] = useState<{ username: string; token: string } | null>(null);
 
-  // Create User Modal State
+  // Create User Invitation Modal State
   const [showCreate, setShowCreate] = useState(false);
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
-  const [password, setPassword] = useState('');
+  const [expirationHours, setExpirationHours] = useState<number>(72);
+  const [creatingInvite, setCreatingInvite] = useState(false);
   const [roleCode, setRoleCode] = useState('DATA_ENTRY_OFFICER');
   const [scopeLevel, setScopeLevel] = useState<ScopeLevel>('WOREDA');
   const [zoneId, setZoneId] = useState<number>(zones[0]?.id ?? 0);
   const [woredaId, setWoredaId] = useState<number>(woredas[0]?.id ?? 0);
   const [settlementId, setSettlementId] = useState<number>(0);
+
+  // Invitation History Detail Modal State
+  const [inspectingInviteUser, setInspectingInviteUser] = useState<{
+    user: { fullName: string; username: string; email: string; roleName: string; invitationStatus: string; activatedAt?: string | null };
+    invitations: Array<{
+      id: number;
+      status: string;
+      expires_at: string;
+      sent_at: string | null;
+      activated_at: string | null;
+      revoked_at: string | null;
+      attempt_count: number;
+      last_error: string | null;
+      created_at: string;
+    }>;
+  } | null>(null);
 
   // Change Role & Geographical Assignment Modal State
   const [editingUser, setEditingUser] = useState<UserRow | null>(null);
@@ -165,30 +197,115 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
     e.preventDefault();
     setError(null);
     setMessage(null);
+    setCreatingInvite(true);
     const assignments = buildAssignmentPayload(scopeLevel, zoneId, woredaId, settlementId);
 
     try {
-      await apiRequest('/users', {
+      const res = await apiRequest<{
+        id: number;
+        invitationStatus: string;
+        emailSent: boolean;
+        emailError?: string;
+        expiresAt: string;
+      }>('/users', {
         method: 'POST',
         body: JSON.stringify({
           username: username.trim(),
           email: email.trim(),
           fullName: fullName.trim(),
           phoneNumber: phone.trim() || null,
-          password,
           roleCode,
+          expirationHours,
           assignments,
         }),
       });
+      const createdName = username.trim();
+      const createdEmail = email.trim();
       setShowCreate(false);
       setUsername('');
       setEmail('');
       setFullName('');
-      setPassword('');
-      setMessage(`User "${username.trim()}" created cleanly.`);
+      setPhone('');
+      if (res.emailSent) {
+        setMessage(
+          `Invitation created and sent to ${createdEmail} for "${createdName}". Account stays inactive until they set a password via the activation link (expires ${new Date(res.expiresAt).toLocaleString()}).`
+        );
+      } else {
+        setError(
+          `User "${createdName}" was created in Pending state, but the invitation email could not be sent (${res.emailError || 'SMTP delivery failed'}). Verify SMTP settings and click "Resend Invite".`
+        );
+      }
       await loadUsers();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Failed to create user.');
+      setError(err instanceof ApiError ? err.message : 'Failed to create user invitation.');
+    } finally {
+      setCreatingInvite(false);
+    }
+  }
+
+  async function handleResendInvitation(u: UserRow) {
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        emailSent: boolean;
+        emailError?: string;
+        expiresAt: string;
+      }>(`/users/${u.id}/resend-invitation`, {
+        method: 'POST',
+        body: JSON.stringify({ expirationHours: 72 }),
+      });
+      if (res.emailSent) {
+        setMessage(
+          `New invitation email sent to ${u.email} (${u.username}). Previous unused tokens were invalidated. Expires ${new Date(res.expiresAt).toLocaleString()}.`
+        );
+      } else {
+        setError(
+          `Failed to deliver invitation email to ${u.email}: ${res.emailError || 'Check SMTP configuration.'}`
+        );
+      }
+      await loadUsers();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to resend invitation.');
+    }
+  }
+
+  async function handleRevokeInvitation(u: UserRow) {
+    setError(null);
+    setMessage(null);
+    try {
+      await apiRequest(`/users/${u.id}/revoke-invitation`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setMessage(`Pending invitation revoked for ${u.username} (${u.email}).`);
+      await loadUsers();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to revoke invitation.');
+    }
+  }
+
+  async function handleInspectInvitation(u: UserRow) {
+    setError(null);
+    try {
+      const res = await apiRequest<{
+        user: { fullName: string; username: string; email: string; roleName: string; invitationStatus: string; activatedAt?: string | null };
+        invitations: Array<{
+          id: number;
+          status: string;
+          expires_at: string;
+          sent_at: string | null;
+          activated_at: string | null;
+          revoked_at: string | null;
+          attempt_count: number;
+          last_error: string | null;
+          created_at: string;
+        }>;
+      }>(`/users/${u.id}/invitation`);
+      setInspectingInviteUser(res);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to load invitation details.');
     }
   }
 
@@ -360,6 +477,15 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
                   const isProtectedSuperAdmin = u.role_code === 'SUPER_ADMIN' && currentUser?.roleCode !== 'SUPER_ADMIN';
                   const manageable = canActorManageUser(u);
 
+                  const invStatus = u.invitation_status || (u.is_active ? 'ACTIVATED' : 'PENDING');
+                  const isActivated = invStatus === 'ACTIVATED';
+                  const badgeStyle =
+                    invStatus === 'ACTIVATED'
+                      ? 'bg-[#3A99CF]/15 text-[#485EA9]'
+                      : invStatus === 'SENT' || invStatus === 'PENDING'
+                      ? 'bg-[#3A99CF]/10 text-[#3A99CF]'
+                      : 'bg-[#D29441]/15 text-[#D29441]';
+
                   return (
                     <tr key={u.id} className="hover:bg-slate-50">
                       <td className="py-2.5 px-3">
@@ -372,10 +498,23 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
                           ? 'Unassigned'
                           : u.assignments.map(formatAssignmentText).join(', ')}
                       </td>
-                      <td className="py-2.5 px-3">
-                        <span className={u.is_active ? 'text-[#3A99CF] font-bold' : 'text-[#D29441] font-bold'}>
-                          {u.is_active ? 'Active' : 'Deactivated'}
-                        </span>
+                      <td className="py-2.5 px-3 space-y-0.5">
+                        <div className={u.is_active ? 'text-[#3A99CF] font-bold' : 'text-[#D29441] font-bold'}>
+                          {u.is_active ? 'Active' : isActivated ? 'Deactivated' : 'Inactive (Pending)'}
+                        </div>
+                        <div className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${badgeStyle}`}>
+                          {invStatus === 'ACTIVATED'
+                            ? 'Activated'
+                            : invStatus === 'SENT'
+                            ? 'Invitation Sent'
+                            : invStatus === 'FAILED'
+                            ? 'Email Failed'
+                            : invStatus === 'EXPIRED'
+                            ? 'Invite Expired'
+                            : invStatus === 'REVOKED'
+                            ? 'Invite Revoked'
+                            : 'Pending Invite'}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 font-mono text-slate-500">{u.last_login_at ? u.last_login_at.slice(0, 19) : 'Never'}</td>
                       <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
@@ -395,29 +534,62 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
                                 <UserCog className="h-3 w-3" />
                                 <span>Change Role &amp; Geo</span>
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => toggleStatus(u)}
-                                className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
-                              >
-                                {u.is_active ? 'Deactivate' : 'Activate'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => issueResetToken(u)}
-                                className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
-                              >
-                                <KeyRound className="h-3 w-3" />
-                                <span>Reset Token</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => revokeAllSessions(u)}
-                                className="inline-flex items-center gap-1 px-2 py-1 border border-[#D29441] text-[#D29441] rounded hover:bg-[#D29441]/10"
-                              >
-                                <ShieldOff className="h-3 w-3" />
-                                <span>Revoke Sessions</span>
-                              </button>
+                              {!isActivated ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleResendInvitation(u)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 border border-[#485EA9] bg-[#485EA9] text-white rounded hover:bg-[#3A99CF] font-bold"
+                                  >
+                                    <Send className="h-3 w-3" />
+                                    <span>Resend Invite</span>
+                                  </button>
+                                  {invStatus !== 'REVOKED' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRevokeInvitation(u)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 border border-[#D29441] text-[#D29441] rounded hover:bg-[#D29441]/10"
+                                    >
+                                      <Ban className="h-3 w-3" />
+                                      <span>Revoke</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInspectInvitation(u)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
+                                  >
+                                    <Info className="h-3 w-3" />
+                                    <span>Invite Info</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleStatus(u)}
+                                    className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
+                                  >
+                                    {u.is_active ? 'Deactivate' : 'Activate'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => issueResetToken(u)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
+                                  >
+                                    <KeyRound className="h-3 w-3" />
+                                    <span>Reset Token</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => revokeAllSessions(u)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 border border-[#D29441] text-[#D29441] rounded hover:bg-[#D29441]/10"
+                                  >
+                                    <ShieldOff className="h-3 w-3" />
+                                    <span>Revoke Sessions</span>
+                                  </button>
+                                </>
+                              )}
                             </>
                           )
                         )}
@@ -448,11 +620,16 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
         </div>
       </div>
 
-      {/* Create User Modal */}
+      {/* Invite User Modal (Automated Account Activation) */}
       {showCreate && (
         <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center p-4 z-50">
           <form onSubmit={handleCreateUser} className="bg-white border border-slate-200 rounded-lg max-w-lg w-full p-5 space-y-3.5">
-            <h3 className="text-sm font-bold text-slate-900">Create Campaign User &amp; Assign Geography</h3>
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">Invite Campaign User &amp; Assign Geography</h3>
+              <p className="text-[11px] text-slate-600 mt-0.5">
+                No manual password is created by the administrator. An official invitation email with a single-use activation link is dispatched so the user sets their own password.
+              </p>
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
@@ -465,7 +642,7 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Email</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Official Email</label>
                 <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded" />
               </div>
               <div>
@@ -483,8 +660,16 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Initial Password (min 8 chars)</label>
-                <input type="password" required minLength={8} value={password} onChange={(e) => setPassword(e.target.value)} className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded" />
+                <label className="block text-xs font-medium text-slate-700 mb-1">Invitation Expiry (Hours)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={720}
+                  required
+                  value={expirationHours}
+                  onChange={(e) => setExpirationHours(Number(e.target.value || 72))}
+                  className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded tabular-nums"
+                />
               </div>
             </div>
             <div className="grid grid-cols-2 gap-3">
@@ -587,7 +772,14 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
 
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowCreate(false)} className="px-3 py-1.5 text-xs border border-slate-300 rounded">Cancel</button>
-              <button type="submit" className="px-3 py-1.5 text-xs bg-[#485EA9] hover:bg-[#3A99CF] text-white rounded font-bold transition-colors">Create User</button>
+              <button
+                type="submit"
+                disabled={creatingInvite}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs bg-[#485EA9] hover:bg-[#3A99CF] text-white rounded font-bold disabled:opacity-50 transition-colors"
+              >
+                <Mail className="h-3.5 w-3.5" />
+                <span>{creatingInvite ? 'Sending Invitation...' : 'Send User Invitation'}</span>
+              </button>
             </div>
           </form>
         </div>
@@ -748,6 +940,59 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Invitation Details & History Modal */}
+      {inspectingInviteUser && (
+        <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center p-4 z-50">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-lg w-full p-5 space-y-4 text-xs">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Invitation &amp; Activation Details</h3>
+                <p className="text-slate-600 mt-0.5">
+                  {inspectingInviteUser.user.fullName} ({inspectingInviteUser.user.username}) · {inspectingInviteUser.user.email}
+                </p>
+              </div>
+              <span className="px-2 py-0.5 rounded bg-slate-100 font-bold text-[#485EA9]">
+                {inspectingInviteUser.user.invitationStatus}
+              </span>
+            </div>
+
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {inspectingInviteUser.invitations.length === 0 ? (
+                <div className="text-slate-500">No invitation records recorded.</div>
+              ) : (
+                inspectingInviteUser.invitations.map((inv) => (
+                  <div key={inv.id} className="p-3 bg-[#F5F7FA] border border-slate-200 rounded space-y-1">
+                    <div className="flex items-center justify-between font-bold">
+                      <span>Attempt #{inv.attempt_count}</span>
+                      <span className={inv.status === 'FAILED' || inv.status === 'EXPIRED' ? 'text-[#D29441]' : 'text-[#485EA9]'}>
+                        {inv.status}
+                      </span>
+                    </div>
+                    <div className="text-slate-600">Created: {new Date(inv.created_at).toLocaleString()}</div>
+                    <div className="text-slate-600">Expires: {new Date(inv.expires_at).toLocaleString()}</div>
+                    {inv.sent_at && <div className="text-slate-600">Sent: {new Date(inv.sent_at).toLocaleString()}</div>}
+                    {inv.revoked_at && <div className="text-[#D29441]">Revoked: {new Date(inv.revoked_at).toLocaleString()}</div>}
+                    {inv.last_error && (
+                      <div className="text-[#D29441] font-medium">Delivery Error: {inv.last_error}</div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setInspectingInviteUser(null)}
+                className="px-3.5 py-1.5 border border-slate-300 rounded font-medium"
+              >
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -564,5 +564,253 @@ export function createAuthRouter(db: DbClient) {
     res.json({ ok: true });
   });
 
+  // Preview invitation & account details safely before activation (unauthenticated, token-bound)
+  router.get('/activate-account/preview', async (req: Request, res: Response) => {
+    const rawToken = String(req.query.token || '').trim();
+    if (!rawToken || rawToken.length < 16) {
+      res.status(400).json({ valid: false, status: 'INVALID', detail: 'Activation token is missing or invalid.' });
+      return;
+    }
+
+    const tokenHash = sha256Hex(rawToken);
+    const inv = await db.queryOne<{
+      id: number;
+      user_id: number;
+      email: string;
+      invite_username: string;
+      role_code: string;
+      status: string;
+      expires_at: string;
+      activated_at: string | null;
+      revoked_at: string | null;
+      full_name: string;
+      current_username: string;
+      is_active: number;
+      invitation_status: string | null;
+      role_name: string;
+    }>(
+      `SELECT ui.id, ui.user_id, ui.email, ui.username AS invite_username, ui.role_code,
+              ui.status, ui.expires_at, ui.activated_at, ui.revoked_at,
+              u.full_name, u.username AS current_username, u.is_active, u.invitation_status,
+              r.name AS role_name
+       FROM user_invitations ui
+       JOIN users u ON u.id = ui.user_id
+       JOIN roles r ON r.id = u.role_id
+       WHERE ui.token_hash = $1`,
+      [tokenHash]
+    );
+
+    if (!inv) {
+      res.status(404).json({ valid: false, status: 'INVALID', detail: 'Activation link is invalid or unrecognized.' });
+      return;
+    }
+
+    if (inv.status === 'ACTIVATED' || inv.activated_at || (inv.is_active && inv.invitation_status === 'ACTIVATED')) {
+      res.status(400).json({
+        valid: false,
+        status: 'ACTIVATED',
+        detail: 'This account has already been activated. Please proceed to Sign In.',
+      });
+      return;
+    }
+
+    if (inv.status === 'REVOKED' || inv.revoked_at) {
+      res.status(400).json({
+        valid: false,
+        status: 'REVOKED',
+        detail: 'This invitation link has been revoked by an administrator. Request a new invitation if you still need access.',
+      });
+      return;
+    }
+
+    if (inv.status === 'EXPIRED' || new Date(inv.expires_at).getTime() <= Date.now()) {
+      const now = new Date().toISOString();
+      await db.transaction(async (tx) => {
+        await tx.execute(`UPDATE user_invitations SET status = 'EXPIRED', updated_at = $1 WHERE id = $2`, [now, inv.id]);
+        await tx.execute(
+          `UPDATE users SET invitation_status = 'EXPIRED', updated_at = $1 WHERE id = $2 AND invitation_status <> 'ACTIVATED'`,
+          [now, inv.user_id]
+        );
+      });
+      res.status(400).json({
+        valid: false,
+        status: 'EXPIRED',
+        detail: 'This invitation link has expired. Please ask an administrator to resend a new invitation.',
+      });
+      return;
+    }
+
+    const assignments = await db.query<{
+      scope_level: string;
+      region_name: string | null;
+      zone_name: string | null;
+      woreda_name: string | null;
+      settlement_name: string | null;
+    }>(
+      `SELECT uga.scope_level, rg.name AS region_name, zn.name AS zone_name, wr.name AS woreda_name, st.name AS settlement_name
+       FROM user_geographical_assignments uga
+       LEFT JOIN regions rg ON rg.id = uga.region_id
+       LEFT JOIN zones zn ON zn.id = uga.zone_id
+       LEFT JOIN woredas wr ON wr.id = uga.woreda_id
+       LEFT JOIN settlements st ON st.id = uga.settlement_id
+       WHERE uga.user_id = $1`,
+      [inv.user_id]
+    );
+
+    res.json({
+      valid: true,
+      account: {
+        fullName: inv.full_name,
+        email: inv.email,
+        username: inv.current_username,
+        roleCode: inv.role_code,
+        roleName: inv.role_name,
+        expiresAt: inv.expires_at,
+        assignments,
+      },
+    });
+  });
+
+  // Complete account activation (user sets own password, token invalidated atomically)
+  router.post('/activate-account', async (req: Request, res: Response) => {
+    const { token, username, password, confirmPassword } = req.body ?? {};
+    const rawToken = String(token || '').trim();
+    const cleanPassword = String(password || '');
+    const cleanConfirm = String(confirmPassword || '');
+
+    if (!rawToken || rawToken.length < 16) {
+      res.status(400).json({ detail: 'Activation token is missing or invalid.' });
+      return;
+    }
+    if (cleanPassword !== cleanConfirm) {
+      res.status(400).json({ detail: 'Password and confirm password do not match.' });
+      return;
+    }
+
+    const pwErrors: string[] = [];
+    if (cleanPassword.length < 10) pwErrors.push('at least 10 characters');
+    if (!/[A-Z]/.test(cleanPassword)) pwErrors.push('an uppercase letter');
+    if (!/[a-z]/.test(cleanPassword)) pwErrors.push('a lowercase letter');
+    if (!/[0-9]/.test(cleanPassword)) pwErrors.push('a number');
+    if (!/[^A-Za-z0-9]/.test(cleanPassword)) pwErrors.push('a special character');
+    if (pwErrors.length > 0) {
+      res.status(400).json({
+        detail: `Password does not meet security policy. Required: ${pwErrors.join(', ')}.`,
+      });
+      return;
+    }
+
+    const tokenHash = sha256Hex(rawToken);
+    const inv = await db.queryOne<{
+      id: number;
+      user_id: number;
+      email: string;
+      username: string;
+      role_code: string;
+      status: string;
+      expires_at: string;
+      activated_at: string | null;
+      revoked_at: string | null;
+      current_username: string;
+      is_active: number;
+      invitation_status: string | null;
+    }>(
+      `SELECT ui.id, ui.user_id, ui.email, ui.username, ui.role_code, ui.status, ui.expires_at,
+              ui.activated_at, ui.revoked_at, u.username AS current_username, u.is_active, u.invitation_status
+       FROM user_invitations ui
+       JOIN users u ON u.id = ui.user_id
+       WHERE ui.token_hash = $1`,
+      [tokenHash]
+    );
+
+    if (!inv) {
+      res.status(404).json({ detail: 'Invalid activation token.' });
+      return;
+    }
+    if (inv.status === 'ACTIVATED' || inv.activated_at || (inv.is_active && inv.invitation_status === 'ACTIVATED')) {
+      res.status(400).json({ detail: 'This account has already been activated. Each activation link can only be used once.' });
+      return;
+    }
+    if (inv.status === 'REVOKED' || inv.revoked_at) {
+      res.status(400).json({ detail: 'This invitation link has been revoked by an administrator.' });
+      return;
+    }
+    if (inv.status === 'EXPIRED' || new Date(inv.expires_at).getTime() <= Date.now()) {
+      const nowExp = new Date().toISOString();
+      await db.transaction(async (tx) => {
+        await tx.execute(`UPDATE user_invitations SET status = 'EXPIRED', updated_at = $1 WHERE id = $2`, [nowExp, inv.id]);
+        await tx.execute(
+          `UPDATE users SET invitation_status = 'EXPIRED', updated_at = $1 WHERE id = $2 AND invitation_status <> 'ACTIVATED'`,
+          [nowExp, inv.user_id]
+        );
+      });
+      res.status(400).json({ detail: 'This invitation link has expired. Ask an administrator to resend your invitation.' });
+      return;
+    }
+
+    const desiredUsername = String(username || inv.current_username || '').trim();
+    if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(desiredUsername)) {
+      res.status(400).json({ detail: 'Username must be 3-40 characters using letters, numbers, dots, underscores, or hyphens.' });
+      return;
+    }
+
+    const conflictingUser = await db.queryOne<{ id: number }>(
+      `SELECT id FROM users WHERE LOWER(username) = LOWER($1) AND id <> $2`,
+      [desiredUsername, inv.user_id]
+    );
+    if (conflictingUser) {
+      res.status(409).json({ detail: `Username "${desiredUsername}" is already in use. Choose another username.` });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const passwordHash = hashPassword(cleanPassword);
+
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE users
+         SET username = $1, password_hash = $2, is_active = 1, must_change_password = 0,
+             invitation_status = 'ACTIVATED', activated_at = $3, updated_at = $3
+         WHERE id = $4`,
+        [desiredUsername, passwordHash, now, inv.user_id]
+      );
+      await tx.execute(
+        `UPDATE user_invitations
+         SET status = 'ACTIVATED', username = $1, activated_at = $2, updated_at = $2
+         WHERE id = $3`,
+        [desiredUsername, now, inv.id]
+      );
+      await tx.execute(
+        `UPDATE user_invitations
+         SET status = 'REVOKED', revoked_at = $1, updated_at = $1
+         WHERE user_id = $2 AND id <> $3 AND status IN ('PENDING','SENT','FAILED')`,
+        [now, inv.user_id, inv.id]
+      );
+    });
+
+    await recordAuditLog(db, {
+      actorUserId: inv.user_id,
+      actorUsername: desiredUsername,
+      action: 'USER_ACCOUNT_ACTIVATED',
+      entityType: 'users',
+      entityId: inv.user_id,
+      afterState: {
+        invitationId: inv.id,
+        username: desiredUsername,
+        email: inv.email,
+        roleCode: inv.role_code,
+        activatedAt: now,
+      },
+      req,
+    });
+
+    res.json({
+      ok: true,
+      username: desiredUsername,
+      email: inv.email,
+      message: 'Your OHB-PCMS account has been activated. You can now sign in with your password.',
+    });
+  });
+
   return router;
 }

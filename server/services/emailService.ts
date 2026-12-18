@@ -7,6 +7,7 @@ export type SmtpEncryption = 'NONE' | 'SSL_TLS' | 'STARTTLS';
 export type EmailDeliveryStatus = 'QUEUED' | 'SENT' | 'DELIVERY_CONFIRMED' | 'FAILED';
 
 export type NotificationEventKey =
+  | 'USER_INVITATION'
   | 'NEW_USER_CREATED'
   | 'PASSWORD_RESET_REQUEST'
   | 'ADMIN_PASSWORD_RESET'
@@ -31,6 +32,16 @@ export interface NotificationEventSeed {
 export const DEFAULT_SENDER_NAME = 'Oromia Health Bureau – OHB-PCMS';
 
 export const EMAIL_NOTIFICATION_EVENTS: NotificationEventSeed[] = [
+  {
+    eventKey: 'USER_INVITATION',
+    eventName: 'User Account Invitation & Activation',
+    description: 'Sent when an authorized administrator invites a new user to activate their OHB-PCMS account and create their own password.',
+    recipientScope: 'TARGET_USER',
+    defaultEnabled: true,
+    subjectTemplate: 'Welcome to OHB-PCMS – Complete Your Account Setup',
+    bodyTemplate:
+      'Dear {{user_name}},\n\nYou have been invited to join the Oromia Health Bureau Polio Campaign Management System (OHB-PCMS).\n\nAssigned Role: {{role_name}}\nUsername: {{username}}\nGeographical Assignment: {{geo_scope}}\nInvitation Expires: {{expires_at}} ({{expiration_hours}} hours)\n\nActivate your account and set your personal password using the single-use link below:\n{{activation_link}}\n\nFor security, no password was generated or sent in this message. If you did not expect this invitation, please contact your OHB administrator.',
+  },
   {
     eventKey: 'NEW_USER_CREATED',
     eventName: 'New User Account Creation',
@@ -541,6 +552,9 @@ export function renderOhbEmailHtml(params: {
   bodyText: string;
   campaignYear?: string;
   campaignRound?: string;
+  actionButtonUrl?: string;
+  actionButtonLabel?: string;
+  logoUrl?: string;
 }): { html: string; text: string } {
   const safeSender = escapeHtml(params.senderName || DEFAULT_SENDER_NAME);
   const safeSubject = escapeHtml(params.subject);
@@ -548,7 +562,7 @@ export function renderOhbEmailHtml(params: {
     .split(/\n{2,}/)
     .map((block) => {
       const lines = block.split('\n').map((line) => {
-        // Highlight http(s) reset links safely
+        // Highlight http(s) links safely
         const urlMatch = line.match(/(https?:\/\/[^\s]+)/i);
         if (urlMatch) {
           const safeUrl = sanitizeSafeLink(urlMatch[1]);
@@ -568,6 +582,19 @@ export function renderOhbEmailHtml(params: {
   ]
     .filter(Boolean)
     .join(' &middot; ');
+
+  const safeActionUrl = params.actionButtonUrl ? sanitizeSafeLink(params.actionButtonUrl) : '';
+  const safeActionLabel = escapeHtml(params.actionButtonLabel || 'Complete Account Setup');
+  const safeLogoUrl = params.logoUrl ? sanitizeSafeLink(params.logoUrl) : '';
+  const logoBadgeHtml = safeLogoUrl
+    ? `<img src="${escapeHtml(safeLogoUrl)}" alt="Oromia Health Bureau Logo" width="40" height="40" style="display:block;width:40px;height:40px;object-fit:contain;border-radius:6px;border:1px solid #e2e8f0;background:#ffffff;" />`
+    : `<div style="width:38px;height:38px;border-radius:6px;background-color:#485EA9;color:#FFFFFF;font-family:Arial,Helvetica,sans-serif;font-weight:bold;font-size:13px;line-height:38px;text-align:center;border:2px solid #3A99CF;">OHB</div>`;
+
+  const ctaHtml = safeActionUrl
+    ? `<div style="margin:20px 0 8px 0;">
+         <a href="${escapeHtml(safeActionUrl)}" style="display:inline-block;padding:12px 22px;background-color:#485EA9;color:#FFFFFF;font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:bold;text-decoration:none;border-radius:6px;">${safeActionLabel}</a>
+       </div>`
+    : '';
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -596,7 +623,7 @@ export function renderOhbEmailHtml(params: {
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
                 <tr>
                   <td width="44" valign="middle">
-                    <div style="width:38px;height:38px;border-radius:6px;background-color:#485EA9;color:#FFFFFF;font-family:Arial,Helvetica,sans-serif;font-weight:bold;font-size:13px;line-height:38px;text-align:center;border:2px solid #3A99CF;">OHB</div>
+                    ${logoBadgeHtml}
                   </td>
                   <td valign="middle" style="padding-left:12px;">
                     <div style="font-family:Arial,Helvetica,sans-serif;font-weight:bold;font-size:15px;color:#485EA9;">${safeSender}</div>
@@ -615,6 +642,7 @@ export function renderOhbEmailHtml(params: {
             <td style="padding:24px;">
               <h1 style="margin:0 0 16px 0;font-family:Arial,Helvetica,sans-serif;font-size:17px;font-weight:bold;color:#485EA9;">${safeSubject}</h1>
               ${paragraphs}
+              ${ctaHtml}
             </td>
           </tr>
           <tr>
@@ -698,6 +726,9 @@ async function deliverSingleEmail(
     triggeredByUserId?: number | null;
     campaignYear?: string;
     campaignRound?: string;
+    actionButtonUrl?: string;
+    actionButtonLabel?: string;
+    logoUrl?: string;
     secretsToRedact?: string[];
   }
 ): Promise<{ logId: number; status: EmailDeliveryStatus; messageId: string | null; errorMessage: string | null }> {
@@ -736,6 +767,9 @@ async function deliverSingleEmail(
     bodyText: params.bodyText,
     campaignYear: params.campaignYear,
     campaignRound: params.campaignRound,
+    actionButtonUrl: params.actionButtonUrl,
+    actionButtonLabel: params.actionButtonLabel,
+    logoUrl: params.logoUrl,
   });
 
   const maxAttempts = 3;
@@ -1022,4 +1056,104 @@ export async function sendEmailNotification(
   }
 
   return { skipped: false, sentCount, failedCount };
+}
+
+export async function sendUserInvitationEmail(
+  db: DbClient,
+  params: {
+    recipientEmail: string;
+    recipientName: string;
+    username: string;
+    roleName: string;
+    geoScope: string;
+    activationLink: string;
+    expiresAt: string;
+    expirationHours: number;
+    baseAppUrl?: string;
+    triggeredByUserId: number;
+    secretsToRedact?: string[];
+  }
+): Promise<{
+  ok: boolean;
+  deliveryStatus: EmailDeliveryStatus;
+  errorMessage: string | null;
+  logId: number | null;
+}> {
+  const runtime = await resolveSmtpRuntime(db);
+  if (!runtime || !runtime.isEnabled || !runtime.host || !isValidEmail(runtime.senderEmail)) {
+    return {
+      ok: false,
+      deliveryStatus: 'FAILED',
+      errorMessage: 'SMTP email delivery is not configured or enabled. Enable SMTP in Email Settings and click Resend Invitation.',
+      logId: null,
+    };
+  }
+
+  const template = await db.queryOne<{
+    subject_template: string;
+    body_template: string;
+    sender_name: string;
+  }>(`SELECT subject_template, body_template, sender_name FROM email_templates WHERE event_key = 'USER_INVITATION'`);
+
+  const defaultTpl = EMAIL_NOTIFICATION_EVENTS.find((e) => e.eventKey === 'USER_INVITATION')!;
+  const subjectTpl = template?.subject_template || defaultTpl.subjectTemplate;
+  const bodyTpl = template?.body_template || defaultTpl.bodyTemplate;
+
+  const activeCamp = await db.queryOne<{ campaign_year: number; round_label: string | null; round_number: number }>(
+    `SELECT campaign_year, round_label, round_number FROM campaigns WHERE status = 'ACTIVE' ORDER BY campaign_year DESC, round_number ASC LIMIT 1`
+  );
+
+  const vars: Record<string, string> = {
+    system_name: 'OHB-PCMS',
+    user_name: params.recipientName,
+    username: params.username,
+    role_name: params.roleName,
+    geo_scope: params.geoScope,
+    activation_link: params.activationLink,
+    expires_at: params.expiresAt,
+    expiration_hours: String(params.expirationHours),
+    campaign_year: activeCamp ? String(activeCamp.campaign_year) : '',
+    campaign_round: activeCamp ? activeCamp.round_label || `Round ${activeCamp.round_number}` : '',
+    submission_date: new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
+  };
+
+  const subject = interpolateTemplate(subjectTpl, vars);
+  const bodyText = interpolateTemplate(bodyTpl, vars);
+
+  let logoUrl: string | undefined;
+  if (params.baseAppUrl) {
+    const logoAsset = await db.queryOne<{ id: number }>(
+      `SELECT id FROM branding_assets WHERE asset_slot IN ('primary_logo','login_logo') AND is_active = 1 LIMIT 1`
+    );
+    if (logoAsset) {
+      logoUrl = `${params.baseAppUrl.replace(/\/$/, '')}/api/v1/branding/assets/primary_logo`;
+    }
+  }
+
+  const effectiveRuntime: ResolvedSmtpRuntime = {
+    ...runtime,
+    senderName: sanitizeHeaderText(template?.sender_name || runtime.senderName),
+  };
+
+  const res = await deliverSingleEmail(db, effectiveRuntime, {
+    recipientEmail: params.recipientEmail,
+    recipientName: params.recipientName,
+    subject,
+    bodyText,
+    notificationType: 'USER_INVITATION',
+    triggeredByUserId: params.triggeredByUserId,
+    campaignYear: vars.campaign_year,
+    campaignRound: vars.campaign_round,
+    actionButtonUrl: params.activationLink,
+    actionButtonLabel: 'Activate OHB-PCMS Account & Set Password',
+    logoUrl,
+    secretsToRedact: params.secretsToRedact,
+  });
+
+  return {
+    ok: res.status !== 'FAILED',
+    deliveryStatus: res.status,
+    errorMessage: res.errorMessage,
+    logId: res.logId,
+  };
 }
