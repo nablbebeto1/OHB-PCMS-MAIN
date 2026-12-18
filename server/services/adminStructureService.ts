@@ -61,6 +61,8 @@ export function resolveBundledNewStructureCsvPath(): string {
   const candidates = [
     path.resolve(process.cwd(), 'public', 'assets', 'aistudio', NEW_OROMIA_CSV_FILENAME),
     path.resolve(process.cwd(), 'dist', 'assets', 'aistudio', NEW_OROMIA_CSV_FILENAME),
+    path.resolve(process.cwd(), 'public', 'assets', 'aistudio', 'Oromia_Aligned_All_In_One_2026.csv'),
+    path.resolve(process.cwd(), 'dist', 'assets', 'aistudio', 'Oromia_Aligned_All_In_One_2026.csv'),
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;

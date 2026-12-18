@@ -11,3 +11,5 @@ backups/
 data/*.sqlite*
 data/*.db*
 data/.runtime_secrets.json
+uploads/
+server.js
