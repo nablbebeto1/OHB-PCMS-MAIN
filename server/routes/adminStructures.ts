@@ -18,6 +18,7 @@ import {
   resolveBundledNewStructureCsvPath,
   setAdminStructurePerspective,
 } from '../services/adminStructureService.ts';
+import { buildNewUnitScopeSql, normalizeLookupToken } from '../utils/newOromiaScope.ts';
 
 const csvUpload = multer({
   storage: multer.memoryStorage(),
@@ -43,29 +44,24 @@ export function createAdminStructuresRouter(db: DbClient) {
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
 
-  // 0. Get & persist active Administrative Structure perspective (OLD vs NEW)
+  // 0. Exclusive NEW_OROMIA administrative structure perspective
   router.get('/perspective', async (_req: Request, res: Response) => {
     const state = await getAdminStructurePerspective(db);
-    res.json(state);
+    res.json({ ...state, perspective: 'NEW', structureCode: 'NEW_OROMIA', lockedToNew: true });
   });
 
   router.put('/perspective', requirePermission('campaign:manage'), async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const raw = String(req.body?.perspective || '').trim().toUpperCase();
-    if (raw !== 'OLD' && raw !== 'NEW') {
-      res.status(400).json({ detail: 'perspective must be either "OLD" or "NEW".' });
-      return;
-    }
-    const saved = await setAdminStructurePerspective(db, raw, actor.id);
+    const saved = await setAdminStructurePerspective(db, 'NEW', actor.id);
     await recordAuditLog(db, {
       actorUserId: actor.id,
       actorUsername: actor.username,
       action: 'ADMIN_STRUCTURE_PERSPECTIVE_UPDATED',
       entityType: 'system_settings',
-      afterState: saved,
+      afterState: { ...saved, lockedToNew: true },
       req,
     });
-    res.json({ ok: true, ...saved });
+    res.json({ ok: true, ...saved, structureCode: 'NEW_OROMIA', lockedToNew: true });
   });
 
   // 1. Overview of New & Old Oromia Administrative Structures
@@ -519,28 +515,29 @@ export function createAdminStructuresRouter(db: DbClient) {
       return;
     }
 
-    // NEW_OROMIA
+    // NEW_OROMIA with direct backend RBAC scope enforcement and case-insensitive search
+    const search = req.query.search ? String(req.query.search).trim() : '';
     const params: unknown[] = [structure.id];
     let idx = 2;
     let where = `asu.structure_id = $1 AND asu.is_active = 1`;
     if (zoneTownCity) {
-      where += ` AND asu.zone_town_city = $${idx++}`;
+      where += ` AND LOWER(asu.zone_town_city) = LOWER($${idx++})`;
       params.push(zoneTownCity);
     }
     if (administration) {
-      where += ` AND asu.administration = $${idx++}`;
+      where += ` AND (LOWER(asu.administration) = LOWER($${idx++}) OR LOWER(asu.administration_full_name) = LOWER($${idx - 1}))`;
       params.push(administration);
     }
 
     let scopeSql = '1=1';
     let scopeParams: unknown[] = [];
     if (!isNationalOrSuper(user)) {
-      const scope = buildWoredaScopeFilter(user, idx, 'm.old_woreda_id', 'ow.zone_id', 'oz.region_id');
-      scopeSql = `(m.mapping_status = 'CONFIRMED' AND ${scope.sql})`;
+      const scope = buildNewUnitScopeSql(user, idx, 'asu');
+      scopeSql = scope.sql;
       scopeParams = scope.params;
     }
 
-    const units = await db.query<Record<string, unknown>>(
+    const rawUnits = await db.query<Record<string, unknown>>(
       `SELECT asu.id, asu.zone_town_city, asu.administration, asu.administration_full_name, asu.woreda_name,
               asu.display_order, COALESCE(m.mapping_status, 'UNMAPPED') AS mapping_status,
               m.old_woreda_id, ow.name AS mapped_old_woreda_name, oz.name AS mapped_old_zone_name
@@ -553,11 +550,20 @@ export function createAdminStructuresRouter(db: DbClient) {
       [...params, ...scopeParams]
     );
 
-    const zoneTownCities = Array.from(new Set(units.map((u) => String(u.zone_town_city))));
+    const searchNorm = normalizeLookupToken(search);
+    const units = searchNorm
+      ? rawUnits.filter((u) =>
+          normalizeLookupToken(
+            `${u.zone_town_city} ${u.administration} ${u.administration_full_name} ${u.woreda_name}`
+          ).includes(searchNorm)
+        )
+      : rawUnits;
+
+    const zoneTownCities = Array.from(new Set(units.map((u) => String(u.zone_town_city)))).sort();
     const administrations = Array.from(
       new Map(
         units.map((u) => [
-          String(u.administration),
+          `${u.zone_town_city}|||${u.administration}`,
           {
             code: String(u.administration),
             fullName: String(u.administration_full_name),
@@ -565,7 +571,7 @@ export function createAdminStructuresRouter(db: DbClient) {
           },
         ])
       ).values()
-    );
+    ).sort((a, b) => a.fullName.localeCompare(b.fullName));
 
     res.json({ structure, units, zoneTownCities, administrations });
   });

@@ -8,10 +8,10 @@ Type=simple
 User=ohbpcms
 Group=ohbpcms
 WorkingDirectory=/opt/ohb-pcms
-EnvironmentFile=/etc/ohb-pcms/ohb-pcms.env
 Environment=NODE_ENV=production
 Environment=APP_ENV=production
-Environment=PORT=3000
+Environment=PORT=1119
+EnvironmentFile=/etc/ohb-pcms/ohb-pcms.env
 ExecStart=/usr/bin/node /opt/ohb-pcms/server.js
 Restart=always
 RestartSec=5

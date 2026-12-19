@@ -11,7 +11,7 @@ module.exports = {
       env: {
         NODE_ENV: 'production',
         APP_ENV: 'production',
-        PORT: '3000',
+        PORT: '1119',
       },
       out_file: '/opt/ohb-pcms/logs/app-out.log',
       error_file: '/opt/ohb-pcms/logs/app-error.log',

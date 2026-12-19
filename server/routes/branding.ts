@@ -35,14 +35,19 @@ export function createBrandingRouter(db: DbClient) {
   const requireAuth = createAuthMiddleware(db);
 
   // Public: active branding settings, uploaded asset URLs, and active campaign banner
-  router.get('/active', async (_req: Request, res: Response) => {
-    const bundle = await getActiveBrandingBundle(db);
-    res.json(bundle);
+  router.get('/active', async (_req: Request, res: Response, next) => {
+    try {
+      const bundle = await getActiveBrandingBundle(db);
+      res.json(bundle);
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Public: dynamic Web App Manifest reflecting customized icons, title, and theme color
-  router.get('/manifest.webmanifest', async (_req: Request, res: Response) => {
-    const bundle = await getActiveBrandingBundle(db);
+  router.get('/manifest.webmanifest', async (_req: Request, res: Response, next) => {
+    try {
+      const bundle = await getActiveBrandingBundle(db);
     const icons: Array<{ src: string; sizes: string; type: string }> = [];
     if (bundle.assets.favicon_png) {
       icons.push({
@@ -66,16 +71,19 @@ export function createBrandingRouter(db: DbClient) {
       });
     }
 
-    res.type('application/manifest+json').json({
-      name: bundle.settings.fullName,
-      short_name: bundle.settings.shortName,
-      description: bundle.settings.tagline,
-      start_url: '/',
-      display: 'standalone',
-      background_color: bundle.settings.dashboardBg,
-      theme_color: bundle.settings.secondaryColor,
-      icons,
-    });
+      res.type('application/manifest+json').json({
+        name: bundle.settings.fullName,
+        short_name: bundle.settings.shortName,
+        description: bundle.settings.tagline,
+        start_url: '/',
+        display: 'standalone',
+        background_color: bundle.settings.dashboardBg,
+        theme_color: bundle.settings.secondaryColor,
+        icons,
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Public: safely serve uploaded branding asset from persistent ./uploads/branding directory

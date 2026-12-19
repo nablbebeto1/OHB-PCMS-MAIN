@@ -23,7 +23,7 @@ import {
   type PreloaderConfig,
   useBranding,
 } from '../context/BrandingContext.tsx';
-import { apiRequest, ApiError, getAccessToken, resolveApiBase } from '../lib/api.ts';
+import { apiFormUpload, apiRequest, ApiError } from '../lib/api.ts';
 
 interface BrandingHistoryRow {
   id: number;
@@ -224,18 +224,7 @@ export function BrandingSettingsPage() {
     try {
       const fd = new FormData();
       fd.append('file', file);
-      const token = getAccessToken();
-      const res = await fetch(`${resolveApiBase()}/branding/assets/${slot}`, {
-        method: 'POST',
-        headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          'X-Requested-With': 'OHB-PCMS',
-        },
-        credentials: 'include',
-        body: fd,
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Upload failed.');
+      await apiFormUpload(`/branding/assets/${slot}`, fd);
       setPendingFiles((prev) => {
         const next = { ...prev };
         delete next[slot];

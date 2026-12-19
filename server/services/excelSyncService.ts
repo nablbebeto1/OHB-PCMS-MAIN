@@ -70,9 +70,10 @@ export interface PreviewRowItem {
 
 interface ResolvedGeoCache {
   regionNames: Set<string>;
-  woredaByKey: Map<string, { id: number; name: string; zoneId: number; zoneName: string; regionId: number; regionName: string }>;
-  woredaByNameOnly: Map<string, Array<{ id: number; name: string; zoneId: number; zoneName: string; regionId: number; regionName: string }>>;
+  woredaByKey: Map<string, { id: number; name: string; zoneId: number; zoneName: string; regionId: number; regionName: string; administrativeUnitId?: number | null }>;
+  woredaByNameOnly: Map<string, Array<{ id: number; name: string; zoneId: number; zoneName: string; regionId: number; regionName: string; administrativeUnitId?: number | null }>>;
   settlementByKey: Map<string, { id: number; name: string; woredaId: number }>;
+  unitIdByWoredaId: Map<number, number>;
 }
 
 async function loadGeoCache(db: DbClient): Promise<ResolvedGeoCache> {
@@ -96,37 +97,75 @@ async function loadGeoCache(db: DbClient): Promise<ResolvedGeoCache> {
   );
 
   const regionNames = new Set(regions.map((r) => normalizeGeoKey(r.name)));
-  const woredaByKey = new Map<string, (typeof woredas)[number] extends never ? never : {
+  type GeoItem = {
     id: number;
     name: string;
     zoneId: number;
     zoneName: string;
     regionId: number;
     regionName: string;
-  }>();
-  const woredaByNameOnly = new Map<string, Array<{
-    id: number;
-    name: string;
-    zoneId: number;
-    zoneName: string;
-    regionId: number;
-    regionName: string;
-  }>>();
+    administrativeUnitId?: number | null;
+  };
+  const woredaByKey = new Map<string, GeoItem>();
+  const woredaByNameOnly = new Map<string, GeoItem[]>();
+  const itemById = new Map<number, GeoItem>();
 
   for (const w of woredas) {
-    const item = {
+    const item: GeoItem = {
       id: Number(w.id),
       name: w.name,
       zoneId: Number(w.zone_id),
       zoneName: w.zone_name,
       regionId: Number(w.region_id),
       regionName: w.region_name,
+      administrativeUnitId: null,
     };
+    itemById.set(item.id, item);
     woredaByKey.set(`${normalizeGeoKey(w.zone_name)}::${normalizeGeoKey(w.name)}`, item);
     const wOnly = normalizeGeoKey(w.name);
     const list = woredaByNameOnly.get(wOnly) || [];
     list.push(item);
     woredaByNameOnly.set(wOnly, list);
+  }
+
+  // Overlay authoritative NEW_OROMIA structure aliases mapped strictly via confirmed exact matches
+  const unitIdByWoredaId = new Map<number, number>();
+  const newUnits = await db.query<{
+    unit_id: number;
+    zone_town_city: string;
+    administration: string;
+    administration_full_name: string;
+    woreda_name: string;
+    old_woreda_id: number;
+  }>(
+    `SELECT u.id AS unit_id, u.zone_town_city, u.administration, u.administration_full_name, u.woreda_name,
+            m.old_woreda_id
+     FROM administrative_structure_units u
+     JOIN administrative_structures s ON s.id = u.structure_id
+     JOIN administrative_unit_mappings m ON m.new_unit_id = u.id
+     WHERE s.code = 'NEW_OROMIA' AND u.is_active = 1
+       AND m.mapping_status = 'CONFIRMED' AND m.old_woreda_id IS NOT NULL`
+  ).catch(() => []);
+
+  for (const nu of newUnits) {
+    const wid = Number(nu.old_woreda_id);
+    const base = itemById.get(wid);
+    if (!base) continue;
+    base.administrativeUnitId = Number(nu.unit_id);
+    unitIdByWoredaId.set(wid, Number(nu.unit_id));
+    const aliasItem: GeoItem = { ...base, zoneName: nu.zone_town_city, name: nu.woreda_name, administrativeUnitId: Number(nu.unit_id) };
+    const nw = normalizeGeoKey(nu.woreda_name);
+    for (const zVariant of [nu.zone_town_city, nu.administration, nu.administration_full_name]) {
+      const nz = normalizeGeoKey(zVariant);
+      if (nz && nw) {
+        woredaByKey.set(`${nz}::${nw}`, aliasItem);
+      }
+    }
+    const existingList = woredaByNameOnly.get(nw) || [];
+    if (!existingList.some((x) => x.id === wid)) {
+      existingList.push(aliasItem);
+      woredaByNameOnly.set(nw, existingList);
+    }
   }
 
   const settlementByKey = new Map<string, { id: number; name: string; woredaId: number }>();
@@ -138,7 +177,7 @@ async function loadGeoCache(db: DbClient): Promise<ResolvedGeoCache> {
     });
   }
 
-  return { regionNames, woredaByKey, woredaByNameOnly, settlementByKey };
+  return { regionNames, woredaByKey, woredaByNameOnly, settlementByKey, unitIdByWoredaId };
 }
 
 function parseNonNegInt(raw: string | undefined): { valid: boolean; provided: boolean; value: number; error?: string } {
@@ -232,7 +271,14 @@ export async function generateOfficialTemplateWorkbook(db: DbClient, datasetType
   const def = DATASET_DEFINITIONS[datasetType];
   if (!def) throw new Error('Unsupported dataset type.');
 
-  const sampleWoreda = await db.queryOne<{ zone_name: string; woreda_name: string }>(
+  const newSample = await db.queryOne<{ zone_name: string; woreda_name: string }>(
+    `SELECT u.zone_town_city AS zone_name, u.woreda_name
+     FROM administrative_structure_units u
+     JOIN administrative_structures s ON s.id = u.structure_id
+     WHERE s.code = 'NEW_OROMIA' AND u.is_active = 1
+     ORDER BY COALESCE(u.display_order, 99999), u.id LIMIT 1`
+  ).catch(() => null);
+  const sampleWoreda = newSample ?? await db.queryOne<{ zone_name: string; woreda_name: string }>(
     `SELECT z.name AS zone_name, w.name AS woreda_name
      FROM woredas w JOIN zones z ON z.id = w.zone_id
      WHERE w.is_active = 1
@@ -349,10 +395,10 @@ export async function createInitialSyncJob(
 
   const jobId = await db.insertReturningId(
     `INSERT INTO excel_sync_jobs (
-      campaign_id, campaign_year, round_number, dataset_type,
+      campaign_id, campaign_year, round_number, structure_code, dataset_type,
       file_name, file_ext, file_size_bytes, file_checksum_sha256, stored_file_path,
       sync_status, selected_worksheets_json, mapping_json, total_rows, uploaded_by
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'PENDING_VALIDATION',$10,$11,$12,$13)`,
+    ) VALUES ($1,$2,$3,'NEW_OROMIA',$4,$5,$6,$7,$8,$9,'PENDING_VALIDATION',$10,$11,$12,$13)`,
     [
       campaign.id,
       campaign.campaign_year,
@@ -1158,15 +1204,17 @@ export async function confirmExcelSyncJob(
         const approvedBy = targetStatus === 'APPROVED' ? opts.actorId : null;
         const approvedAt = targetStatus === 'APPROVED' ? now : null;
 
+        const adminUnitId = geoCache.unitIdByWoredaId.get(woredaId) ?? null;
         const reportId = await journal.insertAndJournal(
           'daily_reports',
           `INSERT INTO daily_reports (
-            campaign_id, campaign_day_id, woreda_id, settlement_id, report_scope, status,
+            campaign_id, campaign_day_id, structure_code, administrative_unit_id, woreda_id, settlement_id, report_scope, status,
             remarks, created_by, submitted_by, submitted_at, approved_by, approved_at, updated_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+          ) VALUES ($1,$2,'NEW_OROMIA',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
           [
             campaign.id,
             cDayId,
+            adminUnitId,
             woredaId,
             settlementId,
             reportScope,
@@ -1224,14 +1272,16 @@ export async function confirmExcelSyncJob(
           return 'UPDATED';
         }
         if (conflictMode === 'UPDATE_EXISTING') return 'SKIPPED';
+        const adminUnitId = geoCache.unitIdByWoredaId.get(woredaId) ?? null;
         await journal.insertAndJournal(
           'campaign_targets',
           `INSERT INTO campaign_targets (
-            campaign_id, woreda_id, settlement_id, total_planned_target,
+            campaign_id, structure_code, administrative_unit_id, woreda_id, settlement_id, total_planned_target,
             target_0_11m, target_12_59m, target_60_120m, daily_target_override, created_by, updated_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          ) VALUES ($1,'NEW_OROMIA',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
           [
             campaign.id,
+            adminUnitId,
             woredaId,
             settlementId,
             planned ?? 0,

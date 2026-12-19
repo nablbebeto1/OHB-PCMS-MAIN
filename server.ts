@@ -28,6 +28,16 @@ function getAllowedCorsOrigins(): string[] {
     .map((s) => s.trim())
     .filter(Boolean);
   if (process.env.APP_URL) parsed.push(process.env.APP_URL.trim());
+  if ((process.env.APP_ENV || process.env.NODE_ENV || 'development') !== 'production') {
+    parsed.push(
+      'http://localhost:1119',
+      'http://127.0.0.1:1119',
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+      'http://localhost:5173',
+      'http://127.0.0.1:5173'
+    );
+  }
   return Array.from(new Set(parsed));
 }
 
@@ -58,6 +68,22 @@ async function startServer() {
         res.status(204).end();
         return;
       }
+    }
+    next();
+  });
+
+  // Explicitly block direct static access to private server/backup/data/upload paths
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const p = req.path.toLowerCase();
+    if (
+      p === '/backups' || p.startsWith('/backups/') ||
+      p === '/data' || p.startsWith('/data/') ||
+      p === '/uploads' || p.startsWith('/uploads/') ||
+      p === '/server' || p.startsWith('/server/') ||
+      p === '/.env' || p.startsWith('/.env')
+    ) {
+      res.status(403).json({ detail: 'Access to this path is forbidden.' });
+      return;
     }
     next();
   });
@@ -103,12 +129,42 @@ async function startServer() {
   mountApi('/api/v1');
   mountApi('/api');
 
-  // API error handler (never leaks raw SQL/stack traces)
+  // API 404 JSON fallback for unknown endpoints
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ detail: 'API endpoint not found.' });
+  });
+
+  // API error handler (clean JSON status codes for Multer/body-parser, never leaks raw SQL/stack traces)
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const e = err as { code?: string; status?: number; statusCode?: number; type?: string; name?: string; message?: string };
+    if (e?.name === 'MulterError') {
+      if (e.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ detail: `Uploaded file exceeds the maximum allowed size (${Math.max(5, Number(process.env.MAX_UPLOAD_SIZE_MB || 25))} MB).` });
+        return;
+      }
+      res.status(400).json({ detail: `File upload error: ${e.message || e.code || 'invalid upload'}` });
+      return;
+    }
+    if (e?.type === 'entity.too.large' || e?.status === 413) {
+      res.status(413).json({ detail: 'Request payload exceeds the maximum allowed server limit.' });
+      return;
+    }
+    if (e instanceof SyntaxError && (err as { status?: number; body?: unknown })?.status === 400 || (e instanceof SyntaxError && 'body' in (err as object))) {
+      res.status(400).json({ detail: 'Malformed JSON request body.' });
+      return;
+    }
     if (process.env.DEBUG === 'true') {
       console.error('[API Error]', err);
     }
-    res.status(500).json({ detail: 'An internal server error occurred while processing your request.' });
+    const errWithStatus = err as { statusCode?: number; message?: string };
+    const status = typeof errWithStatus?.statusCode === 'number' && errWithStatus.statusCode >= 400 && errWithStatus.statusCode < 600
+      ? errWithStatus.statusCode
+      : 500;
+    res.status(status).json({
+      detail: status >= 500
+        ? 'An internal server error occurred while processing your request.'
+        : errWithStatus?.message || 'Request could not be processed.',
+    });
   });
 
   const standaloneBackend = process.env.BACKEND_MODE === 'standalone';
@@ -181,6 +237,7 @@ export class ErrorOverlay {
       const vite = await createViteServer({
         server: {
           middlewareMode: true,
+          proxy: {},
           ...(hmrDisabled ? { hmr: false, ws: false } : {}),
         },
         appType: 'spa',
@@ -204,17 +261,37 @@ export class ErrorOverlay {
     }
   }
 
-  const host = standaloneBackend ? (process.env.BACKEND_HOST || '127.0.0.1') : '0.0.0.0';
+  const host =
+    (process.env.HOST || '').trim() ||
+    (standaloneBackend ? (process.env.BACKEND_HOST || '127.0.0.1') : '0.0.0.0');
+  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT || 3000);
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  const hasValidEnvPort = Number.isFinite(envPort) && envPort > 0;
+  const collidesWithNginx =
+    Number.isFinite(nginxPort) && nginxPort > 0 && hasValidEnvPort && envPort === nginxPort;
   const port = standaloneBackend
     ? Number(process.env.BACKEND_PORT || 4949)
-    : Number(process.env.PORT || 3000);
+    : collidesWithNginx || !hasValidEnvPort
+      ? defaultAppPort
+      : envPort;
+
+  if (collidesWithNginx && !standaloneBackend) {
+    console.warn(
+      `[OHB-PCMS] PORT (${envPort}) matches NGINX_PORT; binding app server to DEFAULT_APP_PORT (${port}).`
+    );
+  }
 
   startScheduledBackupWorker(db);
 
-  app.listen(port, host, () => {
+  const server = app.listen(port, host, () => {
     console.log(
       `${process.env.APP_NAME || 'OHB-PCMS'} server running on http://${host}:${port} (env=${process.env.APP_ENV || 'development'}, db=${db.dialect})`
     );
+  });
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(`[OHB-PCMS] Server failed to bind ${host}:${port}:`, err.code || err.message);
+    process.exit(1);
   });
 }
 

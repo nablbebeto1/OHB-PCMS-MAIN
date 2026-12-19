@@ -72,46 +72,36 @@ export function resolveBundledNewStructureCsvPath(): string {
 
 export async function getAdminStructurePerspective(
   db: DbClient
-): Promise<{ perspective: 'OLD' | 'NEW'; updatedAt: string | null }> {
-  const row = await db.queryOne<{ value_json: string; updated_at: string | null }>(
-    `SELECT value_json, updated_at FROM system_settings WHERE key = 'admin_structure_perspective'`
+): Promise<{ perspective: 'NEW'; updatedAt: string | null }> {
+  const row = await db.queryOne<{ updated_at: string | null }>(
+    `SELECT updated_at FROM system_settings WHERE key = 'admin_structure_perspective'`
   );
-  if (!row) return { perspective: 'OLD', updatedAt: null };
-  try {
-    const parsed = JSON.parse(row.value_json) as { perspective?: string };
-    return {
-      perspective: String(parsed?.perspective || '').toUpperCase() === 'NEW' ? 'NEW' : 'OLD',
-      updatedAt: row.updated_at || null,
-    };
-  } catch {
-    return { perspective: 'OLD', updatedAt: row.updated_at || null };
-  }
+  return { perspective: 'NEW', updatedAt: row?.updated_at || null };
 }
 
 export async function setAdminStructurePerspective(
   db: DbClient,
-  perspective: 'OLD' | 'NEW',
+  _perspective: 'OLD' | 'NEW',
   actorId: number | null
-): Promise<{ perspective: 'OLD' | 'NEW'; updatedAt: string }> {
-  const normalized: 'OLD' | 'NEW' = perspective === 'NEW' ? 'NEW' : 'OLD';
+): Promise<{ perspective: 'NEW'; updatedAt: string }> {
   const now = new Date().toISOString();
-  const payload = JSON.stringify({ perspective: normalized });
+  const payload = JSON.stringify({ perspective: 'NEW' });
   const existing = await db.queryOne<{ key: string }>(
     `SELECT key FROM system_settings WHERE key = 'admin_structure_perspective'`
   );
   if (existing) {
     await db.execute(
-      `UPDATE system_settings SET value_json = $1, updated_by = $2, updated_at = $3 WHERE key = 'admin_structure_perspective'`,
+      `UPDATE system_settings SET value_json = $1, description = 'Exclusive active administrative structure perspective (NEW_OROMIA)', updated_by = $2, updated_at = $3 WHERE key = 'admin_structure_perspective'`,
       [payload, actorId, now]
     );
   } else {
     await db.execute(
       `INSERT INTO system_settings (key, value_json, description, updated_by, updated_at)
-       VALUES ('admin_structure_perspective', $1, 'Active administrative structure perspective (OLD or NEW)', $2, $3)`,
+       VALUES ('admin_structure_perspective', $1, 'Exclusive active administrative structure perspective (NEW_OROMIA)', $2, $3)`,
       [payload, actorId, now]
     );
   }
-  return { perspective: normalized, updatedAt: now };
+  return { perspective: 'NEW', updatedAt: now };
 }
 
 export function parseAndValidateAdminStructureCsv(rawText: string, fileName = NEW_OROMIA_CSV_FILENAME): AdminCsvValidationReport {
@@ -260,15 +250,20 @@ export function parseAndValidateAdminStructureCsv(rawText: string, fileName = NE
 export async function ensureAdministrativeStructuresSeeded(db: DbClient): Promise<void> {
   const now = new Date().toISOString();
 
-  // Ensure persisted administrative perspective setting exists
-  const perspectiveRow = await db.queryOne<{ key: string }>(
-    `SELECT key FROM system_settings WHERE key = 'admin_structure_perspective'`
+  // Enforce NEW_OROMIA as the sole active administrative perspective
+  const perspectiveRow = await db.queryOne<{ value_json: string }>(
+    `SELECT value_json FROM system_settings WHERE key = 'admin_structure_perspective'`
   );
   if (!perspectiveRow) {
     await db.execute(
       `INSERT INTO system_settings (key, value_json, description, updated_at)
-       VALUES ('admin_structure_perspective', $1, 'Active administrative structure perspective (OLD or NEW)', $2)`,
-      [JSON.stringify({ perspective: 'OLD' }), now]
+       VALUES ('admin_structure_perspective', $1, 'Exclusive active administrative structure perspective (NEW_OROMIA)', $2)`,
+      [JSON.stringify({ perspective: 'NEW' }), now]
+    );
+  } else if (!perspectiveRow.value_json.includes('"NEW"')) {
+    await db.execute(
+      `UPDATE system_settings SET value_json = $1, description = 'Exclusive active administrative structure perspective (NEW_OROMIA)', updated_at = $2 WHERE key = 'admin_structure_perspective'`,
+      [JSON.stringify({ perspective: 'NEW' }), now]
     );
   }
 
@@ -390,6 +385,150 @@ export async function ensureAdministrativeStructuresSeeded(db: DbClient): Promis
           `UPDATE administrative_structures SET version = COALESCE(NULLIF(version, ''), '2026.1'), source_checksum = COALESCE(source_checksum, $1), updated_at = $2 WHERE id = $3`,
           [latestCompletedImport.file_checksum_sha256, now, newStruct.id]
         );
+      }
+    }
+  }
+
+  // 3. Auto-link exact matches between NEW_OROMIA units and preserved historical woredas (read-only migration; never invents fuzzy links)
+  await autoAlignLegacyMappingsAndTargetsToNewOromia(db, newStruct.id);
+}
+
+export async function autoAlignLegacyMappingsAndTargetsToNewOromia(db: DbClient, newStructId: number): Promise<void> {
+  const norm = (s: string | null | undefined) =>
+    String(s || '')
+      .trim()
+      .toLowerCase()
+      .replace(/['’`]/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const legacyWoredas = await db.query<{ id: number; name: string; zone_name: string }>(
+    `SELECT w.id, w.name, z.name AS zone_name FROM woredas w JOIN zones z ON z.id = w.zone_id WHERE w.is_active = 1`
+  );
+  if (legacyWoredas.length === 0) return;
+
+  const byZoneAndWoreda = new Map<string, number>();
+  const byWoredaOnly = new Map<string, number[]>();
+  for (const lw of legacyWoredas) {
+    byZoneAndWoreda.set(`${norm(lw.zone_name)}::${norm(lw.name)}`, Number(lw.id));
+    const wn = norm(lw.name);
+    const arr = byWoredaOnly.get(wn) || [];
+    arr.push(Number(lw.id));
+    byWoredaOnly.set(wn, arr);
+  }
+
+  const units = await db.query<{
+    id: number;
+    zone_town_city: string;
+    administration: string;
+    administration_full_name: string;
+    woreda_name: string;
+    mapping_id: number | null;
+    mapped_old_woreda_id: number | null;
+    mapping_status: string | null;
+  }>(
+    `SELECT u.id, u.zone_town_city, u.administration, u.administration_full_name, u.woreda_name,
+            m.id AS mapping_id, m.old_woreda_id AS mapped_old_woreda_id, m.mapping_status
+     FROM administrative_structure_units u
+     LEFT JOIN administrative_unit_mappings m ON m.new_unit_id = u.id
+     WHERE u.structure_id = $1 AND u.is_active = 1`,
+    [newStructId]
+  );
+
+  const now = new Date().toISOString();
+  const unitByOldWoredaId = new Map<number, number>();
+  for (const u of units) {
+    let matchedOldId: number | null = u.mapped_old_woreda_id != null ? Number(u.mapped_old_woreda_id) : null;
+    if (matchedOldId == null && (!u.mapping_status || u.mapping_status === 'UNMAPPED')) {
+      const candidates = [
+        `${norm(u.zone_town_city)}::${norm(u.woreda_name)}`,
+        `${norm(u.administration)}::${norm(u.woreda_name)}`,
+        `${norm(u.administration_full_name)}::${norm(u.woreda_name)}`,
+      ];
+      for (const key of candidates) {
+        if (byZoneAndWoreda.has(key)) {
+          matchedOldId = byZoneAndWoreda.get(key)!;
+          break;
+        }
+      }
+      if (matchedOldId == null) {
+        const wOnly = byWoredaOnly.get(norm(u.woreda_name)) || [];
+        if (wOnly.length === 1) {
+          matchedOldId = wOnly[0];
+        }
+      }
+      if (matchedOldId != null) {
+        if (u.mapping_id != null) {
+          await db.execute(
+            `UPDATE administrative_unit_mappings
+             SET old_woreda_id = $1, mapping_status = 'CONFIRMED', notes = COALESCE(notes, 'Auto-matched exact legacy unit name'), updated_at = $2
+             WHERE id = $3`,
+            [matchedOldId, now, u.mapping_id]
+          );
+        } else {
+          await db.execute(
+            `INSERT INTO administrative_unit_mappings (new_unit_id, old_woreda_id, mapping_status, notes, created_at, updated_at)
+             VALUES ($1, $2, 'CONFIRMED', 'Auto-matched exact legacy unit name', $3, $3)`,
+            [u.id, matchedOldId, now]
+          );
+        }
+      }
+    }
+    if (matchedOldId != null && !unitByOldWoredaId.has(matchedOldId)) {
+      unitByOldWoredaId.set(matchedOldId, Number(u.id));
+    }
+  }
+
+  // Safely ensure active campaign_targets / daily_reports / security_affected_areas point to NEW_OROMIA where exact mapping exists
+  const campaigns = await db.query<{ id: number }>(`SELECT id FROM campaigns`);
+  for (const camp of campaigns) {
+    // Check if NEW_OROMIA targets already exist for this campaign
+    const existingNewTargets = await db.query<{ administrative_unit_id: number }>(
+      `SELECT administrative_unit_id FROM campaign_targets
+       WHERE campaign_id = $1 AND structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL`,
+      [camp.id]
+    );
+    const hasNewSet = new Set(existingNewTargets.map((r) => Number(r.administrative_unit_id)));
+
+    const oldTargets = await db.query<{
+      woreda_id: number | null;
+      total_planned_target: number;
+      target_0_11m: number | null;
+      target_12_59m: number | null;
+      target_60_120m: number | null;
+      daily_target_override: number | null;
+      created_by: number | null;
+    }>(
+      `SELECT woreda_id, total_planned_target, target_0_11m, target_12_59m, target_60_120m, daily_target_override, created_by
+       FROM campaign_targets
+       WHERE campaign_id = $1 AND settlement_id IS NULL AND (structure_code IS NULL OR structure_code = 'OLD_OROMIA') AND woreda_id IS NOT NULL`,
+      [camp.id]
+    );
+
+    if (oldTargets.length > 0 && hasNewSet.size === 0) {
+      for (const ot of oldTargets) {
+        const mappedUnitId = unitByOldWoredaId.get(Number(ot.woreda_id));
+        if (!mappedUnitId || hasNewSet.has(mappedUnitId)) continue;
+        await db.execute(
+          `INSERT INTO campaign_targets (
+            campaign_id, woreda_id, settlement_id, structure_code, administrative_unit_id,
+            total_planned_target, target_0_11m, target_12_59m, target_60_120m, daily_target_override, created_by, updated_at
+          ) VALUES ($1, $2, NULL, 'NEW_OROMIA', $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            camp.id,
+            ot.woreda_id,
+            mappedUnitId,
+            ot.total_planned_target,
+            ot.target_0_11m,
+            ot.target_12_59m,
+            ot.target_60_120m,
+            ot.daily_target_override,
+            ot.created_by,
+            now,
+          ]
+        ).catch(() => undefined);
+        hasNewSet.add(mappedUnitId);
       }
     }
   }

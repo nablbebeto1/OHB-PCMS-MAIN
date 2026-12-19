@@ -9,6 +9,7 @@ import {
   requirePermission,
   requireSettingVisible,
 } from '../middleware/auth.ts';
+import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
 
 export function createSecurityAreasRouter(db: DbClient) {
   const router = express.Router();
@@ -19,7 +20,7 @@ export function createSecurityAreasRouter(db: DbClient) {
   // List all security-affected settlements with daily/cumulative vaccination progress
   router.get('/', requirePermission('security_area:read'), async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
     const status = req.query.status ? String(req.query.status) : null;

@@ -21,6 +21,7 @@ import { sha256Hex } from '../utils/security.ts';
 import { REPORT_CATALOG, handleStructuredExport } from './exportReports.ts';
 import { computeWastageRatePct } from './reports.ts';
 import { sendEmailNotification } from '../services/emailService.ts';
+import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
 
 const maxUploadMb = Math.max(1, Number(process.env.MAX_UPLOAD_SIZE_MB || 25));
 const uploadDir = path.resolve(process.cwd(), process.env.UPLOAD_DIR || './uploads');
@@ -102,7 +103,13 @@ export function createImportsRouter(db: DbClient) {
   router.post('/upload', requirePermission('import_export:import'), upload.single('file'), async (req: Request, res: Response) => {
     const user = req.authUser!;
     const file = req.file;
-    const campaignId = Number(req.body?.campaignId || 1);
+    let campaignId: number;
+    try {
+      campaignId = await resolveActiveCampaignId(db, req.body?.campaignId);
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'No active campaign configured.' });
+      return;
+    }
     if (!file) {
       res.status(400).json({ detail: 'No CSV or Excel (.xlsx) file provided.' });
       return;

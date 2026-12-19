@@ -5,11 +5,17 @@ import { verifyJwtToken, type AccessTokenPayload } from '../utils/security.ts';
 
 export interface GeoAssignment {
   id: number;
-  scope_level: 'NATIONAL' | 'REGION' | 'ZONE' | 'WOREDA' | 'SETTLEMENT';
+  scope_level: 'NATIONAL' | 'REGION' | 'ZONE' | 'ADMINISTRATION' | 'WOREDA' | 'SETTLEMENT';
   region_id: number | null;
   zone_id: number | null;
   woreda_id: number | null;
   settlement_id: number | null;
+  zone_town_city?: string | null;
+  administration?: string | null;
+  administrative_unit_id?: number | null;
+  zone_name?: string | null;
+  administration_full_name?: string | null;
+  woreda_name?: string | null;
   is_primary: number;
 }
 
@@ -102,9 +108,16 @@ export function createAuthMiddleware(db: DbClient) {
       );
 
       const assignments = await db.query<GeoAssignment>(
-        `SELECT id, scope_level, region_id, zone_id, woreda_id, settlement_id, is_primary
-         FROM user_geographical_assignments
-         WHERE user_id = $1`,
+        `SELECT uga.id, uga.scope_level, uga.region_id, uga.zone_id, uga.woreda_id, uga.settlement_id,
+                uga.zone_town_city, uga.administration, uga.administrative_unit_id, uga.is_primary,
+                COALESCE(uga.zone_town_city, zn.name) AS zone_name,
+                asu.administration_full_name,
+                COALESCE(asu.woreda_name, wr.name) AS woreda_name
+         FROM user_geographical_assignments uga
+         LEFT JOIN zones zn ON zn.id = uga.zone_id
+         LEFT JOIN woredas wr ON wr.id = uga.woreda_id
+         LEFT JOIN administrative_structure_units asu ON asu.id = uga.administrative_unit_id
+         WHERE uga.user_id = $1`,
         [userRow.id]
       );
 
@@ -204,6 +217,45 @@ export async function canAccessWoreda(db: DbClient, user: AuthUser, woredaId: nu
     if (a.scope_level === 'REGION' && a.region_id === geo.region_id) return true;
     if (a.scope_level === 'ZONE' && a.zone_id === geo.zone_id) return true;
     if (a.scope_level === 'WOREDA' && a.woreda_id === geo.woreda_id) return true;
+  }
+  return false;
+}
+
+export async function canAccessAdminUnitById(db: DbClient, user: AuthUser, unitId: number): Promise<boolean> {
+  if (isNationalOrSuper(user)) return true;
+  if (user.assignments.length === 0) return false;
+  const unit = await db.queryOne<{ id: number; zone_town_city: string; administration: string; old_woreda_id: number | null; mapped_old_woreda_id: number | null }>(
+    `SELECT u.id, u.zone_town_city, u.administration, u.old_woreda_id, m.old_woreda_id AS mapped_old_woreda_id
+     FROM administrative_structure_units u
+     LEFT JOIN administrative_unit_mappings m ON m.new_unit_id = u.id
+     WHERE u.id = $1`,
+    [unitId]
+  );
+  if (!unit) return false;
+  const norm = (s: string | null | undefined) => String(s || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const uZone = norm(unit.zone_town_city);
+  const uAdmin = norm(unit.administration);
+  for (const a of user.assignments) {
+    if (a.scope_level === 'REGION') return true;
+    if (a.scope_level === 'ZONE') {
+      if (a.zone_town_city && norm(a.zone_town_city) === uZone) return true;
+      if (a.zone_name && norm(a.zone_name) === uZone) return true;
+    }
+    if (a.scope_level === 'ADMINISTRATION') {
+      const aZone = norm(a.zone_town_city);
+      const aAdmin = norm(a.administration);
+      if (aAdmin && aAdmin === uAdmin && (!aZone || aZone === uZone)) return true;
+    }
+    if (a.scope_level === 'WOREDA' || a.scope_level === 'SETTLEMENT') {
+      if (a.administrative_unit_id != null && Number(a.administrative_unit_id) === Number(unit.id)) return true;
+      if (
+        a.administrative_unit_id == null &&
+        a.woreda_id != null &&
+        (Number(unit.mapped_old_woreda_id) === Number(a.woreda_id) || Number(unit.old_woreda_id) === Number(a.woreda_id))
+      ) {
+        return true;
+      }
+    }
   }
   return false;
 }

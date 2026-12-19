@@ -52,6 +52,35 @@ CREATE TABLE IF NOT EXISTS settlements (
   UNIQUE (woreda_id, name)
 );
 
+CREATE TABLE IF NOT EXISTS administrative_structures (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT,
+  version TEXT NOT NULL DEFAULT '1.0',
+  source_checksum TEXT,
+  is_system_preserved INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS administrative_structure_units (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  structure_id INTEGER NOT NULL REFERENCES administrative_structures(id) ON DELETE CASCADE,
+  zone_town_city TEXT NOT NULL,
+  administration TEXT NOT NULL,
+  administration_full_name TEXT NOT NULL,
+  woreda_name TEXT NOT NULL,
+  old_zone_id INTEGER REFERENCES zones(id) ON DELETE SET NULL,
+  old_woreda_id INTEGER REFERENCES woredas(id) ON DELETE SET NULL,
+  display_order INTEGER,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (structure_id, zone_town_city, administration, woreda_name)
+);
+
 CREATE TABLE IF NOT EXISTS roles (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   code TEXT NOT NULL UNIQUE,
@@ -115,11 +144,15 @@ CREATE TABLE IF NOT EXISTS user_invitations (
 CREATE TABLE IF NOT EXISTS user_geographical_assignments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  scope_level TEXT NOT NULL CHECK (scope_level IN ('NATIONAL','REGION','ZONE','WOREDA','SETTLEMENT')),
+  scope_level TEXT NOT NULL CHECK (scope_level IN ('NATIONAL','REGION','ZONE','WOREDA','SETTLEMENT','ADMINISTRATION')),
+  structure_code TEXT NOT NULL DEFAULT 'ALL' CHECK (structure_code IN ('ALL','OLD_OROMIA','NEW_OROMIA')),
   region_id INTEGER REFERENCES regions(id) ON DELETE CASCADE,
   zone_id INTEGER REFERENCES zones(id) ON DELETE CASCADE,
   woreda_id INTEGER REFERENCES woredas(id) ON DELETE CASCADE,
   settlement_id INTEGER REFERENCES settlements(id) ON DELETE CASCADE,
+  administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE CASCADE,
+  zone_town_city TEXT,
+  administration TEXT,
   is_primary INTEGER NOT NULL DEFAULT 1,
   assigned_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -212,8 +245,10 @@ CREATE TABLE IF NOT EXISTS campaign_days (
 CREATE TABLE IF NOT EXISTS campaign_targets (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
-  woreda_id INTEGER NOT NULL REFERENCES woredas(id) ON DELETE RESTRICT,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+  woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
   settlement_id INTEGER REFERENCES settlements(id) ON DELETE RESTRICT,
+  administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE CASCADE,
   total_planned_target INTEGER NOT NULL DEFAULT 0 CHECK (total_planned_target >= 0),
   target_0_11m INTEGER,
   target_12_59m INTEGER,
@@ -226,6 +261,7 @@ CREATE TABLE IF NOT EXISTS campaign_targets (
 CREATE TABLE IF NOT EXISTS import_batches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
   uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   file_name TEXT NOT NULL,
   file_checksum_sha256 TEXT NOT NULL,
@@ -247,8 +283,10 @@ CREATE TABLE IF NOT EXISTS daily_reports (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
   campaign_day_id INTEGER NOT NULL REFERENCES campaign_days(id) ON DELETE RESTRICT,
-  woreda_id INTEGER NOT NULL REFERENCES woredas(id) ON DELETE RESTRICT,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+  woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
   settlement_id INTEGER REFERENCES settlements(id) ON DELETE RESTRICT,
+  administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE RESTRICT,
   report_scope TEXT NOT NULL DEFAULT 'WOREDA' CHECK (report_scope IN ('WOREDA','SETTLEMENT_SECURITY')),
   status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT','SUBMITTED','UNDER_REVIEW','APPROVED','RETURNED')),
   version_number INTEGER NOT NULL DEFAULT 1,
@@ -306,7 +344,9 @@ CREATE TABLE IF NOT EXISTS vaccine_transactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
   campaign_day_id INTEGER REFERENCES campaign_days(id) ON DELETE RESTRICT,
-  woreda_id INTEGER NOT NULL REFERENCES woredas(id) ON DELETE RESTRICT,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+  woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+  administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
   vaccine_type TEXT NOT NULL CHECK (vaccine_type IN ('nOPV2','bOPV','IPV','OTHER')),
   txn_type TEXT NOT NULL CHECK (txn_type IN ('OPENING_BALANCE','RECEIVED','DISTRIBUTED','USED','PARTIALLY_USED','RETURNED_GOOD','BROKEN','DAMAGED_VVM','LOST','ADJUSTMENT')),
   vials_delta INTEGER NOT NULL,
@@ -324,8 +364,10 @@ CREATE TABLE IF NOT EXISTS surveillance_alerts (
   daily_report_id INTEGER REFERENCES daily_reports(id) ON DELETE CASCADE,
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
   campaign_day_id INTEGER REFERENCES campaign_days(id) ON DELETE RESTRICT,
-  woreda_id INTEGER NOT NULL REFERENCES woredas(id) ON DELETE RESTRICT,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+  woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
   settlement_id INTEGER REFERENCES settlements(id) ON DELETE SET NULL,
+  administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
   alert_type TEXT NOT NULL CHECK (alert_type IN ('AFP','AEFI')),
   alert_count INTEGER NOT NULL DEFAULT 0 CHECK (alert_count >= 0),
   reporting_date TEXT NOT NULL,
@@ -344,8 +386,11 @@ CREATE TABLE IF NOT EXISTS surveillance_alerts (
 CREATE TABLE IF NOT EXISTS security_affected_areas (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
-  woreda_id INTEGER NOT NULL REFERENCES woredas(id) ON DELETE RESTRICT,
-  settlement_id INTEGER NOT NULL REFERENCES settlements(id) ON DELETE RESTRICT,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+  woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+  settlement_id INTEGER REFERENCES settlements(id) ON DELETE RESTRICT,
+  administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
+  settlement_name_override TEXT,
   source_sn INTEGER,
   security_classification TEXT NOT NULL DEFAULT 'CONFLICT_AFFECTED',
   accessibility_status TEXT NOT NULL DEFAULT 'UNDER_ASSESSMENT' CHECK (accessibility_status IN ('ACCESSIBLE','PARTIALLY_ACCESSIBLE','INACCESSIBLE','ACCESS_RESTORED','UNDER_ASSESSMENT')),
@@ -357,8 +402,7 @@ CREATE TABLE IF NOT EXISTS security_affected_areas (
   responsible_officer_name TEXT,
   import_batch_id INTEGER REFERENCES import_batches(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  UNIQUE (campaign_id, settlement_id)
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS zero_dose_records (
@@ -366,8 +410,10 @@ CREATE TABLE IF NOT EXISTS zero_dose_records (
   daily_report_id INTEGER REFERENCES daily_reports(id) ON DELETE CASCADE,
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
   campaign_day_id INTEGER REFERENCES campaign_days(id) ON DELETE RESTRICT,
-  woreda_id INTEGER NOT NULL REFERENCES woredas(id) ON DELETE RESTRICT,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+  woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
   settlement_id INTEGER REFERENCES settlements(id) ON DELETE SET NULL,
+  administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
   identified_count INTEGER NOT NULL DEFAULT 0 CHECK (identified_count >= 0),
   linked_count INTEGER NOT NULL DEFAULT 0 CHECK (linked_count >= 0),
   vaccinated_count INTEGER NOT NULL DEFAULT 0 CHECK (vaccinated_count >= 0),
@@ -385,8 +431,10 @@ CREATE TABLE IF NOT EXISTS under_vaccinated_records (
   daily_report_id INTEGER REFERENCES daily_reports(id) ON DELETE CASCADE,
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
   campaign_day_id INTEGER REFERENCES campaign_days(id) ON DELETE RESTRICT,
-  woreda_id INTEGER NOT NULL REFERENCES woredas(id) ON DELETE RESTRICT,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+  woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
   settlement_id INTEGER REFERENCES settlements(id) ON DELETE SET NULL,
+  administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
   identified_count INTEGER NOT NULL DEFAULT 0 CHECK (identified_count >= 0),
   linked_count INTEGER NOT NULL DEFAULT 0 CHECK (linked_count >= 0),
   vaccinated_count INTEGER NOT NULL DEFAULT 0 CHECK (vaccinated_count >= 0),
@@ -404,15 +452,16 @@ CREATE TABLE IF NOT EXISTS vaccination_teams (
   daily_report_id INTEGER UNIQUE REFERENCES daily_reports(id) ON DELETE CASCADE,
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
   campaign_day_id INTEGER NOT NULL REFERENCES campaign_days(id) ON DELETE RESTRICT,
-  woreda_id INTEGER NOT NULL REFERENCES woredas(id) ON DELETE RESTRICT,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+  woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+  administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
   teams_deployed INTEGER NOT NULL DEFAULT 0 CHECK (teams_deployed >= 0),
   teams_expected_to_report INTEGER NOT NULL DEFAULT 0 CHECK (teams_expected_to_report >= 0),
   teams_reported INTEGER NOT NULL DEFAULT 0 CHECK (teams_reported >= 0),
   geographical_assignment_note TEXT,
   performance_notes TEXT,
   import_batch_id INTEGER REFERENCES import_batches(id) ON DELETE SET NULL,
-  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  UNIQUE (campaign_id, campaign_day_id, woreda_id)
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS social_mobilization_records (
@@ -420,20 +469,23 @@ CREATE TABLE IF NOT EXISTS social_mobilization_records (
   daily_report_id INTEGER UNIQUE REFERENCES daily_reports(id) ON DELETE CASCADE,
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
   campaign_day_id INTEGER NOT NULL REFERENCES campaign_days(id) ON DELETE RESTRICT,
-  woreda_id INTEGER NOT NULL REFERENCES woredas(id) ON DELETE RESTRICT,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+  woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+  administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
   households_visited INTEGER NOT NULL DEFAULT 0 CHECK (households_visited >= 0),
   caregivers_group_discussions INTEGER NOT NULL DEFAULT 0 CHECK (caregivers_group_discussions >= 0),
   caregivers_home_ipc INTEGER NOT NULL DEFAULT 0 CHECK (caregivers_home_ipc >= 0),
   import_batch_id INTEGER REFERENCES import_batches(id) ON DELETE SET NULL,
-  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  UNIQUE (campaign_id, campaign_day_id, woreda_id)
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS report_submissions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   daily_report_id INTEGER NOT NULL REFERENCES daily_reports(id) ON DELETE CASCADE,
   submission_number INTEGER NOT NULL,
-  submitted_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  submitted_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  submitted_by_username TEXT,
+  submitted_by_name TEXT,
   submitted_at TEXT NOT NULL DEFAULT (datetime('now')),
   snapshot_payload_json TEXT NOT NULL,
   submission_note TEXT,
@@ -445,7 +497,9 @@ CREATE TABLE IF NOT EXISTS report_approvals (
   daily_report_id INTEGER NOT NULL REFERENCES daily_reports(id) ON DELETE CASCADE,
   submission_id INTEGER NOT NULL REFERENCES report_submissions(id) ON DELETE RESTRICT,
   action TEXT NOT NULL CHECK (action IN ('SUBMITTED','REVIEW_STARTED','APPROVED','RETURNED','CORRECTION_REQUESTED','CORRECTION_APPROVED','CORRECTION_REJECTED')),
-  actor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  actor_username TEXT,
+  actor_name TEXT,
   actor_role_code TEXT NOT NULL,
   comments TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -454,7 +508,9 @@ CREATE TABLE IF NOT EXISTS report_approvals (
 CREATE TABLE IF NOT EXISTS report_correction_requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   daily_report_id INTEGER NOT NULL REFERENCES daily_reports(id) ON DELETE CASCADE,
-  requested_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  requested_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  requested_by_username TEXT,
+  requested_by_name TEXT,
   reason TEXT NOT NULL,
   proposed_changes_json TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','APPROVED','REJECTED')),
@@ -503,8 +559,10 @@ CREATE TABLE IF NOT EXISTS operational_alerts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
   campaign_day_id INTEGER REFERENCES campaign_days(id) ON DELETE SET NULL,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
   woreda_id INTEGER REFERENCES woredas(id) ON DELETE SET NULL,
   settlement_id INTEGER REFERENCES settlements(id) ON DELETE SET NULL,
+  administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
   alert_code TEXT NOT NULL,
   category TEXT NOT NULL CHECK (category IN ('REPORTING','COVERAGE','VACCINE','SECURITY','TEAMS','SURVEILLANCE')),
   severity TEXT NOT NULL CHECK (severity IN ('CRITICAL','HIGH','MEDIUM','LOW')),
@@ -547,35 +605,6 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   version TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS administrative_structures (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  code TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL,
-  description TEXT,
-  version TEXT NOT NULL DEFAULT '1.0',
-  source_checksum TEXT,
-  is_system_preserved INTEGER NOT NULL DEFAULT 0,
-  is_active INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS administrative_structure_units (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  structure_id INTEGER NOT NULL REFERENCES administrative_structures(id) ON DELETE CASCADE,
-  zone_town_city TEXT NOT NULL,
-  administration TEXT NOT NULL,
-  administration_full_name TEXT NOT NULL,
-  woreda_name TEXT NOT NULL,
-  old_zone_id INTEGER REFERENCES zones(id) ON DELETE SET NULL,
-  old_woreda_id INTEGER REFERENCES woredas(id) ON DELETE SET NULL,
-  display_order INTEGER,
-  is_active INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  UNIQUE (structure_id, zone_town_city, administration, woreda_name)
 );
 
 CREATE TABLE IF NOT EXISTS administrative_import_history (
@@ -664,15 +693,35 @@ CREATE TABLE IF NOT EXISTS email_delivery_logs (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_targets_woreda
-  ON campaign_targets (campaign_id, woreda_id) WHERE settlement_id IS NULL;
+  ON campaign_targets (campaign_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NULL AND woreda_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_targets_settlement
-  ON campaign_targets (campaign_id, woreda_id, settlement_id) WHERE settlement_id IS NOT NULL;
+  ON campaign_targets (campaign_id, woreda_id, settlement_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_targets_new_unit
+  ON campaign_targets (campaign_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_reports_woreda_day
-  ON daily_reports (campaign_id, campaign_day_id, woreda_id) WHERE settlement_id IS NULL;
+  ON daily_reports (campaign_id, campaign_day_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NULL AND woreda_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_reports_settlement_day
-  ON daily_reports (campaign_id, campaign_day_id, settlement_id) WHERE settlement_id IS NOT NULL;
+  ON daily_reports (campaign_id, campaign_day_id, settlement_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_reports_new_unit_day
+  ON daily_reports (campaign_id, campaign_day_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_security_areas_old_settlement
+  ON security_affected_areas (campaign_id, settlement_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_security_areas_new_unit
+  ON security_affected_areas (campaign_id, administrative_unit_id, settlement_name_override) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_vaccination_teams_old
+  ON vaccination_teams (campaign_id, campaign_day_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND woreda_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_vaccination_teams_new
+  ON vaccination_teams (campaign_id, campaign_day_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_social_mobilization_old
+  ON social_mobilization_records (campaign_id, campaign_day_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND woreda_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_social_mobilization_new
+  ON social_mobilization_records (campaign_id, campaign_day_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_daily_reports_campaign_day_status
   ON daily_reports (campaign_id, campaign_day_id, status);
+CREATE INDEX IF NOT EXISTS ix_daily_reports_structure
+  ON daily_reports (campaign_id, structure_code, administrative_unit_id);
+CREATE INDEX IF NOT EXISTS ix_campaign_targets_structure
+  ON campaign_targets (campaign_id, structure_code, administrative_unit_id);
 CREATE INDEX IF NOT EXISTS ix_security_areas_campaign_woreda
   ON security_affected_areas (campaign_id, woreda_id, accessibility_status);
 CREATE INDEX IF NOT EXISTS ix_surveillance_campaign_type
@@ -776,6 +825,7 @@ CREATE TABLE IF NOT EXISTS excel_sync_jobs (
   campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
   campaign_year INTEGER NOT NULL,
   round_number INTEGER NOT NULL,
+  structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
   dataset_type TEXT NOT NULL,
   file_name TEXT NOT NULL,
   file_ext TEXT NOT NULL,
@@ -869,19 +919,36 @@ const POSTGRES_SCHEMA_SQL = SQLITE_SCHEMA_SQL
   .replace(/REAL/g, 'DOUBLE PRECISION')
   .replace(/DEFAULT \(datetime\('now'\)\)/g, 'DEFAULT NOW()');
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 const SCHEMA_MIGRATIONS_LIST: Array<{ version: string; name: string }> = [
   { version: '001_initial_pcms', name: 'Baseline OHB-PCMS core schema' },
   { version: '002_branding_visibility_sync', name: 'Branding, role settings visibility, campaign years/rounds & Excel sync' },
   { version: '003_invitations_backup_admin_structures', name: 'Automated user invitations, hardened backup/restore metadata & New/Old Oromia administrative structures' },
+  { version: '004_structure_isolation_and_safe_user_delete', name: 'Strict Old vs New Oromia structure isolation across operational tables & safe user deletion history' },
 ];
 
 export async function ensureSchema(db: DbClient): Promise<void> {
+  if (db.dialect === 'sqlite') {
+    const tableCheck = await db.queryOne<{ name: string }>(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`
+    );
+    const hasMig004 = tableCheck
+      ? await db.queryOne<{ version: string }>(
+          `SELECT version FROM schema_migrations WHERE version = $1`,
+          ['004_structure_isolation_and_safe_user_delete']
+        )
+      : null;
+
+    if (tableCheck && !hasMig004) {
+      await runSqliteMigration004(db);
+    }
+  }
+
   const ddl = db.dialect === 'postgres' ? POSTGRES_SCHEMA_SQL : SQLITE_SCHEMA_SQL;
   await db.execRaw(ddl);
 
-  // Non-destructive column migrations for existing databases
+  // Non-destructive column & constraint migrations for existing databases
   if (db.dialect === 'postgres') {
     await db.execRaw(
       `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS campaign_year_id BIGINT REFERENCES campaign_years(id) ON DELETE RESTRICT;
@@ -889,14 +956,92 @@ export async function ensureSchema(db: DbClient): Promise<void> {
        ALTER TABLE users ADD COLUMN IF NOT EXISTS invitation_status TEXT NOT NULL DEFAULT 'ACTIVATED';
        ALTER TABLE users ADD COLUMN IF NOT EXISTS activated_at TEXT;
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS db_dialect TEXT NOT NULL DEFAULT 'postgres';
-       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS schema_version INTEGER NOT NULL DEFAULT 3;
+       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS schema_version INTEGER NOT NULL DEFAULT 4;
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS app_version TEXT NOT NULL DEFAULT '2.0.0';
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_status TEXT NOT NULL DEFAULT 'VALIDATED';
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS last_validated_at TEXT;
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_summary_json TEXT NOT NULL DEFAULT '{}';
        ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS is_automatic INTEGER NOT NULL DEFAULT 0;
        ALTER TABLE administrative_structures ADD COLUMN IF NOT EXISTS version TEXT NOT NULL DEFAULT '1.0';
-       ALTER TABLE administrative_structures ADD COLUMN IF NOT EXISTS source_checksum TEXT;`
+       ALTER TABLE administrative_structures ADD COLUMN IF NOT EXISTS source_checksum TEXT;
+
+       ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'ALL';
+       ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE CASCADE;
+       ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS zone_town_city TEXT;
+       ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS administration TEXT;
+
+       ALTER TABLE campaign_targets ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+       ALTER TABLE campaign_targets ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE CASCADE;
+       ALTER TABLE campaign_targets ALTER COLUMN woreda_id DROP NOT NULL;
+
+       ALTER TABLE import_batches ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+       ALTER TABLE excel_sync_jobs ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+
+       ALTER TABLE daily_reports ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+       ALTER TABLE daily_reports ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE RESTRICT;
+       ALTER TABLE daily_reports ALTER COLUMN woreda_id DROP NOT NULL;
+
+       ALTER TABLE vaccine_transactions ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+       ALTER TABLE vaccine_transactions ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
+       ALTER TABLE vaccine_transactions ALTER COLUMN woreda_id DROP NOT NULL;
+
+       ALTER TABLE surveillance_alerts ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+       ALTER TABLE surveillance_alerts ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
+       ALTER TABLE surveillance_alerts ALTER COLUMN woreda_id DROP NOT NULL;
+
+       ALTER TABLE security_affected_areas ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+       ALTER TABLE security_affected_areas ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
+       ALTER TABLE security_affected_areas ADD COLUMN IF NOT EXISTS settlement_name_override TEXT;
+       ALTER TABLE security_affected_areas ALTER COLUMN woreda_id DROP NOT NULL;
+       ALTER TABLE security_affected_areas ALTER COLUMN settlement_id DROP NOT NULL;
+
+       ALTER TABLE zero_dose_records ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+       ALTER TABLE zero_dose_records ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
+       ALTER TABLE zero_dose_records ALTER COLUMN woreda_id DROP NOT NULL;
+
+       ALTER TABLE under_vaccinated_records ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+       ALTER TABLE under_vaccinated_records ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
+       ALTER TABLE under_vaccinated_records ALTER COLUMN woreda_id DROP NOT NULL;
+
+       ALTER TABLE vaccination_teams ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+       ALTER TABLE vaccination_teams ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
+       ALTER TABLE vaccination_teams ALTER COLUMN woreda_id DROP NOT NULL;
+
+       ALTER TABLE social_mobilization_records ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+       ALTER TABLE social_mobilization_records ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
+       ALTER TABLE social_mobilization_records ALTER COLUMN woreda_id DROP NOT NULL;
+
+       ALTER TABLE operational_alerts ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
+       ALTER TABLE operational_alerts ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
+
+       ALTER TABLE report_submissions ADD COLUMN IF NOT EXISTS submitted_by_username TEXT;
+       ALTER TABLE report_submissions ADD COLUMN IF NOT EXISTS submitted_by_name TEXT;
+       ALTER TABLE report_submissions ALTER COLUMN submitted_by DROP NOT NULL;
+
+       ALTER TABLE report_approvals ADD COLUMN IF NOT EXISTS actor_username TEXT;
+       ALTER TABLE report_approvals ADD COLUMN IF NOT EXISTS actor_name TEXT;
+       ALTER TABLE report_approvals ALTER COLUMN actor_id DROP NOT NULL;
+
+       ALTER TABLE report_correction_requests ADD COLUMN IF NOT EXISTS requested_by_username TEXT;
+       ALTER TABLE report_correction_requests ADD COLUMN IF NOT EXISTS requested_by_name TEXT;
+       ALTER TABLE report_correction_requests ALTER COLUMN requested_by DROP NOT NULL;
+
+       DO $$
+       BEGIN
+         ALTER TABLE user_geographical_assignments DROP CONSTRAINT IF EXISTS user_geographical_assignments_scope_level_check;
+         ALTER TABLE user_geographical_assignments ADD CONSTRAINT user_geographical_assignments_scope_level_check
+           CHECK (scope_level IN ('NATIONAL','REGION','ZONE','WOREDA','SETTLEMENT','ADMINISTRATION'));
+         ALTER TABLE security_affected_areas DROP CONSTRAINT IF EXISTS security_affected_areas_campaign_id_settlement_id_key;
+         ALTER TABLE vaccination_teams DROP CONSTRAINT IF EXISTS vaccination_teams_campaign_id_campaign_day_id_woreda_id_key;
+         ALTER TABLE social_mobilization_records DROP CONSTRAINT IF EXISTS social_mobilization_records_campaign_id_campaign_day_id_woreda_id_key;
+         ALTER TABLE report_submissions DROP CONSTRAINT IF EXISTS report_submissions_submitted_by_fkey;
+         ALTER TABLE report_submissions ADD CONSTRAINT report_submissions_submitted_by_fkey FOREIGN KEY (submitted_by) REFERENCES users(id) ON DELETE SET NULL;
+         ALTER TABLE report_approvals DROP CONSTRAINT IF EXISTS report_approvals_actor_id_fkey;
+         ALTER TABLE report_approvals ADD CONSTRAINT report_approvals_actor_id_fkey FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL;
+         ALTER TABLE report_correction_requests DROP CONSTRAINT IF EXISTS report_correction_requests_requested_by_fkey;
+         ALTER TABLE report_correction_requests ADD CONSTRAINT report_correction_requests_requested_by_fkey FOREIGN KEY (requested_by) REFERENCES users(id) ON DELETE SET NULL;
+       EXCEPTION WHEN others THEN NULL;
+       END $$;`
     );
   } else {
     const ensureSqliteCol = async (table: string, col: string, ddlDef: string) => {
@@ -910,7 +1055,7 @@ export async function ensureSchema(db: DbClient): Promise<void> {
     await ensureSqliteCol('users', 'invitation_status', "invitation_status TEXT NOT NULL DEFAULT 'ACTIVATED'");
     await ensureSqliteCol('users', 'activated_at', 'activated_at TEXT');
     await ensureSqliteCol('backup_records', 'db_dialect', "db_dialect TEXT NOT NULL DEFAULT 'sqlite'");
-    await ensureSqliteCol('backup_records', 'schema_version', 'schema_version INTEGER NOT NULL DEFAULT 3');
+    await ensureSqliteCol('backup_records', 'schema_version', 'schema_version INTEGER NOT NULL DEFAULT 4');
     await ensureSqliteCol('backup_records', 'app_version', "app_version TEXT NOT NULL DEFAULT '2.0.0'");
     await ensureSqliteCol('backup_records', 'validation_status', "validation_status TEXT NOT NULL DEFAULT 'VALIDATED'");
     await ensureSqliteCol('backup_records', 'last_validated_at', 'last_validated_at TEXT');
@@ -931,5 +1076,475 @@ export async function ensureSchema(db: DbClient): Promise<void> {
         [mig.version, mig.name]
       );
     }
+  }
+}
+
+async function runSqliteMigration004(db: DbClient): Promise<void> {
+  const ensureCol = async (table: string, col: string, ddlDef: string) => {
+    const cols = await db.query<{ name: string }>(`PRAGMA table_info(${table})`);
+    if (cols.length > 0 && !cols.some((c) => c.name === col)) {
+      await db.execute(`ALTER TABLE ${table} ADD COLUMN ${ddlDef}`);
+    }
+  };
+
+  // Simple column additions on tables without inline unique/FK changes
+  await ensureCol('import_batches', 'structure_code', "structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'");
+  await ensureCol('excel_sync_jobs', 'structure_code', "structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'");
+  await ensureCol('operational_alerts', 'structure_code', "structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'");
+  await ensureCol('operational_alerts', 'administrative_unit_id', 'administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL');
+
+  // Drop old partial unique indexes so ensureSchema recreates structure-scoped ones
+  await db.execRaw(`
+    DROP INDEX IF EXISTS uq_campaign_targets_woreda;
+    DROP INDEX IF EXISTS uq_campaign_targets_settlement;
+    DROP INDEX IF EXISTS uq_daily_reports_woreda_day;
+    DROP INDEX IF EXISTS uq_daily_reports_settlement_day;
+  `);
+
+  // Must disable foreign keys OUTSIDE a transaction in SQLite before rebuilding tables
+  await db.execRaw(`PRAGMA foreign_keys = OFF;`);
+  try {
+    await db.transaction(async (tx) => {
+      const rebuildIfNeeded = async (
+        table: string,
+        needsRebuild: () => Promise<boolean>,
+        tempCreateSql: string,
+        copySql: string,
+        postSql = ''
+      ) => {
+        const exists = await tx.queryOne<{ name: string }>(
+          `SELECT name FROM sqlite_master WHERE type = 'table' AND name = $1`,
+          [table]
+        );
+        if (!exists) return;
+        if (!(await needsRebuild())) return;
+
+        await tx.execRaw(`DROP TABLE IF EXISTS ${table}__mig004;`);
+        await tx.execRaw(tempCreateSql);
+        await tx.execRaw(copySql);
+        await tx.execRaw(`DROP TABLE ${table};`);
+        await tx.execRaw(`ALTER TABLE ${table}__mig004 RENAME TO ${table};`);
+        if (postSql) {
+          await tx.execRaw(postSql);
+        }
+      };
+
+      const hasCol = async (table: string, col: string) => {
+        const cols = await tx.query<{ name: string; notnull: number }>(`PRAGMA table_info(${table})`);
+        return cols.find((c) => c.name === col);
+      };
+
+      await rebuildIfNeeded(
+        'user_geographical_assignments',
+        async () => !(await hasCol('user_geographical_assignments', 'structure_code')),
+        `CREATE TABLE user_geographical_assignments__mig004 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          scope_level TEXT NOT NULL CHECK (scope_level IN ('NATIONAL','REGION','ZONE','WOREDA','SETTLEMENT','ADMINISTRATION')),
+          structure_code TEXT NOT NULL DEFAULT 'ALL' CHECK (structure_code IN ('ALL','OLD_OROMIA','NEW_OROMIA')),
+          region_id INTEGER REFERENCES regions(id) ON DELETE CASCADE,
+          zone_id INTEGER REFERENCES zones(id) ON DELETE CASCADE,
+          woreda_id INTEGER REFERENCES woredas(id) ON DELETE CASCADE,
+          settlement_id INTEGER REFERENCES settlements(id) ON DELETE CASCADE,
+          administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE CASCADE,
+          zone_town_city TEXT,
+          administration TEXT,
+          is_primary INTEGER NOT NULL DEFAULT 1,
+          assigned_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );`,
+        `INSERT INTO user_geographical_assignments__mig004 (
+          id, user_id, scope_level, structure_code, region_id, zone_id, woreda_id, settlement_id, is_primary, assigned_by, created_at
+        )
+        SELECT id, user_id, scope_level,
+          CASE WHEN scope_level IN ('ZONE','WOREDA','SETTLEMENT') THEN 'OLD_OROMIA' ELSE 'ALL' END,
+          region_id, zone_id, woreda_id, settlement_id, is_primary, assigned_by, created_at
+        FROM user_geographical_assignments;`
+      );
+
+      await rebuildIfNeeded(
+        'campaign_targets',
+        async () => {
+          const wCol = await hasCol('campaign_targets', 'woreda_id');
+          const sCol = await hasCol('campaign_targets', 'structure_code');
+          return !sCol || Boolean(wCol?.notnull);
+        },
+        `CREATE TABLE campaign_targets__mig004 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+          structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+          woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+          settlement_id INTEGER REFERENCES settlements(id) ON DELETE RESTRICT,
+          administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE CASCADE,
+          total_planned_target INTEGER NOT NULL DEFAULT 0 CHECK (total_planned_target >= 0),
+          target_0_11m INTEGER,
+          target_12_59m INTEGER,
+          target_60_120m INTEGER,
+          daily_target_override REAL,
+          created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );`,
+        `INSERT INTO campaign_targets__mig004 (
+          id, campaign_id, structure_code, woreda_id, settlement_id, total_planned_target,
+          target_0_11m, target_12_59m, target_60_120m, daily_target_override, created_by, updated_at
+        )
+        SELECT id, campaign_id, 'OLD_OROMIA', woreda_id, settlement_id, total_planned_target,
+          target_0_11m, target_12_59m, target_60_120m, daily_target_override, created_by, updated_at
+        FROM campaign_targets;`
+      );
+
+      await rebuildIfNeeded(
+        'daily_reports',
+        async () => {
+          const wCol = await hasCol('daily_reports', 'woreda_id');
+          const sCol = await hasCol('daily_reports', 'structure_code');
+          return !sCol || Boolean(wCol?.notnull);
+        },
+        `CREATE TABLE daily_reports__mig004 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
+          campaign_day_id INTEGER NOT NULL REFERENCES campaign_days(id) ON DELETE RESTRICT,
+          structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+          woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+          settlement_id INTEGER REFERENCES settlements(id) ON DELETE RESTRICT,
+          administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE RESTRICT,
+          report_scope TEXT NOT NULL DEFAULT 'WOREDA' CHECK (report_scope IN ('WOREDA','SETTLEMENT_SECURITY')),
+          status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT','SUBMITTED','UNDER_REVIEW','APPROVED','RETURNED')),
+          version_number INTEGER NOT NULL DEFAULT 1,
+          is_locked INTEGER NOT NULL DEFAULT 0,
+          rejection_reason TEXT,
+          remarks TEXT,
+          import_batch_id INTEGER REFERENCES import_batches(id) ON DELETE SET NULL,
+          created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          submitted_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          submitted_at TEXT,
+          reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          reviewed_at TEXT,
+          approved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          approved_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          CHECK (approved_by IS NULL OR submitted_by IS NULL OR approved_by <> submitted_by)
+        );`,
+        `INSERT INTO daily_reports__mig004 (
+          id, campaign_id, campaign_day_id, structure_code, woreda_id, settlement_id, report_scope,
+          status, version_number, is_locked, rejection_reason, remarks, import_batch_id,
+          created_by, submitted_by, submitted_at, reviewed_by, reviewed_at, approved_by, approved_at, created_at, updated_at
+        )
+        SELECT id, campaign_id, campaign_day_id, 'OLD_OROMIA', woreda_id, settlement_id, report_scope,
+          status, version_number, is_locked, rejection_reason, remarks, import_batch_id,
+          created_by, submitted_by, submitted_at, reviewed_by, reviewed_at, approved_by, approved_at, created_at, updated_at
+        FROM daily_reports;`
+      );
+
+      await rebuildIfNeeded(
+        'vaccine_transactions',
+        async () => {
+          const wCol = await hasCol('vaccine_transactions', 'woreda_id');
+          const sCol = await hasCol('vaccine_transactions', 'structure_code');
+          return !sCol || Boolean(wCol?.notnull);
+        },
+        `CREATE TABLE vaccine_transactions__mig004 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
+          campaign_day_id INTEGER REFERENCES campaign_days(id) ON DELETE RESTRICT,
+          structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+          woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+          administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
+          vaccine_type TEXT NOT NULL CHECK (vaccine_type IN ('nOPV2','bOPV','IPV','OTHER')),
+          txn_type TEXT NOT NULL CHECK (txn_type IN ('OPENING_BALANCE','RECEIVED','DISTRIBUTED','USED','PARTIALLY_USED','RETURNED_GOOD','BROKEN','DAMAGED_VVM','LOST','ADJUSTMENT')),
+          vials_delta INTEGER NOT NULL,
+          batch_number TEXT,
+          expiry_date TEXT,
+          vvm_stage INTEGER CHECK (vvm_stage IS NULL OR (vvm_stage BETWEEN 1 AND 4)),
+          reference_note TEXT,
+          recorded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          import_batch_id INTEGER REFERENCES import_batches(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );`,
+        `INSERT INTO vaccine_transactions__mig004 (
+          id, campaign_id, campaign_day_id, structure_code, woreda_id, vaccine_type, txn_type,
+          vials_delta, batch_number, expiry_date, vvm_stage, reference_note, recorded_by, import_batch_id, created_at
+        )
+        SELECT id, campaign_id, campaign_day_id, 'OLD_OROMIA', woreda_id, vaccine_type, txn_type,
+          vials_delta, batch_number, expiry_date, vvm_stage, reference_note, recorded_by, import_batch_id, created_at
+        FROM vaccine_transactions;`
+      );
+
+      await rebuildIfNeeded(
+        'surveillance_alerts',
+        async () => {
+          const wCol = await hasCol('surveillance_alerts', 'woreda_id');
+          const sCol = await hasCol('surveillance_alerts', 'structure_code');
+          return !sCol || Boolean(wCol?.notnull);
+        },
+        `CREATE TABLE surveillance_alerts__mig004 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          daily_report_id INTEGER REFERENCES daily_reports(id) ON DELETE CASCADE,
+          campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
+          campaign_day_id INTEGER REFERENCES campaign_days(id) ON DELETE RESTRICT,
+          structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+          woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+          settlement_id INTEGER REFERENCES settlements(id) ON DELETE SET NULL,
+          administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
+          alert_type TEXT NOT NULL CHECK (alert_type IN ('AFP','AEFI')),
+          alert_count INTEGER NOT NULL DEFAULT 0 CHECK (alert_count >= 0),
+          reporting_date TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN','UNDER_INVESTIGATION','VERIFIED','DISCARDED','CLOSED')),
+          follow_up_notes TEXT,
+          responsible_officer_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          responsible_officer_name TEXT,
+          sensitive_case_details_json TEXT NOT NULL DEFAULT '{}',
+          remarks TEXT,
+          created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          import_batch_id INTEGER REFERENCES import_batches(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );`,
+        `INSERT INTO surveillance_alerts__mig004 (
+          id, daily_report_id, campaign_id, campaign_day_id, structure_code, woreda_id, settlement_id,
+          alert_type, alert_count, reporting_date, status, follow_up_notes, responsible_officer_id,
+          responsible_officer_name, sensitive_case_details_json, remarks, created_by, import_batch_id, created_at, updated_at
+        )
+        SELECT id, daily_report_id, campaign_id, campaign_day_id, 'OLD_OROMIA', woreda_id, settlement_id,
+          alert_type, alert_count, reporting_date, status, follow_up_notes, responsible_officer_id,
+          responsible_officer_name, sensitive_case_details_json, remarks, created_by, import_batch_id, created_at, updated_at
+        FROM surveillance_alerts;`
+      );
+
+      await rebuildIfNeeded(
+        'security_affected_areas',
+        async () => {
+          const wCol = await hasCol('security_affected_areas', 'woreda_id');
+          const sCol = await hasCol('security_affected_areas', 'structure_code');
+          return !sCol || Boolean(wCol?.notnull);
+        },
+        `CREATE TABLE security_affected_areas__mig004 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
+          structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+          woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+          settlement_id INTEGER REFERENCES settlements(id) ON DELETE RESTRICT,
+          administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
+          settlement_name_override TEXT,
+          source_sn INTEGER,
+          security_classification TEXT NOT NULL DEFAULT 'CONFLICT_AFFECTED',
+          accessibility_status TEXT NOT NULL DEFAULT 'UNDER_ASSESSMENT' CHECK (accessibility_status IN ('ACCESSIBLE','PARTIALLY_ACCESSIBLE','INACCESSIBLE','ACCESS_RESTORED','UNDER_ASSESSMENT')),
+          unreached_population INTEGER NOT NULL DEFAULT 0 CHECK (unreached_population >= 0),
+          sub_zone_note TEXT,
+          last_status_update TEXT NOT NULL DEFAULT (datetime('now')),
+          operational_remarks TEXT,
+          responsible_officer_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          responsible_officer_name TEXT,
+          import_batch_id INTEGER REFERENCES import_batches(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );`,
+        `INSERT INTO security_affected_areas__mig004 (
+          id, campaign_id, structure_code, woreda_id, settlement_id, source_sn, security_classification,
+          accessibility_status, unreached_population, sub_zone_note, last_status_update, operational_remarks,
+          responsible_officer_id, responsible_officer_name, import_batch_id, created_at, updated_at
+        )
+        SELECT id, campaign_id, 'OLD_OROMIA', woreda_id, settlement_id, source_sn, security_classification,
+          accessibility_status, unreached_population, sub_zone_note, last_status_update, operational_remarks,
+          responsible_officer_id, responsible_officer_name, import_batch_id, created_at, updated_at
+        FROM security_affected_areas;`
+      );
+
+      for (const tbl of ['zero_dose_records', 'under_vaccinated_records'] as const) {
+        await rebuildIfNeeded(
+          tbl,
+          async () => {
+            const wCol = await hasCol(tbl, 'woreda_id');
+            const sCol = await hasCol(tbl, 'structure_code');
+            return !sCol || Boolean(wCol?.notnull);
+          },
+          `CREATE TABLE ${tbl}__mig004 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            daily_report_id INTEGER REFERENCES daily_reports(id) ON DELETE CASCADE,
+            campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
+            campaign_day_id INTEGER REFERENCES campaign_days(id) ON DELETE RESTRICT,
+            structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+            woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+            settlement_id INTEGER REFERENCES settlements(id) ON DELETE SET NULL,
+            administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
+            identified_count INTEGER NOT NULL DEFAULT 0 CHECK (identified_count >= 0),
+            linked_count INTEGER NOT NULL DEFAULT 0 CHECK (linked_count >= 0),
+            vaccinated_count INTEGER NOT NULL DEFAULT 0 CHECK (vaccinated_count >= 0),
+            unique_child_code TEXT,
+            dedup_verified INTEGER NOT NULL DEFAULT 1,
+            follow_up_notes TEXT,
+            recorded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            import_batch_id INTEGER REFERENCES import_batches(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+          );`,
+          `INSERT INTO ${tbl}__mig004 (
+            id, daily_report_id, campaign_id, campaign_day_id, structure_code, woreda_id, settlement_id,
+            identified_count, linked_count, vaccinated_count, unique_child_code, dedup_verified,
+            follow_up_notes, recorded_by, import_batch_id, created_at, updated_at
+          )
+          SELECT id, daily_report_id, campaign_id, campaign_day_id, 'OLD_OROMIA', woreda_id, settlement_id,
+            identified_count, linked_count, vaccinated_count, unique_child_code, dedup_verified,
+            follow_up_notes, recorded_by, import_batch_id, created_at, updated_at
+          FROM ${tbl};`
+        );
+      }
+
+      await rebuildIfNeeded(
+        'vaccination_teams',
+        async () => {
+          const wCol = await hasCol('vaccination_teams', 'woreda_id');
+          const sCol = await hasCol('vaccination_teams', 'structure_code');
+          return !sCol || Boolean(wCol?.notnull);
+        },
+        `CREATE TABLE vaccination_teams__mig004 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          daily_report_id INTEGER UNIQUE REFERENCES daily_reports(id) ON DELETE CASCADE,
+          campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
+          campaign_day_id INTEGER NOT NULL REFERENCES campaign_days(id) ON DELETE RESTRICT,
+          structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+          woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+          administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
+          teams_deployed INTEGER NOT NULL DEFAULT 0 CHECK (teams_deployed >= 0),
+          teams_expected_to_report INTEGER NOT NULL DEFAULT 0 CHECK (teams_expected_to_report >= 0),
+          teams_reported INTEGER NOT NULL DEFAULT 0 CHECK (teams_reported >= 0),
+          geographical_assignment_note TEXT,
+          performance_notes TEXT,
+          import_batch_id INTEGER REFERENCES import_batches(id) ON DELETE SET NULL,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );`,
+        `INSERT INTO vaccination_teams__mig004 (
+          id, daily_report_id, campaign_id, campaign_day_id, structure_code, woreda_id,
+          teams_deployed, teams_expected_to_report, teams_reported, geographical_assignment_note,
+          performance_notes, import_batch_id, updated_at
+        )
+        SELECT id, daily_report_id, campaign_id, campaign_day_id, 'OLD_OROMIA', woreda_id,
+          teams_deployed, teams_expected_to_report, teams_reported, geographical_assignment_note,
+          performance_notes, import_batch_id, updated_at
+        FROM vaccination_teams;`
+      );
+
+      await rebuildIfNeeded(
+        'social_mobilization_records',
+        async () => {
+          const wCol = await hasCol('social_mobilization_records', 'woreda_id');
+          const sCol = await hasCol('social_mobilization_records', 'structure_code');
+          return !sCol || Boolean(wCol?.notnull);
+        },
+        `CREATE TABLE social_mobilization_records__mig004 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          daily_report_id INTEGER UNIQUE REFERENCES daily_reports(id) ON DELETE CASCADE,
+          campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE RESTRICT,
+          campaign_day_id INTEGER NOT NULL REFERENCES campaign_days(id) ON DELETE RESTRICT,
+          structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA' CHECK (structure_code IN ('OLD_OROMIA','NEW_OROMIA')),
+          woreda_id INTEGER REFERENCES woredas(id) ON DELETE RESTRICT,
+          administrative_unit_id INTEGER REFERENCES administrative_structure_units(id) ON DELETE SET NULL,
+          households_visited INTEGER NOT NULL DEFAULT 0 CHECK (households_visited >= 0),
+          caregivers_group_discussions INTEGER NOT NULL DEFAULT 0 CHECK (caregivers_group_discussions >= 0),
+          caregivers_home_ipc INTEGER NOT NULL DEFAULT 0 CHECK (caregivers_home_ipc >= 0),
+          import_batch_id INTEGER REFERENCES import_batches(id) ON DELETE SET NULL,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );`,
+        `INSERT INTO social_mobilization_records__mig004 (
+          id, daily_report_id, campaign_id, campaign_day_id, structure_code, woreda_id,
+          households_visited, caregivers_group_discussions, caregivers_home_ipc, import_batch_id, updated_at
+        )
+        SELECT id, daily_report_id, campaign_id, campaign_day_id, 'OLD_OROMIA', woreda_id,
+          households_visited, caregivers_group_discussions, caregivers_home_ipc, import_batch_id, updated_at
+        FROM social_mobilization_records;`
+      );
+
+      await rebuildIfNeeded(
+        'report_submissions',
+        async () => {
+          const sb = await hasCol('report_submissions', 'submitted_by');
+          const sn = await hasCol('report_submissions', 'submitted_by_username');
+          return !sn || Boolean(sb?.notnull);
+        },
+        `CREATE TABLE report_submissions__mig004 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          daily_report_id INTEGER NOT NULL REFERENCES daily_reports(id) ON DELETE CASCADE,
+          submission_number INTEGER NOT NULL,
+          submitted_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          submitted_by_username TEXT,
+          submitted_by_name TEXT,
+          submitted_at TEXT NOT NULL DEFAULT (datetime('now')),
+          snapshot_payload_json TEXT NOT NULL,
+          submission_note TEXT,
+          UNIQUE (daily_report_id, submission_number)
+        );`,
+        `INSERT INTO report_submissions__mig004 (
+          id, daily_report_id, submission_number, submitted_by, submitted_by_username, submitted_by_name,
+          submitted_at, snapshot_payload_json, submission_note
+        )
+        SELECT rs.id, rs.daily_report_id, rs.submission_number, rs.submitted_by,
+          u.username, u.full_name, rs.submitted_at, rs.snapshot_payload_json, rs.submission_note
+        FROM report_submissions rs
+        LEFT JOIN users u ON u.id = rs.submitted_by;`
+      );
+
+      await rebuildIfNeeded(
+        'report_approvals',
+        async () => {
+          const ac = await hasCol('report_approvals', 'actor_id');
+          const an = await hasCol('report_approvals', 'actor_username');
+          return !an || Boolean(ac?.notnull);
+        },
+        `CREATE TABLE report_approvals__mig004 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          daily_report_id INTEGER NOT NULL REFERENCES daily_reports(id) ON DELETE CASCADE,
+          submission_id INTEGER NOT NULL REFERENCES report_submissions(id) ON DELETE RESTRICT,
+          action TEXT NOT NULL CHECK (action IN ('SUBMITTED','REVIEW_STARTED','APPROVED','RETURNED','CORRECTION_REQUESTED','CORRECTION_APPROVED','CORRECTION_REJECTED')),
+          actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          actor_username TEXT,
+          actor_name TEXT,
+          actor_role_code TEXT NOT NULL,
+          comments TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );`,
+        `INSERT INTO report_approvals__mig004 (
+          id, daily_report_id, submission_id, action, actor_id, actor_username, actor_name,
+          actor_role_code, comments, created_at
+        )
+        SELECT ra.id, ra.daily_report_id, ra.submission_id, ra.action, ra.actor_id,
+          u.username, u.full_name, ra.actor_role_code, ra.comments, ra.created_at
+        FROM report_approvals ra
+        LEFT JOIN users u ON u.id = ra.actor_id;`
+      );
+
+      await rebuildIfNeeded(
+        'report_correction_requests',
+        async () => {
+          const rb = await hasCol('report_correction_requests', 'requested_by');
+          const rn = await hasCol('report_correction_requests', 'requested_by_username');
+          return !rn || Boolean(rb?.notnull);
+        },
+        `CREATE TABLE report_correction_requests__mig004 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          daily_report_id INTEGER NOT NULL REFERENCES daily_reports(id) ON DELETE CASCADE,
+          requested_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          requested_by_username TEXT,
+          requested_by_name TEXT,
+          reason TEXT NOT NULL,
+          proposed_changes_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','APPROVED','REJECTED')),
+          reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          reviewed_at TEXT,
+          review_comment TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );`,
+        `INSERT INTO report_correction_requests__mig004 (
+          id, daily_report_id, requested_by, requested_by_username, requested_by_name,
+          reason, proposed_changes_json, status, reviewed_by, reviewed_at, review_comment, created_at
+        )
+        SELECT rcr.id, rcr.daily_report_id, rcr.requested_by, u.username, u.full_name,
+          rcr.reason, rcr.proposed_changes_json, rcr.status, rcr.reviewed_by, rcr.reviewed_at, rcr.review_comment, rcr.created_at
+        FROM report_correction_requests rcr
+        LEFT JOIN users u ON u.id = rcr.requested_by;`
+      );
+    });
+  } finally {
+    await db.execRaw(`PRAGMA foreign_keys = ON;`);
   }
 }

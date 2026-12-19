@@ -9,6 +9,7 @@ import {
   requirePermission,
   requireSettingVisible,
 } from '../middleware/auth.ts';
+import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
 
 export function createVaccinesRouter(db: DbClient) {
   const router = express.Router();
@@ -19,7 +20,7 @@ export function createVaccinesRouter(db: DbClient) {
   // Daily vaccine inventory accountability across nOPV2 and bOPV
   router.get('/inventory', requirePermission('vaccine:read'), async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const vaccineType = req.query.vaccineType ? String(req.query.vaccineType) : null;
     const flaggedOnly = req.query.flaggedOnly === 'true';
 
@@ -76,7 +77,7 @@ export function createVaccinesRouter(db: DbClient) {
   // Ledger transactions (opening, received, distributed, adjustment, etc.)
   router.get('/transactions', requirePermission('vaccine:read'), async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
 
     const params: unknown[] = [campaignId];

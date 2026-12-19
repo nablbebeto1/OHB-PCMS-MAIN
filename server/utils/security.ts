@@ -78,10 +78,24 @@ export function hashPassword(password: string): string {
   return `scrypt$${salt}$${derived}`;
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
+export function isValidPasswordHash(storedHash: unknown): storedHash is string {
+  if (typeof storedHash !== 'string') return false;
   const parts = storedHash.split('$');
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const [, salt, originalHex] = parts;
+  return (
+    salt.length >= 16 &&
+    originalHex.length === 128 &&
+    /^[0-9a-f]+$/i.test(salt) &&
+    /^[0-9a-f]+$/i.test(originalHex)
+  );
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  if (typeof password !== 'string' || !password || !isValidPasswordHash(storedHash)) {
+    return false;
+  }
+  const [, salt, originalHex] = storedHash.split('$');
   const derived = crypto.scryptSync(password, salt, 64);
   const original = Buffer.from(originalHex, 'hex');
   if (derived.length !== original.length) return false;

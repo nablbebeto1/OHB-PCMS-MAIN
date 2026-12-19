@@ -139,32 +139,36 @@ export async function initializeYearAndRounds(
         );
       }
 
-      // Initialize zeroed targets for all active woredas without altering any other round
+      // Initialize zeroed targets for all active NEW_OROMIA administrative units (with optional legacy woreda_id reference if mapped)
       await tx.execute(
-        `INSERT INTO campaign_targets (campaign_id, woreda_id, total_planned_target, created_by)
-         SELECT $1, w.id, 0, $2
-         FROM woredas w
-         WHERE w.is_active = 1
+        `INSERT INTO campaign_targets (campaign_id, structure_code, administrative_unit_id, woreda_id, total_planned_target, created_by)
+         SELECT $1, 'NEW_OROMIA', u.id, m.old_woreda_id, 0, $2
+         FROM administrative_structure_units u
+         JOIN administrative_structures s ON s.id = u.structure_id
+         LEFT JOIN administrative_unit_mappings m ON m.new_unit_id = u.id AND m.mapping_status = 'CONFIRMED'
+         WHERE s.code = 'NEW_OROMIA' AND u.is_active = 1
            AND NOT EXISTS (
              SELECT 1 FROM campaign_targets ct
-             WHERE ct.campaign_id = $1 AND ct.woreda_id = w.id AND ct.settlement_id IS NULL
+             WHERE ct.campaign_id = $1 AND ct.structure_code = 'NEW_OROMIA' AND ct.administrative_unit_id = u.id AND ct.settlement_id IS NULL
            )`,
         [campaignId, createdBy]
       );
 
-      // Clone baseline security-affected settlement register for independent round tracking
+      // Clone baseline security-affected settlement register for independent round tracking (linked to NEW_OROMIA where mapped)
       if (templateCampaign && templateCampaign.id !== campaignId) {
         await tx.execute(
           `INSERT INTO security_affected_areas (
-            campaign_id, woreda_id, settlement_id, source_sn,
+            campaign_id, structure_code, administrative_unit_id, woreda_id, settlement_id, source_sn,
             security_classification, accessibility_status, unreached_population,
             sub_zone_note, operational_remarks
           )
-          SELECT $1, saa.woreda_id, saa.settlement_id, saa.source_sn,
+          SELECT $1, 'NEW_OROMIA', m.new_unit_id, saa.woreda_id, saa.settlement_id, saa.source_sn,
                  saa.security_classification, 'UNDER_ASSESSMENT', 0,
                  saa.sub_zone_note, 'Initialized security-affected settlement register for round.'
           FROM security_affected_areas saa
+          LEFT JOIN administrative_unit_mappings m ON m.old_woreda_id = saa.woreda_id AND m.mapping_status = 'CONFIRMED'
           WHERE saa.campaign_id = $2
+            AND saa.settlement_id IS NOT NULL
             AND NOT EXISTS (
               SELECT 1 FROM security_affected_areas ex
               WHERE ex.campaign_id = $1 AND ex.settlement_id = saa.settlement_id

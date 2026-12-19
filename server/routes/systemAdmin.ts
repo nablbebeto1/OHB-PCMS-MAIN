@@ -11,6 +11,7 @@ import {
   createSnapshotFile,
   getBackupHealth,
   normalizeSnapshotPayload,
+  reconcileDiskBackups,
   restoreSnapshotSafely,
   runScheduledBackupIfDue,
   saveBackupScheduleConfig,
@@ -228,27 +229,43 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
 
   // 2. Complete Data Backup & Restore (Strictly SUPER_ADMIN only)
   router.get('/backups', requireSuperAdmin, async (_req: Request, res: Response) => {
+    const reconciledCount = await reconcileDiskBackups(db).catch(() => 0);
     const backups = await db.query<Record<string, unknown>>(
-      `SELECT br.*, COALESCE(u.full_name, 'System Scheduler') AS triggered_by_name
+      `SELECT br.*, COALESCE(u.full_name, u.username, 'System Scheduler') AS triggered_by_name
        FROM backup_records br
        LEFT JOIN users u ON u.id = br.triggered_by
-       ORDER BY br.created_at DESC, br.id DESC LIMIT 60`
+       ORDER BY br.created_at DESC, br.id DESC LIMIT 100`
     );
+    const backupDir = path.resolve(getBackupDir());
     const enriched = backups.map((b) => {
       const safeName = path.basename(String(b.file_name || ''));
-      const existsOnDisk = safeName ? fs.existsSync(path.resolve(getBackupDir(), safeName)) : false;
+      const fullPath = safeName ? path.resolve(backupDir, safeName) : '';
+      const insideDir = Boolean(fullPath && fullPath.startsWith(backupDir + path.sep));
+      const existsOnDisk = insideDir && fs.existsSync(fullPath);
+      let checksumStatus: 'VERIFIED' | 'MISMATCH' | 'MISSING_FILE' | 'UNCHECKED' = 'UNCHECKED';
+      if (!existsOnDisk) {
+        checksumStatus = 'MISSING_FILE';
+      } else if (b.checksum_sha256) {
+        try {
+          const actual = crypto.createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex');
+          checksumStatus = actual === String(b.checksum_sha256) ? 'VERIFIED' : 'MISMATCH';
+        } catch {
+          checksumStatus = 'UNCHECKED';
+        }
+      }
       let validationSummary: Record<string, unknown> = {};
       try {
         validationSummary = b.validation_summary_json ? JSON.parse(String(b.validation_summary_json)) : {};
       } catch {
         validationSummary = {};
       }
-      return { ...b, existsOnDisk, validationSummary };
+      return { ...b, existsOnDisk, checksumStatus, validationSummary };
     });
 
     const health = await getBackupHealth(db);
     res.json({
       backups: enriched,
+      reconciledCount,
       backupEnabled: process.env.ENABLE_BACKUP?.toLowerCase() !== 'false',
       dialect: db.dialect,
       health,
@@ -659,12 +676,111 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     res.json({ ok: true, deletedId: backupId, fileName: safeName });
   });
 
-  // 3. Reset Submitted Campaign Data (Strictly SUPER_ADMIN only)
+  // 3a. Pre-execution preview of Reset Submitted Campaign Data (Strictly SUPER_ADMIN only)
+  router.get('/data-reset/preview', requireSuperAdmin, async (req: Request, res: Response) => {
+    const targetCampaignId = req.query.campaignId ? Number(req.query.campaignId) : null;
+    if (targetCampaignId) {
+      const cExists = await db.queryOne<{ id: number; name: string }>(`SELECT id, name FROM campaigns WHERE id = $1`, [targetCampaignId]);
+      if (!cExists) {
+        res.status(404).json({ detail: 'Specified campaign not found.' });
+        return;
+      }
+    }
+
+    const countTable = async (sql: string, params: unknown[] = []): Promise<number> => {
+      const row = await db.queryOne<{ cnt: number }>(sql, params);
+      return Number(row?.cnt || 0);
+    };
+
+    const reportSubquery = `daily_report_id IN (SELECT id FROM daily_reports WHERE campaign_id = $1)`;
+    const syncSubquery = `sync_job_id IN (SELECT id FROM excel_sync_jobs WHERE campaign_id = $1)`;
+
+    const tableCounts: Array<{ table: string; label: string; count: number; action: 'DELETE' | 'RESET' }> = targetCampaignId
+      ? [
+          { table: 'daily_reports', label: 'Daily Campaign Reports', count: await countTable(`SELECT COUNT(*) AS cnt FROM daily_reports WHERE campaign_id = $1`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'vaccination_records', label: 'Vaccination Cohort Records', count: await countTable(`SELECT COUNT(*) AS cnt FROM vaccination_records WHERE ${reportSubquery}`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'vaccine_inventory', label: 'Vaccine Stock & Wastage', count: await countTable(`SELECT COUNT(*) AS cnt FROM vaccine_inventory WHERE ${reportSubquery}`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'vaccine_transactions', label: 'Vaccine Ledger Transactions', count: await countTable(`SELECT COUNT(*) AS cnt FROM vaccine_transactions WHERE campaign_id = $1`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'surveillance_alerts', label: 'AFP / AEFI Surveillance Alerts', count: await countTable(`SELECT COUNT(*) AS cnt FROM surveillance_alerts WHERE campaign_id = $1`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'zero_dose_records', label: 'Zero-Dose Children Records', count: await countTable(`SELECT COUNT(*) AS cnt FROM zero_dose_records WHERE campaign_id = $1`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'under_vaccinated_records', label: 'Under-Vaccinated Records', count: await countTable(`SELECT COUNT(*) AS cnt FROM under_vaccinated_records WHERE campaign_id = $1`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'vaccination_teams', label: 'Vaccination Team Records', count: await countTable(`SELECT COUNT(*) AS cnt FROM vaccination_teams WHERE campaign_id = $1`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'social_mobilization_records', label: 'Social Mobilization Records', count: await countTable(`SELECT COUNT(*) AS cnt FROM social_mobilization_records WHERE campaign_id = $1`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'operational_alerts', label: 'Operational Early Warnings', count: await countTable(`SELECT COUNT(*) AS cnt FROM operational_alerts WHERE campaign_id = $1`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'report_submissions', label: 'Report Submission Snapshots', count: await countTable(`SELECT COUNT(*) AS cnt FROM report_submissions WHERE ${reportSubquery}`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'report_approvals', label: 'Report Approval History', count: await countTable(`SELECT COUNT(*) AS cnt FROM report_approvals WHERE ${reportSubquery}`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'report_correction_requests', label: 'Report Correction Requests', count: await countTable(`SELECT COUNT(*) AS cnt FROM report_correction_requests WHERE ${reportSubquery}`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'excel_sync_changes', label: 'Excel Sync Change Journal', count: await countTable(`SELECT COUNT(*) AS cnt FROM excel_sync_changes WHERE ${syncSubquery}`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'excel_sync_jobs', label: 'Excel Sync Job History', count: await countTable(`SELECT COUNT(*) AS cnt FROM excel_sync_jobs WHERE campaign_id = $1`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'import_batches', label: 'Uploaded Import Batches (non-baseline)', count: await countTable(`SELECT COUNT(*) AS cnt FROM import_batches WHERE campaign_id = $1 AND import_type <> 'BASELINE_MASTER_SEED'`, [targetCampaignId]), action: 'DELETE' },
+          { table: 'security_affected_areas', label: 'Security-Affected Areas (status reset)', count: await countTable(`SELECT COUNT(*) AS cnt FROM security_affected_areas WHERE campaign_id = $1`, [targetCampaignId]), action: 'RESET' },
+        ]
+      : [
+          { table: 'daily_reports', label: 'Daily Campaign Reports', count: await countTable(`SELECT COUNT(*) AS cnt FROM daily_reports`), action: 'DELETE' },
+          { table: 'vaccination_records', label: 'Vaccination Cohort Records', count: await countTable(`SELECT COUNT(*) AS cnt FROM vaccination_records`), action: 'DELETE' },
+          { table: 'vaccine_inventory', label: 'Vaccine Stock & Wastage', count: await countTable(`SELECT COUNT(*) AS cnt FROM vaccine_inventory`), action: 'DELETE' },
+          { table: 'vaccine_transactions', label: 'Vaccine Ledger Transactions', count: await countTable(`SELECT COUNT(*) AS cnt FROM vaccine_transactions`), action: 'DELETE' },
+          { table: 'surveillance_alerts', label: 'AFP / AEFI Surveillance Alerts', count: await countTable(`SELECT COUNT(*) AS cnt FROM surveillance_alerts`), action: 'DELETE' },
+          { table: 'zero_dose_records', label: 'Zero-Dose Children Records', count: await countTable(`SELECT COUNT(*) AS cnt FROM zero_dose_records`), action: 'DELETE' },
+          { table: 'under_vaccinated_records', label: 'Under-Vaccinated Records', count: await countTable(`SELECT COUNT(*) AS cnt FROM under_vaccinated_records`), action: 'DELETE' },
+          { table: 'vaccination_teams', label: 'Vaccination Team Records', count: await countTable(`SELECT COUNT(*) AS cnt FROM vaccination_teams`), action: 'DELETE' },
+          { table: 'social_mobilization_records', label: 'Social Mobilization Records', count: await countTable(`SELECT COUNT(*) AS cnt FROM social_mobilization_records`), action: 'DELETE' },
+          { table: 'operational_alerts', label: 'Operational Early Warnings', count: await countTable(`SELECT COUNT(*) AS cnt FROM operational_alerts`), action: 'DELETE' },
+          { table: 'report_submissions', label: 'Report Submission Snapshots', count: await countTable(`SELECT COUNT(*) AS cnt FROM report_submissions`), action: 'DELETE' },
+          { table: 'report_approvals', label: 'Report Approval History', count: await countTable(`SELECT COUNT(*) AS cnt FROM report_approvals`), action: 'DELETE' },
+          { table: 'report_correction_requests', label: 'Report Correction Requests', count: await countTable(`SELECT COUNT(*) AS cnt FROM report_correction_requests`), action: 'DELETE' },
+          { table: 'excel_sync_changes', label: 'Excel Sync Change Journal', count: await countTable(`SELECT COUNT(*) AS cnt FROM excel_sync_changes`), action: 'DELETE' },
+          { table: 'excel_sync_jobs', label: 'Excel Sync Job History', count: await countTable(`SELECT COUNT(*) AS cnt FROM excel_sync_jobs`), action: 'DELETE' },
+          { table: 'import_batches', label: 'Uploaded Import Batches (non-baseline)', count: await countTable(`SELECT COUNT(*) AS cnt FROM import_batches WHERE import_type <> 'BASELINE_MASTER_SEED'`), action: 'DELETE' },
+          { table: 'security_affected_areas', label: 'Security-Affected Areas (status reset)', count: await countTable(`SELECT COUNT(*) AS cnt FROM security_affected_areas`), action: 'RESET' },
+        ];
+
+    const totalDeleteRecords = tableCounts
+      .filter((t) => t.action === 'DELETE')
+      .reduce((acc, t) => acc + t.count, 0);
+
+    res.json({
+      scope: targetCampaignId ? `campaign:${targetCampaignId}` : 'ALL_OPERATIONAL',
+      totalDeleteRecords,
+      affectedTables: tableCounts,
+      retainedTables: [
+        'users',
+        'roles',
+        'permissions',
+        'role_permissions',
+        'user_geographical_assignments',
+        'administrative_structures',
+        'administrative_structure_units',
+        'regions',
+        'zones',
+        'woredas',
+        'settlements',
+        'campaign_years',
+        'campaigns',
+        'campaign_rounds',
+        'campaign_days',
+        'campaign_targets',
+        'branding_settings',
+        'system_settings',
+        'role_settings_visibility',
+        'smtp_configurations',
+        'email_templates',
+        'audit_logs',
+        'backup_records',
+      ],
+    });
+  });
+
+  // 3b. Reset Submitted Campaign Data (Strictly SUPER_ADMIN only)
   router.post('/data-reset', requireSuperAdmin, async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const { confirmationText, campaignId } = req.body ?? {};
+    const { confirmationText, secondaryConfirmed, campaignId } = req.body ?? {};
     if (String(confirmationText || '').trim() !== 'RESET SUBMITTED DATA') {
       res.status(400).json({ detail: 'Explicit confirmation phrase "RESET SUBMITTED DATA" is required.' });
+      return;
+    }
+    if (secondaryConfirmed === false) {
+      res.status(400).json({ detail: 'Secondary confirmation checkbox must be acknowledged before resetting campaign data.' });
       return;
     }
 
@@ -677,7 +793,7 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
       }
     }
 
-    // Automatic pre-reset safety backup
+    // Mandatory verified automatic pre-reset safety backup
     const safetyBackup = await createSnapshotFile(
       db,
       actor.id,
@@ -691,6 +807,7 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     await db.transaction(async (tx) => {
       if (targetCampaignId) {
         const reportFilter = `daily_report_id IN (SELECT id FROM daily_reports WHERE campaign_id = $1)`;
+        const syncFilter = `sync_job_id IN (SELECT id FROM excel_sync_jobs WHERE campaign_id = $1)`;
         deletedCounts.report_approvals = (await tx.execute(`DELETE FROM report_approvals WHERE ${reportFilter}`, [targetCampaignId])).rowCount;
         deletedCounts.report_correction_requests = (await tx.execute(`DELETE FROM report_correction_requests WHERE ${reportFilter}`, [targetCampaignId])).rowCount;
         deletedCounts.report_submissions = (await tx.execute(`DELETE FROM report_submissions WHERE ${reportFilter}`, [targetCampaignId])).rowCount;
@@ -703,6 +820,8 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
         deletedCounts.vaccination_teams = (await tx.execute(`DELETE FROM vaccination_teams WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
         deletedCounts.social_mobilization_records = (await tx.execute(`DELETE FROM social_mobilization_records WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
         deletedCounts.operational_alerts = (await tx.execute(`DELETE FROM operational_alerts WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
+        deletedCounts.excel_sync_changes = (await tx.execute(`DELETE FROM excel_sync_changes WHERE ${syncFilter}`, [targetCampaignId])).rowCount;
+        deletedCounts.excel_sync_jobs = (await tx.execute(`DELETE FROM excel_sync_jobs WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
         deletedCounts.daily_reports = (await tx.execute(`DELETE FROM daily_reports WHERE campaign_id = $1`, [targetCampaignId])).rowCount;
         deletedCounts.import_batches = (
           await tx.execute(`DELETE FROM import_batches WHERE campaign_id = $1 AND import_type <> 'BASELINE_MASTER_SEED'`, [targetCampaignId])
@@ -726,6 +845,8 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
         deletedCounts.vaccination_teams = (await tx.execute(`DELETE FROM vaccination_teams`)).rowCount;
         deletedCounts.social_mobilization_records = (await tx.execute(`DELETE FROM social_mobilization_records`)).rowCount;
         deletedCounts.operational_alerts = (await tx.execute(`DELETE FROM operational_alerts`)).rowCount;
+        deletedCounts.excel_sync_changes = (await tx.execute(`DELETE FROM excel_sync_changes`)).rowCount;
+        deletedCounts.excel_sync_jobs = (await tx.execute(`DELETE FROM excel_sync_jobs`)).rowCount;
         deletedCounts.daily_reports = (await tx.execute(`DELETE FROM daily_reports`)).rowCount;
         deletedCounts.import_batches = (
           await tx.execute(`DELETE FROM import_batches WHERE import_type <> 'BASELINE_MASTER_SEED'`)
@@ -748,7 +869,7 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
         scope: targetCampaignId ? `campaign:${targetCampaignId}` : 'ALL_OPERATIONAL',
         safetyBackupFile: safetyBackup.fileName,
         deletedCounts,
-        retained: ['users', 'roles', 'geography', 'campaigns', 'campaign_years', 'campaign_rounds', 'campaign_targets', 'branding_settings', 'system_settings', 'smtp_configurations'],
+        retained: ['users', 'roles', 'geography', 'administrative_structures', 'campaigns', 'campaign_years', 'campaign_rounds', 'campaign_targets', 'branding_settings', 'system_settings', 'smtp_configurations', 'audit_logs', 'backup_records'],
       },
       req,
     });

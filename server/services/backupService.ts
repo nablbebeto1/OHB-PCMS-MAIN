@@ -758,7 +758,20 @@ const USER_REF_COLUMNS = [
   'triggered_by_user_id',
 ];
 
-const NOT_NULL_USER_REF_COLUMNS = new Set(['submitted_by', 'actor_id', 'requested_by', 'recipient_user_id']);
+const NOT_NULL_USER_REF_COLUMNS = new Set(['recipient_user_id']);
+
+async function getExistingTableColumns(tx: DbClient, tableName: string): Promise<Set<string>> {
+  if (!/^[a-zA-Z0-9_]+$/.test(tableName)) return new Set();
+  if (tx.dialect === 'sqlite') {
+    const cols = await tx.query<{ name: string }>(`PRAGMA table_info(${tableName})`);
+    return new Set(cols.map((c) => c.name));
+  }
+  const cols = await tx.query<{ column_name: string }>(
+    `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1`,
+    [tableName]
+  );
+  return new Set(cols.map((c) => c.column_name));
+}
 
 async function insertRowsSanitized(
   tx: DbClient,
@@ -768,6 +781,8 @@ async function insertRowsSanitized(
   fallbackActorId: number
 ): Promise<number> {
   if (!Array.isArray(rows) || rows.length === 0) return 0;
+  const existingCols = await getExistingTableColumns(tx, tableName);
+  if (existingCols.size === 0) return 0;
   let inserted = 0;
 
   for (const rawRow of rows) {
@@ -797,7 +812,9 @@ async function insertRowsSanitized(
       if (!bExists) row.pre_import_backup_id = null;
     }
 
-    const keys = Object.keys(row).filter((k) => /^[a-zA-Z0-9_]+$/.test(k) && row[k] !== undefined);
+    const keys = Object.keys(row).filter(
+      (k) => /^[a-zA-Z0-9_]+$/.test(k) && existingCols.has(k) && row[k] !== undefined
+    );
     if (keys.length === 0) continue;
     const colsSql = keys.join(', ');
     const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(', ');
@@ -1194,6 +1211,90 @@ export async function restoreSnapshotSafely(
       `Restore failed (${errMsg}) and automatic rollback encountered an error (${rollbackError}). Safety snapshot retained at "${preBackup.fileName}".`
     );
   }
+}
+
+/**
+ * Scans BACKUP_DIR safely for valid JSON snapshot files missing from backup_records
+ * so backup history stays synchronized with disk archives after restarts/migrations.
+ */
+export async function reconcileDiskBackups(db: DbClient): Promise<number> {
+  const backupDir = path.resolve(getBackupDir());
+  if (!fs.existsSync(backupDir)) return 0;
+
+  const existingRows = await db.query<{ file_name: string }>(`SELECT file_name FROM backup_records`);
+  const knownFiles = new Set(existingRows.map((r) => path.basename(String(r.file_name || ''))));
+
+  let registered = 0;
+  const entries = fs.readdirSync(backupDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const safeName = path.basename(entry.name);
+    if (!safeName.toLowerCase().endsWith('.json')) continue;
+    if (safeName.startsWith('.')) continue;
+    if (knownFiles.has(safeName)) continue;
+
+    const fullPath = path.resolve(backupDir, safeName);
+    if (!fullPath.startsWith(backupDir + path.sep)) continue;
+
+    try {
+      const stat = fs.statSync(fullPath);
+      const raw = fs.readFileSync(fullPath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      const checksum = crypto.createHash('sha256').update(raw).digest('hex');
+      const report = validateBackupPayload(db, parsed, { actualChecksum: checksum });
+      const createdAt = stat.mtime.toISOString();
+      const backupType = safeName.includes('PRE_RESET')
+        ? 'PRE_RESET_SAFETY'
+        : safeName.includes('PRE_RESTORE')
+        ? 'PRE_RESTORE_SAFETY'
+        : safeName.includes('PRE_EXCEL')
+        ? 'PRE_EXCEL_IMPORT'
+        : safeName.includes('AUTO')
+        ? 'AUTOMATIC_SCHEDULED'
+        : 'DISCOVERED_ARCHIVE';
+      const valStatus = report.valid ? (report.warnings.length > 0 ? 'WARNINGS' : 'VALIDATED') : 'FAILED';
+
+      const isAuto = backupType.startsWith('PRE_') || backupType === 'AUTOMATIC_SCHEDULED' ? 1 : 0;
+      const meta = (parsed && typeof parsed === 'object' && 'metadata' in (parsed as Record<string, unknown>))
+        ? ((parsed as Record<string, unknown>).metadata as Record<string, unknown> | undefined)
+        : undefined;
+      const schemaVer = Number(meta?.schemaVersion || 3);
+      const appVer = String(meta?.appVersion || '2.0.0');
+
+      await db.execute(
+        `INSERT INTO backup_records (
+          backup_type, file_name, checksum_sha256, size_bytes, status, db_dialect,
+          schema_version, app_version, validation_status, last_validated_at,
+          validation_summary_json, is_automatic, notes, created_at
+        ) VALUES ($1, $2, $3, $4, 'COMPLETED', $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+        [
+          backupType,
+          safeName,
+          checksum,
+          stat.size,
+          db.dialect,
+          Number.isFinite(schemaVer) && schemaVer > 0 ? Math.trunc(schemaVer) : 3,
+          appVer,
+          valStatus,
+          new Date().toISOString(),
+          JSON.stringify({
+            totalRows: report.totalRows,
+            tablesCount: Object.keys(report.tableCounts).length,
+            errors: report.errors,
+            warnings: report.warnings,
+          }),
+          isAuto,
+          'Reconciled automatically from existing backup archive on server storage',
+          createdAt,
+        ]
+      );
+      knownFiles.add(safeName);
+      registered++;
+    } catch (err) {
+      console.warn(`[OHB-PCMS Backup Reconcile] Skipped ${safeName}:`, err instanceof Error ? err.message : err);
+    }
+  }
+  return registered;
 }
 
 export async function getBackupScheduleConfig(db: DbClient): Promise<BackupScheduleConfig> {

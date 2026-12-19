@@ -13,7 +13,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
-import { apiRequest, ApiError, downloadProtectedFile, getAccessToken, resolveApiBase } from '../lib/api.ts';
+import { apiFormUpload, apiRequest, ApiError, downloadProtectedFile } from '../lib/api.ts';
 import type { Campaign } from '../types/pcms.ts';
 
 interface RoleInfo {
@@ -44,6 +44,8 @@ interface BackupRow {
   last_validated_at?: string | null;
   is_automatic?: number | boolean;
   existsOnDisk?: boolean;
+  checksumStatus?: 'VERIFIED' | 'MISMATCH' | 'MISSING_FILE' | 'UNCHECKED';
+  reconciledFromDisk?: boolean;
   validationSummary?: {
     totalRows?: number;
     tablesCount?: number;
@@ -53,6 +55,13 @@ interface BackupRow {
   triggered_by_name: string | null;
   notes: string | null;
   created_at: string;
+}
+
+interface DataResetPreview {
+  campaignId: number | null;
+  affectedTables: Record<string, number>;
+  totalAffectedRows: number;
+  retainedTables: string[];
 }
 
 interface BackupValidationReport {
@@ -139,6 +148,9 @@ export function SystemAdminPage({
 
   // Reset Submitted Data State
   const [resetCampaignId, setResetCampaignId] = useState<string>('ALL');
+  const [resetPreview, setResetPreview] = useState<DataResetPreview | null>(null);
+  const [loadingResetPreview, setLoadingResetPreview] = useState(false);
+  const [resetSecondaryConfirmed, setResetSecondaryConfirmed] = useState(false);
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [resetting, setResetting] = useState(false);
 
@@ -182,10 +194,30 @@ export function SystemAdminPage({
     }
   }, [user?.roleCode]);
 
+  const loadResetPreview = useCallback(async (campId: string) => {
+    if (user?.roleCode !== 'SUPER_ADMIN') return;
+    setLoadingResetPreview(true);
+    try {
+      const qs = campId === 'ALL' ? '' : `?campaignId=${encodeURIComponent(campId)}`;
+      const res = await apiRequest<DataResetPreview>(`/admin/data-reset/preview${qs}`);
+      setResetPreview(res);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to load data reset preview.');
+    } finally {
+      setLoadingResetPreview(false);
+    }
+  }, [user?.roleCode]);
+
   useEffect(() => {
     loadVisibility();
     loadBackups();
   }, [loadVisibility, loadBackups]);
+
+  useEffect(() => {
+    if (tab === 'reset') {
+      loadResetPreview(resetCampaignId);
+    }
+  }, [tab, resetCampaignId, loadResetPreview]);
 
   if (user?.roleCode !== 'SUPER_ADMIN') {
     return (
@@ -359,21 +391,13 @@ export function SystemAdminPage({
     try {
       const fd = new FormData();
       fd.append('file', uploadBackupFile);
-      const token = getAccessToken();
-      const res = await fetch(`${resolveApiBase()}/admin/backups/preview-upload`, {
-        method: 'POST',
-        headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          'X-Requested-With': 'OHB-PCMS',
-        },
-        credentials: 'include',
-        body: fd,
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Upload preview failed.');
+      const data = await apiFormUpload<{ fileName: string; report: BackupValidationReport }>(
+        '/admin/backups/preview-upload',
+        fd
+      );
       setUploadPreview({ fileName: data.fileName, report: data.report });
     } catch (err) {
-      setError((err as Error).message || 'Failed to validate uploaded backup.');
+      setError(err instanceof ApiError ? err.message : 'Failed to validate uploaded backup.');
     }
   }
 
@@ -418,18 +442,10 @@ export function SystemAdminPage({
       const fd = new FormData();
       fd.append('file', uploadBackupFile);
       fd.append('confirmationText', uploadConfirmText.trim());
-      const token = getAccessToken();
-      const res = await fetch(`${resolveApiBase()}/admin/backups/restore-upload`, {
-        method: 'POST',
-        headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          'X-Requested-With': 'OHB-PCMS',
-        },
-        credentials: 'include',
-        body: fd,
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Upload restore failed.');
+      const data = await apiFormUpload<{ rowsRestored: number; preRestoreBackupFile: string }>(
+        '/admin/backups/restore-upload',
+        fd
+      );
       setUploadBackupFile(null);
       setUploadPreview(null);
       setUploadConfirmText('');
@@ -437,7 +453,7 @@ export function SystemAdminPage({
       if (onDataChanged) await onDataChanged();
       setMessage(`Uploaded backup restored cleanly (${data.rowsRestored} rows). Safety snapshot: ${data.preRestoreBackupFile}`);
     } catch (err) {
-      setError((err as Error).message || 'Upload restore failed.');
+      setError(err instanceof ApiError ? err.message : 'Upload restore failed.');
     } finally {
       setRestoring(false);
     }
@@ -453,11 +469,14 @@ export function SystemAdminPage({
         method: 'POST',
         body: JSON.stringify({
           confirmationText: resetConfirmText.trim(),
+          secondaryConfirmed: resetSecondaryConfirmed,
           campaignId: resetCampaignId === 'ALL' ? null : Number(resetCampaignId),
         }),
       });
       setResetConfirmText('');
+      setResetSecondaryConfirmed(false);
       await loadBackups();
+      await loadResetPreview(resetCampaignId);
       if (onDataChanged) await onDataChanged();
       const totalDeleted = Object.values(res.deletedCounts).reduce((a, b) => a + Number(b || 0), 0);
       setMessage(
@@ -769,29 +788,43 @@ export function SystemAdminPage({
                     backups.map((b) => (
                       <tr key={b.id} className="hover:bg-slate-50">
                         <td className="py-2 px-3">
-                          <div className="font-mono text-slate-900">{b.file_name}</div>
-                          <div className="text-[11px] font-mono text-slate-400">SHA-256: {b.checksum_sha256.slice(0, 14)}…</div>
+                          <div className="font-mono text-slate-900">
+                            <span className="text-slate-400 mr-1">#{b.id}</span>
+                            {b.file_name}
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-400">
+                            SHA-256: {(b.checksum_sha256 || '').slice(0, 14)}…
+                            {b.triggered_by_name ? ` · By ${b.triggered_by_name}` : ''}
+                          </div>
                         </td>
                         <td className="py-2 px-3">
                           <div className="font-medium text-slate-700">{b.backup_type}</div>
                           <div className="text-[11px] text-slate-500">
                             {(b.db_dialect || dialect).toUpperCase()} · v{b.schema_version || 1}
                             {b.is_automatic ? ' · Auto' : ''}
+                            {b.reconciledFromDisk ? ' · Recovered' : ''}
                           </div>
                         </td>
-                        <td className="py-2 px-3">
-                          {b.existsOnDisk === false ? (
-                            <span className="text-[#D29441] font-bold">Missing on Disk</span>
+                        <td className="py-2 px-3 space-y-0.5">
+                          {b.existsOnDisk === false || b.checksumStatus === 'MISSING_FILE' ? (
+                            <div className="text-[#D29441] font-bold">Missing on Disk</div>
+                          ) : b.checksumStatus === 'MISMATCH' ? (
+                            <div className="text-[#D29441] font-bold">Checksum Mismatch</div>
                           ) : (
-                            <span
+                            <div
                               className={
                                 b.validation_status === 'FAILED'
                                   ? 'text-[#D29441] font-bold'
                                   : 'text-[#3A99CF] font-bold'
                               }
                             >
-                              {b.validation_status || 'UNVERIFIED'}
-                            </span>
+                              {b.validation_status || b.status || 'UNVERIFIED'}
+                            </div>
+                          )}
+                          {b.checksumStatus && (
+                            <div className="text-[10px] font-mono text-slate-500">
+                              SHA: {b.checksumStatus}
+                            </div>
                           )}
                         </td>
                         <td className="py-2 px-3 text-right font-mono tabular-nums">
@@ -997,12 +1030,39 @@ export function SystemAdminPage({
             </div>
           </div>
 
+          {/* Live Pre-Execution Affected Tables Preview */}
+          <div className="border border-slate-200 rounded p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-bold text-slate-900">Pre-Execution Affected Records Preview</div>
+              {resetPreview && (
+                <span className="font-mono text-[11px] font-bold text-[#D29441] tabular-nums">
+                  {resetPreview.totalAffectedRows.toLocaleString()} total row(s) will be cleared
+                </span>
+              )}
+            </div>
+            {loadingResetPreview ? (
+              <div className="h-16 bg-slate-100 rounded animate-pulse" />
+            ) : resetPreview ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-x-4 gap-y-1.5 text-[11px] tabular-nums">
+                {Object.entries(resetPreview.affectedTables).map(([tbl, cnt]) => (
+                  <div key={tbl} className="flex items-center justify-between border-b border-slate-100 pb-0.5">
+                    <span className="font-mono text-slate-600 truncate pr-2">{tbl}</span>
+                    <strong className={cnt > 0 ? 'text-[#D29441]' : 'text-slate-400'}>{cnt.toLocaleString()}</strong>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block font-bold text-slate-700 mb-1">Reset Scope</label>
               <select
                 value={resetCampaignId}
-                onChange={(e) => setResetCampaignId(e.target.value)}
+                onChange={(e) => {
+                  setResetCampaignId(e.target.value);
+                  setResetSecondaryConfirmed(false);
+                }}
                 className="w-full px-3 py-2 border border-slate-300 rounded bg-white"
               >
                 <option value="ALL">All Campaign Years &amp; Rounds (All Submitted Data)</option>
@@ -1028,10 +1088,22 @@ export function SystemAdminPage({
             </div>
           </div>
 
+          <label className="flex items-start gap-2.5 p-3 bg-[#D29441]/10 border border-[#D29441]/50 rounded cursor-pointer">
+            <input
+              type="checkbox"
+              checked={resetSecondaryConfirmed}
+              onChange={(e) => setResetSecondaryConfirmed(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span className="text-slate-800">
+              <strong>Double Confirmation:</strong> I understand this will clear all listed submitted campaign data and Excel sync job logs ({resetPreview?.totalAffectedRows.toLocaleString() ?? 0} row(s)) after saving an automatic pre-reset safety backup, while retaining all users, roles, New Oromia geography, branding, audit logs, and campaign definitions.
+            </span>
+          </label>
+
           <div className="flex justify-end">
             <button
               type="submit"
-              disabled={resetting || resetConfirmText.trim() !== 'RESET SUBMITTED DATA'}
+              disabled={resetting || !resetSecondaryConfirmed || resetConfirmText.trim() !== 'RESET SUBMITTED DATA'}
               className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#D29441] text-white font-bold rounded disabled:opacity-40"
             >
               <Trash2 className="h-3.5 w-3.5" />

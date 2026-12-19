@@ -8,6 +8,7 @@ import {
   requirePermission,
   requireSettingVisible,
 } from '../middleware/auth.ts';
+import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
 
 export function createZeroDoseRouter(db: DbClient) {
   const router = express.Router();
@@ -18,7 +19,7 @@ export function createZeroDoseRouter(db: DbClient) {
   // List zero-dose & under-vaccinated records + deduplicated follow-up balance
   router.get('/', requirePermission('zero_dose:read'), async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const scope = buildWoredaScopeFilter(user, 2, 'w.id', 'z.id', 'z.region_id');
 
     const zeroDose = await db.query<Record<string, unknown>>(
@@ -133,7 +134,7 @@ export function createTeamsAndSocMobRouter(db: DbClient) {
   // Vaccination Team Management
   router.get('/teams', requirePermission('teams:read'), async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const campaignDayId = req.query.campaignDayId ? Number(req.query.campaignDayId) : null;
 
     const params: unknown[] = [campaignId];
@@ -240,7 +241,7 @@ export function createTeamsAndSocMobRouter(db: DbClient) {
   // Social Mobilization Daily & Cumulative
   router.get('/social-mobilization', requirePermission('socmob:read'), async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const scope = buildWoredaScopeFilter(user, 2, 'w.id', 'z.id', 'z.region_id');
 
     const daily = await db.query(

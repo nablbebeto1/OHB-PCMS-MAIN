@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import type { DbClient } from '../db/client.ts';
 import { createAuthMiddleware, recordAuditLog } from '../middleware/auth.ts';
 import {
@@ -59,9 +59,17 @@ function clearRefreshCookie(req: Request, res: Response): void {
   );
 }
 
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
+): express.RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
 function verifyTrustedOrigin(req: Request): boolean {
-  const customHeader = req.headers['x-requested-with'];
-  if (customHeader === 'OHB-PCMS') return true;
+  const customHeader = String(req.headers['x-requested-with'] || '').trim();
+  if (customHeader.toUpperCase() === 'OHB-PCMS') return true;
   const origin = req.headers.origin;
   const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
   if (!origin || !host) return false;
@@ -112,18 +120,30 @@ export function createAuthRouter(db: DbClient) {
       zone_id: number | null;
       woreda_id: number | null;
       settlement_id: number | null;
+      zone_town_city: string | null;
+      administration: string | null;
+      administrative_unit_id: number | null;
+      administration_full_name: string | null;
       region_name: string | null;
       zone_name: string | null;
       woreda_name: string | null;
       settlement_name: string | null;
     }>(
       `SELECT uga.id, uga.scope_level, uga.region_id, uga.zone_id, uga.woreda_id, uga.settlement_id,
-              rg.name AS region_name, zn.name AS zone_name, wr.name AS woreda_name, st.name AS settlement_name
+              COALESCE(uga.zone_town_city, asu.zone_town_city, zn.name) AS zone_town_city,
+              COALESCE(uga.administration, asu.administration) AS administration,
+              uga.administrative_unit_id,
+              asu.administration_full_name,
+              COALESCE(rg.name, 'Oromia') AS region_name,
+              COALESCE(uga.zone_town_city, asu.zone_town_city, zn.name) AS zone_name,
+              COALESCE(asu.woreda_name, wr.name) AS woreda_name,
+              st.name AS settlement_name
        FROM user_geographical_assignments uga
        LEFT JOIN regions rg ON rg.id = uga.region_id
        LEFT JOIN zones zn ON zn.id = uga.zone_id
        LEFT JOIN woredas wr ON wr.id = uga.woreda_id
        LEFT JOIN settlements st ON st.id = uga.settlement_id
+       LEFT JOIN administrative_structure_units asu ON asu.id = uga.administrative_unit_id
        WHERE uga.user_id = $1`,
       [user.id]
     );
@@ -172,15 +192,15 @@ export function createAuthRouter(db: DbClient) {
   }
 
   // Check whether initial Super Administrator setup is required
-  router.get('/bootstrap-status', async (_req: Request, res: Response) => {
+  router.get('/bootstrap-status', asyncHandler(async (_req: Request, res: Response) => {
     const existingAdmin = await db.queryOne<{ id: number }>(
       `SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id WHERE r.code = 'SUPER_ADMIN'`
     );
     res.json({ needsInitialAdminSetup: !existingAdmin });
-  });
+  }));
 
   // One-time Initial Super Administrator claim (locks immediately once claimed)
-  router.post('/bootstrap-admin', async (req: Request, res: Response) => {
+  router.post('/bootstrap-admin', asyncHandler(async (req: Request, res: Response) => {
     const existingAdmin = await db.queryOne<{ id: number }>(
       `SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id WHERE r.code = 'SUPER_ADMIN'`
     );
@@ -226,17 +246,19 @@ export function createAuthRouter(db: DbClient) {
     });
 
     res.status(201).json(sessionPayload);
-  });
+  }));
 
   // Login
-  router.post('/login', async (req: Request, res: Response) => {
-    const { identifier, password } = req.body ?? {};
-    if (!identifier || !password) {
+  router.post('/login', asyncHandler(async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawIdentifier = body.identifier ?? body.username ?? body.email;
+    const rawPassword = body.password;
+    const cleanId = String(rawIdentifier ?? '').trim();
+    const password = String(rawPassword ?? '');
+    if (!cleanId || !password) {
       res.status(400).json({ detail: 'Username/email and password are required.' });
       return;
     }
-
-    const cleanId = String(identifier).trim();
     const user = await db.queryOne<{
       id: number;
       username: string;
@@ -275,10 +297,10 @@ export function createAuthRouter(db: DbClient) {
     });
 
     res.json(sessionPayload);
-  });
+  }));
 
   // Refresh access token using HttpOnly refresh cookie
-  router.post('/refresh', async (req: Request, res: Response) => {
+  router.post('/refresh', asyncHandler(async (req: Request, res: Response) => {
     if (!verifyTrustedOrigin(req)) {
       res.status(403).json({ detail: 'Untrusted request origin.' });
       return;
@@ -359,12 +381,20 @@ export function createAuthRouter(db: DbClient) {
     );
     const assignments = await db.query(
       `SELECT uga.id, uga.scope_level, uga.region_id, uga.zone_id, uga.woreda_id, uga.settlement_id,
-              rg.name AS region_name, zn.name AS zone_name, wr.name AS woreda_name, st.name AS settlement_name
+              COALESCE(uga.zone_town_city, asu.zone_town_city, zn.name) AS zone_town_city,
+              COALESCE(uga.administration, asu.administration) AS administration,
+              uga.administrative_unit_id,
+              asu.administration_full_name,
+              COALESCE(rg.name, 'Oromia') AS region_name,
+              COALESCE(uga.zone_town_city, asu.zone_town_city, zn.name) AS zone_name,
+              COALESCE(asu.woreda_name, wr.name) AS woreda_name,
+              st.name AS settlement_name
        FROM user_geographical_assignments uga
        LEFT JOIN regions rg ON rg.id = uga.region_id
        LEFT JOIN zones zn ON zn.id = uga.zone_id
        LEFT JOIN woredas wr ON wr.id = uga.woreda_id
        LEFT JOIN settlements st ON st.id = uga.settlement_id
+       LEFT JOIN administrative_structure_units asu ON asu.id = uga.administrative_unit_id
        WHERE uga.user_id = $1`,
       [user.id]
     );
@@ -389,10 +419,10 @@ export function createAuthRouter(db: DbClient) {
         assignments,
       },
     });
-  });
+  }));
 
   // Logout (revokes current session)
-  router.post('/logout', requireAuth, async (req: Request, res: Response) => {
+  router.post('/logout', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     await db.execute(`UPDATE user_sessions SET revoked_at = $1 WHERE jti = $2`, [new Date().toISOString(), user.jti]);
     clearRefreshCookie(req, res);
@@ -405,15 +435,15 @@ export function createAuthRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Current user profile
-  router.get('/me', requireAuth, async (req: Request, res: Response) => {
+  router.get('/me', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     res.json({ user: req.authUser });
-  });
+  }));
 
   // Change own password
-  router.post('/change-password', requireAuth, async (req: Request, res: Response) => {
+  router.post('/change-password', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const { currentPassword, newPassword } = req.body ?? {};
     if (!currentPassword || !newPassword || String(newPassword).length < 10) {
       res.status(400).json({ detail: 'Current password and a new password (min 10 chars) are required.' });
@@ -440,10 +470,10 @@ export function createAuthRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Complete password reset using admin-issued reset token
-  router.post('/reset-password-with-token', async (req: Request, res: Response) => {
+  router.post('/reset-password-with-token', asyncHandler(async (req: Request, res: Response) => {
     const { resetToken, newPassword } = req.body ?? {};
     if (!resetToken || !newPassword || String(newPassword).length < 10) {
       res.status(400).json({ detail: 'Valid reset token and new password (min 10 chars) are required.' });
@@ -479,10 +509,10 @@ export function createAuthRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Request password reset link via email (always returns generic confirmation to prevent enumeration)
-  router.post('/request-password-reset', async (req: Request, res: Response) => {
+  router.post('/request-password-reset', asyncHandler(async (req: Request, res: Response) => {
     const { identifier } = req.body ?? {};
     const cleanId = String(identifier || '').trim();
     if (!cleanId) {
@@ -533,10 +563,10 @@ export function createAuthRouter(db: DbClient) {
       ok: true,
       message: 'If an active account matches that username or email, password reset instructions have been sent.',
     });
-  });
+  }));
 
   // Session management: list own active sessions
-  router.get('/sessions', requireAuth, async (req: Request, res: Response) => {
+  router.get('/sessions', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const sessions = await db.query(
       `SELECT id, jti, ip_address, user_agent, created_at, expires_at, revoked_at
@@ -544,9 +574,9 @@ export function createAuthRouter(db: DbClient) {
       [user.id]
     );
     res.json({ sessions, currentJti: user.jti });
-  });
+  }));
 
-  router.post('/sessions/:sessionId/revoke', requireAuth, async (req: Request, res: Response) => {
+  router.post('/sessions/:sessionId/revoke', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const sessionId = Number(req.params.sessionId);
     await db.execute(
@@ -562,10 +592,10 @@ export function createAuthRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Preview invitation & account details safely before activation (unauthenticated, token-bound)
-  router.get('/activate-account/preview', async (req: Request, res: Response) => {
+  router.get('/activate-account/preview', asyncHandler(async (req: Request, res: Response) => {
     const rawToken = String(req.query.token || '').trim();
     if (!rawToken || rawToken.length < 16) {
       res.status(400).json({ valid: false, status: 'INVALID', detail: 'Activation token is missing or invalid.' });
@@ -644,15 +674,24 @@ export function createAuthRouter(db: DbClient) {
       scope_level: string;
       region_name: string | null;
       zone_name: string | null;
+      administration: string | null;
+      administration_full_name: string | null;
       woreda_name: string | null;
       settlement_name: string | null;
     }>(
-      `SELECT uga.scope_level, rg.name AS region_name, zn.name AS zone_name, wr.name AS woreda_name, st.name AS settlement_name
+      `SELECT uga.scope_level,
+              COALESCE(rg.name, 'Oromia') AS region_name,
+              COALESCE(uga.zone_town_city, asu.zone_town_city, zn.name) AS zone_name,
+              COALESCE(uga.administration, asu.administration) AS administration,
+              asu.administration_full_name,
+              COALESCE(asu.woreda_name, wr.name) AS woreda_name,
+              st.name AS settlement_name
        FROM user_geographical_assignments uga
        LEFT JOIN regions rg ON rg.id = uga.region_id
        LEFT JOIN zones zn ON zn.id = uga.zone_id
        LEFT JOIN woredas wr ON wr.id = uga.woreda_id
        LEFT JOIN settlements st ON st.id = uga.settlement_id
+       LEFT JOIN administrative_structure_units asu ON asu.id = uga.administrative_unit_id
        WHERE uga.user_id = $1`,
       [inv.user_id]
     );
@@ -669,10 +708,10 @@ export function createAuthRouter(db: DbClient) {
         assignments,
       },
     });
-  });
+  }));
 
   // Complete account activation (user sets own password, token invalidated atomically)
-  router.post('/activate-account', async (req: Request, res: Response) => {
+  router.post('/activate-account', asyncHandler(async (req: Request, res: Response) => {
     const { token, username, password, confirmPassword } = req.body ?? {};
     const rawToken = String(token || '').trim();
     const cleanPassword = String(password || '');
@@ -810,7 +849,7 @@ export function createAuthRouter(db: DbClient) {
       email: inv.email,
       message: 'Your OHB-PCMS account has been activated. You can now sign in with your password.',
     });
-  });
+  }));
 
   return router;
 }

@@ -11,6 +11,7 @@ import {
   requireSettingVisible,
 } from '../middleware/auth.ts';
 import { sendEmailNotification } from '../services/emailService.ts';
+import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
 
 export interface ReportMutationInput {
   campaignId: number;
@@ -138,17 +139,20 @@ export function createReportsRouter(db: DbClient) {
     const teams = await db.queryOne<Record<string, unknown>>(`SELECT * FROM vaccination_teams WHERE daily_report_id = $1`, [reportId]);
     const socMob = await db.queryOne<Record<string, unknown>>(`SELECT * FROM social_mobilization_records WHERE daily_report_id = $1`, [reportId]);
     const approvals = await db.query<Record<string, unknown>>(
-      `SELECT ra.*, u.full_name AS actor_name
+      `SELECT ra.*,
+              COALESCE(u.full_name, CASE WHEN ra.actor_name IS NOT NULL AND ra.actor_name != '' THEN ra.actor_name || ' (Deleted User)' ELSE 'Deleted User' END) AS actor_name
        FROM report_approvals ra
-       JOIN users u ON u.id = ra.actor_id
+       LEFT JOIN users u ON u.id = ra.actor_id
        WHERE ra.daily_report_id = $1
        ORDER BY ra.created_at DESC`,
       [reportId]
     );
     const corrections = await db.query<Record<string, unknown>>(
-      `SELECT rcr.*, req.full_name AS requested_by_name, rev.full_name AS reviewed_by_name
+      `SELECT rcr.*,
+              COALESCE(req.full_name, CASE WHEN rcr.requested_by_name IS NOT NULL AND rcr.requested_by_name != '' THEN rcr.requested_by_name || ' (Deleted User)' ELSE 'Deleted User' END) AS requested_by_name,
+              rev.full_name AS reviewed_by_name
        FROM report_correction_requests rcr
-       JOIN users req ON req.id = rcr.requested_by
+       LEFT JOIN users req ON req.id = rcr.requested_by
        LEFT JOIN users rev ON rev.id = rcr.reviewed_by
        WHERE rcr.daily_report_id = $1
        ORDER BY rcr.created_at DESC`,
@@ -290,7 +294,7 @@ export function createReportsRouter(db: DbClient) {
   // Aggregated Summary View (fixes broken Excel Summary sheet across all Days 1..N)
   router.get('/summary', requirePermission('daily_report:read'), async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
     const campaign = await db.queryOne<{
       id: number;
@@ -401,7 +405,18 @@ export function createReportsRouter(db: DbClient) {
     if (!cDay) throw new Error('CAMPAIGN_DAY_NOT_FOUND');
     if (cDay.is_locked) throw new Error('CAMPAIGN_DAY_LOCKED');
 
-    const v = body.vaccination;
+    const v = body.vaccination ?? ({} as ReportMutationInput['vaccination']);
+    const nopv2 = body.nopv2 ?? ({} as ReportMutationInput['nopv2']);
+    const bopv = body.bopv ?? ({} as ReportMutationInput['bopv']);
+    const zeroDose = body.zeroDose ?? { identified_count: 0, linked_count: 0, vaccinated_count: 0 };
+    const underVaccinated = body.underVaccinated ?? { identified_count: 0, linked_count: 0, vaccinated_count: 0 };
+    const teams = body.teams ?? { teams_deployed: 0, teams_expected_to_report: 0, teams_reported: 0 };
+    const socialMobilization = body.socialMobilization ?? {
+      households_visited: 0,
+      caregivers_group_discussions: 0,
+      caregivers_home_ipc: 0,
+    };
+
     const total0_59 =
       Number(v.age_0_11m_vaccinated_before || 0) +
       Number(v.age_0_11m_not_vaccinated_before || 0) +
@@ -417,24 +432,37 @@ export function createReportsRouter(db: DbClient) {
     const now = new Date().toISOString();
 
     const warnings: string[] = [];
-    if (body.zeroDose.vaccinated_count > body.zeroDose.identified_count) {
+    if (Number(zeroDose.vaccinated_count || 0) > Number(zeroDose.identified_count || 0)) {
       warnings.push('Zero-dose vaccinated exceeds zero-dose identified.');
     }
-    if (body.underVaccinated.vaccinated_count > body.underVaccinated.identified_count) {
+    if (Number(underVaccinated.vaccinated_count || 0) > Number(underVaccinated.identified_count || 0)) {
       warnings.push('Under-vaccinated children vaccinated exceeds identified.');
     }
-    if (body.teams.teams_reported > body.teams.teams_expected_to_report) {
+    if (Number(teams.teams_reported || 0) > Number(teams.teams_expected_to_report || 0)) {
       warnings.push('Teams reported exceeds teams expected to report.');
     }
 
     const reportId = await db.transaction(async (tx) => {
       let rid = existingReportId;
       if (!rid) {
+        const reqUnitId = (body as unknown as { administrativeUnitId?: number | null }).administrativeUnitId;
+        let resolvedUnitId: number | null = reqUnitId && Number.isFinite(Number(reqUnitId)) ? Number(reqUnitId) : null;
+        if (!resolvedUnitId) {
+          const mapped = await tx.queryOne<{ new_unit_id: number }>(
+            `SELECT m.new_unit_id FROM administrative_unit_mappings m
+             JOIN administrative_structure_units u ON u.id = m.new_unit_id
+             JOIN administrative_structures s ON s.id = u.structure_id
+             WHERE s.code = 'NEW_OROMIA' AND m.old_woreda_id = $1 AND m.mapping_status = 'CONFIRMED'
+             LIMIT 1`,
+            [body.woredaId]
+          );
+          if (mapped) resolvedUnitId = Number(mapped.new_unit_id);
+        }
         rid = await tx.insertReturningId(
           `INSERT INTO daily_reports (
             campaign_id, campaign_day_id, woreda_id, settlement_id, report_scope,
-            status, remarks, created_by, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, 'DRAFT', $6, $7, $8)`,
+            status, remarks, created_by, updated_at, structure_code, administrative_unit_id
+          ) VALUES ($1, $2, $3, $4, $5, 'DRAFT', $6, $7, $8, 'NEW_OROMIA', $9)`,
           [
             body.campaignId,
             body.campaignDayId,
@@ -444,6 +472,7 @@ export function createReportsRouter(db: DbClient) {
             body.remarks ?? null,
             userId,
             now,
+            resolvedUnitId,
           ]
         );
       } else {
@@ -499,8 +528,8 @@ export function createReportsRouter(db: DbClient) {
 
       // Vaccine inventory (nOPV2 + bOPV)
       for (const [vType, vData, dosesPerVial] of [
-        ['nOPV2', body.nopv2, campaign.nopv2_doses_per_vial],
-        ['bOPV', body.bopv, campaign.bopv_doses_per_vial],
+        ['nOPV2', nopv2, campaign.nopv2_doses_per_vial],
+        ['bOPV', bopv, campaign.bopv_doses_per_vial],
       ] as const) {
         const opening = Math.max(0, Number(vData.vials_opening || 0));
         const received = Math.max(0, Number(vData.vials_received || 0));
@@ -582,7 +611,7 @@ export function createReportsRouter(db: DbClient) {
       if (exZd) {
         await tx.execute(
           `UPDATE zero_dose_records SET identified_count = $1, linked_count = $2, vaccinated_count = $3, updated_at = $4 WHERE id = $5`,
-          [Math.max(0, body.zeroDose.identified_count), Math.max(0, body.zeroDose.linked_count), Math.max(0, body.zeroDose.vaccinated_count), now, exZd.id]
+          [Math.max(0, Number(zeroDose.identified_count || 0)), Math.max(0, Number(zeroDose.linked_count || 0)), Math.max(0, Number(zeroDose.vaccinated_count || 0)), now, exZd.id]
         );
       } else {
         await tx.execute(
@@ -590,7 +619,7 @@ export function createReportsRouter(db: DbClient) {
             daily_report_id, campaign_id, campaign_day_id, woreda_id, settlement_id,
             identified_count, linked_count, vaccinated_count, recorded_by, updated_at
           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-          [rid, body.campaignId, body.campaignDayId, body.woredaId, body.settlementId ?? null, Math.max(0, body.zeroDose.identified_count), Math.max(0, body.zeroDose.linked_count), Math.max(0, body.zeroDose.vaccinated_count), userId, now]
+          [rid, body.campaignId, body.campaignDayId, body.woredaId, body.settlementId ?? null, Math.max(0, Number(zeroDose.identified_count || 0)), Math.max(0, Number(zeroDose.linked_count || 0)), Math.max(0, Number(zeroDose.vaccinated_count || 0)), userId, now]
         );
       }
 
@@ -599,7 +628,7 @@ export function createReportsRouter(db: DbClient) {
       if (exUv) {
         await tx.execute(
           `UPDATE under_vaccinated_records SET identified_count = $1, linked_count = $2, vaccinated_count = $3, updated_at = $4 WHERE id = $5`,
-          [Math.max(0, body.underVaccinated.identified_count), Math.max(0, body.underVaccinated.linked_count), Math.max(0, body.underVaccinated.vaccinated_count), now, exUv.id]
+          [Math.max(0, Number(underVaccinated.identified_count || 0)), Math.max(0, Number(underVaccinated.linked_count || 0)), Math.max(0, Number(underVaccinated.vaccinated_count || 0)), now, exUv.id]
         );
       } else {
         await tx.execute(
@@ -607,7 +636,7 @@ export function createReportsRouter(db: DbClient) {
             daily_report_id, campaign_id, campaign_day_id, woreda_id, settlement_id,
             identified_count, linked_count, vaccinated_count, recorded_by, updated_at
           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-          [rid, body.campaignId, body.campaignDayId, body.woredaId, body.settlementId ?? null, Math.max(0, body.underVaccinated.identified_count), Math.max(0, body.underVaccinated.linked_count), Math.max(0, body.underVaccinated.vaccinated_count), userId, now]
+          [rid, body.campaignId, body.campaignDayId, body.woredaId, body.settlementId ?? null, Math.max(0, Number(underVaccinated.identified_count || 0)), Math.max(0, Number(underVaccinated.linked_count || 0)), Math.max(0, Number(underVaccinated.vaccinated_count || 0)), userId, now]
         );
       }
 
@@ -620,7 +649,7 @@ export function createReportsRouter(db: DbClient) {
         if (exTm) {
           await tx.execute(
             `UPDATE vaccination_teams SET daily_report_id = $1, teams_deployed = $2, teams_expected_to_report = $3, teams_reported = $4, updated_at = $5 WHERE id = $6`,
-            [rid, Math.max(0, body.teams.teams_deployed), Math.max(0, body.teams.teams_expected_to_report), Math.max(0, body.teams.teams_reported), now, exTm.id]
+            [rid, Math.max(0, Number(teams.teams_deployed || 0)), Math.max(0, Number(teams.teams_expected_to_report || 0)), Math.max(0, Number(teams.teams_reported || 0)), now, exTm.id]
           );
         } else {
           await tx.execute(
@@ -628,7 +657,7 @@ export function createReportsRouter(db: DbClient) {
               daily_report_id, campaign_id, campaign_day_id, woreda_id,
               teams_deployed, teams_expected_to_report, teams_reported, updated_at
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-            [rid, body.campaignId, body.campaignDayId, body.woredaId, Math.max(0, body.teams.teams_deployed), Math.max(0, body.teams.teams_expected_to_report), Math.max(0, body.teams.teams_reported), now]
+            [rid, body.campaignId, body.campaignDayId, body.woredaId, Math.max(0, Number(teams.teams_deployed || 0)), Math.max(0, Number(teams.teams_expected_to_report || 0)), Math.max(0, Number(teams.teams_reported || 0)), now]
           );
         }
 
@@ -639,7 +668,7 @@ export function createReportsRouter(db: DbClient) {
         if (exSm) {
           await tx.execute(
             `UPDATE social_mobilization_records SET daily_report_id = $1, households_visited = $2, caregivers_group_discussions = $3, caregivers_home_ipc = $4, updated_at = $5 WHERE id = $6`,
-            [rid, Math.max(0, body.socialMobilization.households_visited), Math.max(0, body.socialMobilization.caregivers_group_discussions), Math.max(0, body.socialMobilization.caregivers_home_ipc), now, exSm.id]
+            [rid, Math.max(0, Number(socialMobilization.households_visited || 0)), Math.max(0, Number(socialMobilization.caregivers_group_discussions || 0)), Math.max(0, Number(socialMobilization.caregivers_home_ipc || 0)), now, exSm.id]
           );
         } else {
           await tx.execute(
@@ -647,7 +676,7 @@ export function createReportsRouter(db: DbClient) {
               daily_report_id, campaign_id, campaign_day_id, woreda_id,
               households_visited, caregivers_group_discussions, caregivers_home_ipc, updated_at
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-            [rid, body.campaignId, body.campaignDayId, body.woredaId, Math.max(0, body.socialMobilization.households_visited), Math.max(0, body.socialMobilization.caregivers_group_discussions), Math.max(0, body.socialMobilization.caregivers_home_ipc), now]
+            [rid, body.campaignId, body.campaignDayId, body.woredaId, Math.max(0, Number(socialMobilization.households_visited || 0)), Math.max(0, Number(socialMobilization.caregivers_group_discussions || 0)), Math.max(0, Number(socialMobilization.caregivers_home_ipc || 0)), now]
           );
         }
       }

@@ -1,8 +1,21 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Ban, Info, KeyRound, Lock, Mail, Plus, Send, ShieldOff, UserCog } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Ban,
+  Info,
+  KeyRound,
+  Lock,
+  Mail,
+  Plus,
+  Search,
+  Send,
+  ShieldOff,
+  Trash2,
+  UserCog,
+  X,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiRequest, ApiError } from '../lib/api.ts';
-import type { SettlementItem, WoredaItem, ZoneItem } from '../types/pcms.ts';
+import type { WoredaItem, ZoneItem } from '../types/pcms.ts';
 
 interface GeoAssignmentRow {
   id: number;
@@ -11,10 +24,24 @@ interface GeoAssignmentRow {
   zone_id: number | null;
   woreda_id: number | null;
   settlement_id: number | null;
+  zone_town_city?: string | null;
+  administration?: string | null;
+  administration_full_name?: string | null;
+  administrative_unit_id?: number | null;
   region_name: string | null;
   zone_name: string | null;
   woreda_name: string | null;
   settlement_name: string | null;
+}
+
+interface NewOromiaUnit {
+  id: number;
+  zone_town_city: string;
+  administration: string;
+  administration_full_name: string;
+  woreda_name: string;
+  mapped_old_woreda_id?: number | null;
+  old_woreda_id?: number | null;
 }
 
 interface InvitationSummary {
@@ -54,17 +81,24 @@ interface RoleRow {
   permission_count: number;
 }
 
-type ScopeLevel = 'NATIONAL' | 'REGION' | 'ZONE' | 'WOREDA' | 'SETTLEMENT';
+type ScopeLevel = 'NATIONAL' | 'REGION' | 'ZONE' | 'ADMINISTRATION' | 'WOREDA';
 
-export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: WoredaItem[] }) {
+function norm(v: string | null | undefined): string {
+  return String(v || '').trim().toLowerCase();
+}
+
+export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneItem[]; woredas: WoredaItem[] }) {
   const { user: currentUser, hasPermission } = useAuth();
   const [users, setUsers] = useState<UserRow[]>([]);
   const [roles, setRoles] = useState<RoleRow[]>([]);
-  const [settlementsByWoreda, setSettlementsByWoreda] = useState<Record<number, SettlementItem[]>>({});
+  const [units, setUnits] = useState<NewOromiaUnit[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [resetTokenBanner, setResetTokenBanner] = useState<{ username: string; token: string } | null>(null);
+
+  // User Directory Search
+  const [directorySearch, setDirectorySearch] = useState('');
 
   // Create User Invitation Modal State
   const [showCreate, setShowCreate] = useState(false);
@@ -75,10 +109,12 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
   const [expirationHours, setExpirationHours] = useState<number>(72);
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [roleCode, setRoleCode] = useState('DATA_ENTRY_OFFICER');
+  const [roleSearch, setRoleSearch] = useState('');
   const [scopeLevel, setScopeLevel] = useState<ScopeLevel>('WOREDA');
-  const [zoneId, setZoneId] = useState<number>(zones[0]?.id ?? 0);
-  const [woredaId, setWoredaId] = useState<number>(woredas[0]?.id ?? 0);
-  const [settlementId, setSettlementId] = useState<number>(0);
+  const [geoSearch, setGeoSearch] = useState('');
+  const [selectedZone, setSelectedZone] = useState('');
+  const [selectedAdmin, setSelectedAdmin] = useState('');
+  const [selectedUnitId, setSelectedUnitId] = useState<number>(0);
 
   // Invitation History Detail Modal State
   const [inspectingInviteUser, setInspectingInviteUser] = useState<{
@@ -99,22 +135,32 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
   // Change Role & Geographical Assignment Modal State
   const [editingUser, setEditingUser] = useState<UserRow | null>(null);
   const [editRoleCode, setEditRoleCode] = useState<string>('');
+  const [editRoleSearch, setEditRoleSearch] = useState('');
   const [editScopeLevel, setEditScopeLevel] = useState<ScopeLevel>('WOREDA');
-  const [editZoneId, setEditZoneId] = useState<number>(0);
-  const [editWoredaId, setEditWoredaId] = useState<number>(0);
-  const [editSettlementId, setEditSettlementId] = useState<number>(0);
+  const [editGeoSearch, setEditGeoSearch] = useState('');
+  const [editZone, setEditZone] = useState('');
+  const [editAdmin, setEditAdmin] = useState('');
+  const [editUnitId, setEditUnitId] = useState<number>(0);
   const [savingEdit, setSavingEdit] = useState(false);
 
-  const loadUsers = useCallback(async () => {
+  // Permanent Delete User Modal State
+  const [deletingUser, setDeletingUser] = useState<UserRow | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteConfirmUsername, setDeleteConfirmUsername] = useState('');
+  const [deletingBusy, setDeletingBusy] = useState(false);
+
+  const loadUsersAndGeo = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [uRes, rRes] = await Promise.all([
+      const [uRes, rRes, gRes] = await Promise.all([
         apiRequest<{ users: UserRow[] }>('/users'),
         apiRequest<{ roles: RoleRow[] }>('/users/roles'),
+        apiRequest<{ units: NewOromiaUnit[] }>('/geography/hierarchy'),
       ]);
-      setUsers(uRes.users);
-      setRoles(rRes.roles);
+      setUsers(uRes.users || []);
+      setRoles(rRes.roles || []);
+      setUnits(gRes.units || []);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to load user directory.');
     } finally {
@@ -123,37 +169,74 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
   }, []);
 
   useEffect(() => {
-    loadUsers();
-  }, [loadUsers]);
+    loadUsersAndGeo();
+  }, [loadUsersAndGeo]);
 
-  const loadSettlementsForWoreda = useCallback(
-    async (wid: number): Promise<SettlementItem[]> => {
-      if (!wid) return [];
-      if (settlementsByWoreda[wid]) return settlementsByWoreda[wid];
-      try {
-        const res = await apiRequest<{ settlements: SettlementItem[] }>(`/geography/settlements?woredaId=${wid}`);
-        setSettlementsByWoreda((prev) => ({ ...prev, [wid]: res.settlements }));
-        return res.settlements;
-      } catch {
-        return [];
+  // Helper: dependent NEW_OROMIA options filtered by optional partial search
+  const computeGeoOptions = useCallback(
+    (zoneVal: string, adminVal: string, q: string) => {
+      const nq = norm(q);
+      const matchingUnits = nq
+        ? units.filter((u) =>
+            norm(`${u.zone_town_city} ${u.administration} ${u.administration_full_name} ${u.woreda_name}`).includes(nq)
+          )
+        : units;
+
+      const zonesList = Array.from(new Set(matchingUnits.map((u) => u.zone_town_city))).sort((a, b) => a.localeCompare(b));
+      const inZone = zoneVal ? matchingUnits.filter((u) => u.zone_town_city === zoneVal) : matchingUnits;
+      const adminsMap = new Map<string, string>();
+      for (const u of inZone) {
+        if (!adminsMap.has(u.administration)) {
+          adminsMap.set(u.administration, u.administration_full_name || u.administration);
+        }
       }
+      const adminsList = Array.from(adminsMap.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+      const inAdmin = adminVal ? inZone.filter((u) => u.administration === adminVal) : inZone;
+
+      return { zonesList, adminsList, woredasList: inAdmin };
     },
-    [settlementsByWoreda]
+    [units]
+  );
+
+  const createGeo = useMemo(
+    () => computeGeoOptions(selectedZone, selectedAdmin, geoSearch),
+    [computeGeoOptions, selectedZone, selectedAdmin, geoSearch]
+  );
+
+  const editGeo = useMemo(
+    () => computeGeoOptions(editZone, editAdmin, editGeoSearch),
+    [computeGeoOptions, editZone, editAdmin, editGeoSearch]
   );
 
   // Filter roles actor is authorized to assign
-  const assignableRoles = roles.filter((r) => {
-    if (currentUser?.roleCode === 'SUPER_ADMIN') return true;
-    if (r.code === 'SUPER_ADMIN') return false;
-    if (currentUser?.roleCode === 'REGIONAL_COORDINATOR' && r.code === 'REGIONAL_ADMIN') return false;
-    if (
-      currentUser?.roleCode === 'WOREDA_ADMIN' &&
-      ['REGIONAL_ADMIN', 'REGIONAL_COORDINATOR', 'ZONE_COORDINATOR'].includes(r.code)
-    ) {
-      return false;
-    }
-    return true;
-  });
+  const assignableRoles = useMemo(
+    () =>
+      roles.filter((r) => {
+        if (currentUser?.roleCode === 'SUPER_ADMIN') return true;
+        if (r.code === 'SUPER_ADMIN') return false;
+        if (currentUser?.roleCode === 'REGIONAL_COORDINATOR' && r.code === 'REGIONAL_ADMIN') return false;
+        if (
+          currentUser?.roleCode === 'WOREDA_ADMIN' &&
+          ['REGIONAL_ADMIN', 'REGIONAL_COORDINATOR', 'ZONE_COORDINATOR'].includes(r.code)
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [roles, currentUser?.roleCode]
+  );
+
+  const filteredCreateRoles = useMemo(() => {
+    const q = norm(roleSearch);
+    if (!q) return assignableRoles;
+    return assignableRoles.filter((r) => norm(`${r.name} ${r.code} ${r.description}`).includes(q));
+  }, [assignableRoles, roleSearch]);
+
+  const filteredEditRoles = useMemo(() => {
+    const q = norm(editRoleSearch);
+    if (!q) return assignableRoles;
+    return assignableRoles.filter((r) => norm(`${r.name} ${r.code} ${r.description}`).includes(q));
+  }, [assignableRoles, editRoleSearch]);
 
   const canAssignNational =
     currentUser?.roleCode === 'SUPER_ADMIN' ||
@@ -167,28 +250,59 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
     return true;
   }
 
+  function formatAssignmentText(a: GeoAssignmentRow): string {
+    if (a.scope_level === 'NATIONAL') return 'NATIONAL: All Oromia';
+    if (a.scope_level === 'REGION') return `REGION: ${a.region_name || 'Oromia'}`;
+    if (a.scope_level === 'ZONE') return `ZONE: ${a.zone_town_city || a.zone_name || 'Assigned Zone'}`;
+    if (a.scope_level === 'ADMINISTRATION') {
+      const z = a.zone_town_city || '';
+      const adm = a.administration_full_name || a.administration || '';
+      return `ADMINISTRATION: ${adm}${z ? ` (${z})` : ''}`;
+    }
+    const parts = [a.woreda_name, a.administration_full_name || a.administration, a.zone_town_city || a.zone_name].filter(Boolean);
+    return `${a.scope_level}: ${parts.join(' / ') || 'Assigned Unit'}`;
+  }
+
+  const filteredUsers = useMemo(() => {
+    const q = norm(directorySearch);
+    if (!q) return users;
+    return users.filter((u) => {
+      const assignText = u.assignments.map(formatAssignmentText).join(' ');
+      const haystack = norm(
+        `${u.full_name} ${u.username} ${u.email} ${u.phone_number || ''} ${u.role_name} ${u.role_code} ${assignText}`
+      );
+      return haystack.includes(q);
+    });
+  }, [users, directorySearch]);
+
   function buildAssignmentPayload(
     lvl: ScopeLevel,
-    zId: number,
-    wId: number,
-    sId: number
+    zoneVal: string,
+    adminVal: string,
+    unitIdVal: number
   ) {
-    const regionId = zones.find((z) => z.id === zId)?.region_id ?? zones[0]?.region_id ?? 1;
     if (lvl === 'NATIONAL') return [{ scopeLevel: 'NATIONAL' }];
-    if (lvl === 'REGION') return [{ scopeLevel: 'REGION', regionId }];
-    if (lvl === 'ZONE') return [{ scopeLevel: 'ZONE', regionId, zoneId: zId || zones[0]?.id }];
-    if (lvl === 'WOREDA') {
-      const w = woredas.find((item) => item.id === wId) || woredas[0];
-      return [{ scopeLevel: 'WOREDA', regionId: w?.region_id ?? regionId, zoneId: w?.zone_id ?? zId, woredaId: w?.id }];
+    if (lvl === 'REGION') return [{ scopeLevel: 'REGION', regionId: 1 }];
+    if (lvl === 'ZONE') {
+      return [{ scopeLevel: 'ZONE', zoneTownCity: zoneVal }];
     }
-    const w = woredas.find((item) => item.id === wId) || woredas[0];
+    if (lvl === 'ADMINISTRATION') {
+      const match = units.find((u) => u.administration === adminVal && (!zoneVal || u.zone_town_city === zoneVal));
+      return [
+        {
+          scopeLevel: 'ADMINISTRATION',
+          zoneTownCity: match?.zone_town_city || zoneVal,
+          administration: match?.administration || adminVal,
+        },
+      ];
+    }
+    const unit = units.find((u) => u.id === unitIdVal);
     return [
       {
-        scopeLevel: 'SETTLEMENT',
-        regionId: w?.region_id ?? regionId,
-        zoneId: w?.zone_id ?? zId,
-        woredaId: w?.id,
-        settlementId: sId,
+        scopeLevel: 'WOREDA',
+        administrativeUnitId: unit?.id ?? unitIdVal,
+        zoneTownCity: unit?.zone_town_city || zoneVal,
+        administration: unit?.administration || adminVal,
       },
     ];
   }
@@ -198,7 +312,7 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
     setError(null);
     setMessage(null);
     setCreatingInvite(true);
-    const assignments = buildAssignmentPayload(scopeLevel, zoneId, woredaId, settlementId);
+    const assignments = buildAssignmentPayload(scopeLevel, selectedZone, selectedAdmin, selectedUnitId);
 
     try {
       const res = await apiRequest<{
@@ -226,16 +340,18 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
       setEmail('');
       setFullName('');
       setPhone('');
+      setRoleSearch('');
+      setGeoSearch('');
       if (res.emailSent) {
         setMessage(
-          `Invitation created and sent to ${createdEmail} for "${createdName}". Account stays inactive until they set a password via the activation link (expires ${new Date(res.expiresAt).toLocaleString()}).`
+          `Invitation created and sent to ${createdEmail} for "${createdName}". Account stays inactive until they activate via link (expires ${new Date(res.expiresAt).toLocaleString()}).`
         );
       } else {
         setError(
-          `User "${createdName}" was created in Pending state, but the invitation email could not be sent (${res.emailError || 'SMTP delivery failed'}). Verify SMTP settings and click "Resend Invite".`
+          `User "${createdName}" created in Pending state, but the email could not be sent (${res.emailError || 'SMTP delivery failed'}). Verify SMTP settings and click "Resend Invite".`
         );
       }
-      await loadUsers();
+      await loadUsersAndGeo();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to create user invitation.');
     } finally {
@@ -247,25 +363,18 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
     setError(null);
     setMessage(null);
     try {
-      const res = await apiRequest<{
-        ok: boolean;
-        emailSent: boolean;
-        emailError?: string;
-        expiresAt: string;
-      }>(`/users/${u.id}/resend-invitation`, {
-        method: 'POST',
-        body: JSON.stringify({ expirationHours: 72 }),
-      });
+      const res = await apiRequest<{ emailSent: boolean; emailError?: string; expiresAt: string }>(
+        `/users/${u.id}/resend-invitation`,
+        { method: 'POST', body: JSON.stringify({ expirationHours: 72 }) }
+      );
       if (res.emailSent) {
         setMessage(
-          `New invitation email sent to ${u.email} (${u.username}). Previous unused tokens were invalidated. Expires ${new Date(res.expiresAt).toLocaleString()}.`
+          `New invitation sent to ${u.email} (${u.username}). Expires ${new Date(res.expiresAt).toLocaleString()}.`
         );
       } else {
-        setError(
-          `Failed to deliver invitation email to ${u.email}: ${res.emailError || 'Check SMTP configuration.'}`
-        );
+        setError(`Failed to deliver invitation to ${u.email}: ${res.emailError || 'Check SMTP configuration.'}`);
       }
-      await loadUsers();
+      await loadUsersAndGeo();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to resend invitation.');
     }
@@ -275,12 +384,9 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
     setError(null);
     setMessage(null);
     try {
-      await apiRequest(`/users/${u.id}/revoke-invitation`, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
+      await apiRequest(`/users/${u.id}/revoke-invitation`, { method: 'POST', body: JSON.stringify({}) });
       setMessage(`Pending invitation revoked for ${u.username} (${u.email}).`);
-      await loadUsers();
+      await loadUsersAndGeo();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to revoke invitation.');
     }
@@ -309,30 +415,37 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
     }
   }
 
-  async function openEditModal(u: UserRow) {
+  function openEditModal(u: UserRow) {
     setError(null);
     setMessage(null);
+    setEditRoleSearch('');
+    setEditGeoSearch('');
     const first = u.assignments[0];
-    const initScope = (first?.scope_level as ScopeLevel) || 'WOREDA';
-    const initZone = first?.zone_id || zones[0]?.id || 0;
-    const initWoreda =
-      first?.woreda_id ||
-      woredas.find((w) => !initZone || w.zone_id === initZone)?.id ||
-      woredas[0]?.id ||
+    const rawLevel = String(first?.scope_level || 'WOREDA');
+    const initScope: ScopeLevel = (
+      ['NATIONAL', 'REGION', 'ZONE', 'ADMINISTRATION', 'WOREDA'].includes(rawLevel) ? rawLevel : 'WOREDA'
+    ) as ScopeLevel;
+
+    const unitMatch =
+      (first?.administrative_unit_id ? units.find((item) => item.id === Number(first.administrative_unit_id)) : undefined) ||
+      units[0];
+
+    const initZone = first?.zone_town_city || unitMatch?.zone_town_city || '';
+    const initAdmin =
+      first?.administration ||
+      units.find((item) => !initZone || item.zone_town_city === initZone)?.administration ||
+      '';
+    const initUnitId =
+      (first?.administrative_unit_id ? Number(first.administrative_unit_id) : 0) ||
+      units.find((item) => (!initZone || item.zone_town_city === initZone) && (!initAdmin || item.administration === initAdmin))?.id ||
       0;
-    const initSettlement = first?.settlement_id || 0;
 
     setEditingUser(u);
     setEditRoleCode(u.role_code);
     setEditScopeLevel(initScope);
-    setEditZoneId(initZone);
-    setEditWoredaId(initWoreda);
-    setEditSettlementId(initSettlement);
-
-    if (initWoreda && initScope === 'SETTLEMENT') {
-      const list = await loadSettlementsForWoreda(initWoreda);
-      if (!initSettlement && list[0]) setEditSettlementId(list[0].id);
-    }
+    setEditZone(initZone);
+    setEditAdmin(initAdmin);
+    setEditUnitId(initUnitId);
   }
 
   async function handleSaveRoleAndGeo(e: React.FormEvent) {
@@ -342,17 +455,14 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
     setError(null);
     setMessage(null);
     try {
-      const assignments = buildAssignmentPayload(editScopeLevel, editZoneId, editWoredaId, editSettlementId);
+      const assignments = buildAssignmentPayload(editScopeLevel, editZone, editAdmin, editUnitId);
       await apiRequest(`/users/${editingUser.id}`, {
         method: 'PUT',
-        body: JSON.stringify({
-          roleCode: editRoleCode,
-          assignments,
-        }),
+        body: JSON.stringify({ roleCode: editRoleCode, assignments }),
       });
-      setMessage(`Updated role and geographical assignment for ${editingUser.full_name} (${editingUser.username}).`);
+      setMessage(`Updated role and New Oromia assignment for ${editingUser.full_name} (${editingUser.username}).`);
       setEditingUser(null);
-      await loadUsers();
+      await loadUsersAndGeo();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to update role & geographical assignment.');
     } finally {
@@ -369,9 +479,33 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
         body: JSON.stringify({ isActive: !u.is_active }),
       });
       setMessage(`${u.username} ${u.is_active ? 'deactivated' : 'activated'}.`);
-      await loadUsers();
+      await loadUsersAndGeo();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to change user status.');
+    }
+  }
+
+  async function handlePermanentDelete(e: React.FormEvent) {
+    e.preventDefault();
+    if (!deletingUser) return;
+    setDeletingBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      await apiRequest(`/users/${deletingUser.id}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ reason: deleteReason.trim() || 'Administrative permanent deletion' }),
+      });
+      const removedLabel = `${deletingUser.full_name} (${deletingUser.username})`;
+      setDeletingUser(null);
+      setDeleteReason('');
+      setDeleteConfirmUsername('');
+      setMessage(`Permanently deleted user account ${removedLabel}. Historical report attribution and audit logs were preserved.`);
+      await loadUsersAndGeo();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to permanently delete user.');
+    } finally {
+      setDeletingBusy(false);
     }
   }
 
@@ -399,37 +533,25 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
     }
   }
 
-  const filteredCreateWoredas = zoneId ? woredas.filter((w) => w.zone_id === zoneId) : woredas;
-  const createSettlements = settlementsByWoreda[woredaId] || [];
-
-  const filteredEditWoredas = editZoneId ? woredas.filter((w) => w.zone_id === editZoneId) : woredas;
-  const editSettlements = settlementsByWoreda[editWoredaId] || [];
-
-  function formatAssignmentText(a: GeoAssignmentRow): string {
-    if (a.scope_level === 'SETTLEMENT') {
-      return `SETTLEMENT: ${a.settlement_name || 'Kebele'} (${a.woreda_name || ''}, ${a.zone_name || ''})`;
-    }
-    return `${a.scope_level}: ${a.woreda_name || a.zone_name || a.region_name || 'Global'}`;
-  }
-
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-bold text-slate-900">User Management &amp; Geographical Access</h2>
           <p className="text-xs text-slate-600 mt-0.5">
-            12-role RBAC enforcement · Region → Zone → Woreda → Settlement scoping · Role &amp; assignment governance
+            12-role RBAC · New Oromia hierarchy: Region → Zone / Town / City → Administration → Woreda
           </p>
         </div>
         {hasPermission('user:manage') && (
           <button
             type="button"
             onClick={() => {
-              const firstZone = zones[0]?.id ?? 0;
-              const firstWoreda = woredas.find((w) => w.zone_id === firstZone)?.id ?? woredas[0]?.id ?? 0;
-              setZoneId(firstZone);
-              setWoredaId(firstWoreda);
-              setSettlementId(0);
+              const firstUnit = units[0];
+              setSelectedZone(firstUnit?.zone_town_city || '');
+              setSelectedAdmin(firstUnit?.administration || '');
+              setSelectedUnitId(firstUnit?.id || 0);
+              setRoleSearch('');
+              setGeoSearch('');
               if (assignableRoles.length > 0 && !assignableRoles.some((r) => r.code === roleCode)) {
                 setRoleCode(assignableRoles[0].code);
               }
@@ -449,12 +571,40 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
       {resetTokenBanner && (
         <div className="p-3.5 bg-[#D29441]/10 border border-[#D29441] rounded text-xs text-slate-900 flex items-center justify-between gap-4">
           <div>
-            One-time password reset token for <span className="font-bold">{resetTokenBanner.username}</span> (share securely, expires in 24h):{' '}
+            One-time password reset token for <span className="font-bold">{resetTokenBanner.username}</span> (expires in 24h):{' '}
             <code className="font-mono bg-white px-2 py-0.5 border border-[#D29441] rounded select-all">{resetTokenBanner.token}</code>
           </div>
           <button type="button" onClick={() => setResetTokenBanner(null)} className="text-[#485EA9] font-bold underline">Dismiss</button>
         </div>
       )}
+
+      {/* Search Users & Assignments */}
+      <div className="bg-white border border-slate-200 rounded-lg p-3 flex flex-wrap items-center gap-3 text-xs">
+        <div className="relative flex-1 min-w-[240px]">
+          <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={directorySearch}
+            onChange={(e) => setDirectorySearch(e.target.value)}
+            placeholder="Search users by name, username, email, role, zone, administration, or woreda..."
+            aria-label="Search users and assignments"
+            className="w-full pl-9 pr-8 py-2 border border-slate-300 rounded bg-white focus:outline-none focus:ring-2 focus:ring-[#3A99CF]/40 focus:border-[#3A99CF]"
+          />
+          {directorySearch && (
+            <button
+              type="button"
+              onClick={() => setDirectorySearch('')}
+              aria-label="Clear user search"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+        <span className="text-slate-500 tabular-nums">
+          Showing <strong>{filteredUsers.length}</strong> of {users.length} user(s)
+        </span>
+      </div>
 
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         {loading ? (
@@ -466,137 +616,157 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
                 <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
                   <th className="py-2.5 px-3">User</th>
                   <th className="py-2.5 px-3">Role</th>
-                  <th className="py-2.5 px-3">Geographical Assignment</th>
+                  <th className="py-2.5 px-3">Geographical Assignment (New Oromia)</th>
                   <th className="py-2.5 px-3">Status</th>
                   <th className="py-2.5 px-3">Last Login</th>
                   <th className="py-2.5 px-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {users.map((u) => {
-                  const isProtectedSuperAdmin = u.role_code === 'SUPER_ADMIN' && currentUser?.roleCode !== 'SUPER_ADMIN';
-                  const manageable = canActorManageUser(u);
+                {filteredUsers.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-6 px-3 text-center text-slate-500">
+                      No users match "{directorySearch}".
+                    </td>
+                  </tr>
+                ) : (
+                  filteredUsers.map((u) => {
+                    const isProtectedSuperAdmin = u.role_code === 'SUPER_ADMIN' && currentUser?.roleCode !== 'SUPER_ADMIN';
+                    const manageable = canActorManageUser(u);
+                    const invStatus = u.invitation_status || (u.is_active ? 'ACTIVATED' : 'PENDING');
+                    const isActivated = invStatus === 'ACTIVATED';
+                    const badgeStyle =
+                      invStatus === 'ACTIVATED'
+                        ? 'bg-[#3A99CF]/15 text-[#485EA9]'
+                        : invStatus === 'SENT' || invStatus === 'PENDING'
+                        ? 'bg-[#3A99CF]/10 text-[#3A99CF]'
+                        : 'bg-[#D29441]/15 text-[#D29441]';
 
-                  const invStatus = u.invitation_status || (u.is_active ? 'ACTIVATED' : 'PENDING');
-                  const isActivated = invStatus === 'ACTIVATED';
-                  const badgeStyle =
-                    invStatus === 'ACTIVATED'
-                      ? 'bg-[#3A99CF]/15 text-[#485EA9]'
-                      : invStatus === 'SENT' || invStatus === 'PENDING'
-                      ? 'bg-[#3A99CF]/10 text-[#3A99CF]'
-                      : 'bg-[#D29441]/15 text-[#D29441]';
-
-                  return (
-                    <tr key={u.id} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-3">
-                        <div className="font-medium text-slate-900">{u.full_name}</div>
-                        <div className="text-slate-500 font-mono">{u.username} · {u.email}</div>
-                      </td>
-                      <td className="py-2.5 px-3 font-medium text-slate-800">{u.role_name}</td>
-                      <td className="py-2.5 px-3 text-slate-600">
-                        {u.assignments.length === 0
-                          ? 'Unassigned'
-                          : u.assignments.map(formatAssignmentText).join(', ')}
-                      </td>
-                      <td className="py-2.5 px-3 space-y-0.5">
-                        <div className={u.is_active ? 'text-[#3A99CF] font-bold' : 'text-[#D29441] font-bold'}>
-                          {u.is_active ? 'Active' : isActivated ? 'Deactivated' : 'Inactive (Pending)'}
-                        </div>
-                        <div className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${badgeStyle}`}>
-                          {invStatus === 'ACTIVATED'
-                            ? 'Activated'
-                            : invStatus === 'SENT'
-                            ? 'Invitation Sent'
-                            : invStatus === 'FAILED'
-                            ? 'Email Failed'
-                            : invStatus === 'EXPIRED'
-                            ? 'Invite Expired'
-                            : invStatus === 'REVOKED'
-                            ? 'Invite Revoked'
-                            : 'Pending Invite'}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3 font-mono text-slate-500">{u.last_login_at ? u.last_login_at.slice(0, 19) : 'Never'}</td>
-                      <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
-                        {isProtectedSuperAdmin ? (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
-                            <Lock className="h-3 w-3" />
-                            <span>Protected System Account</span>
-                          </span>
-                        ) : (
-                          manageable && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => openEditModal(u)}
-                                className="inline-flex items-center gap-1 px-2 py-1 border border-[#3A99CF] text-[#485EA9] rounded hover:bg-[#3A99CF]/10 font-bold"
-                              >
-                                <UserCog className="h-3 w-3" />
-                                <span>Change Role &amp; Geo</span>
-                              </button>
-                              {!isActivated ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleResendInvitation(u)}
-                                    className="inline-flex items-center gap-1 px-2 py-1 border border-[#485EA9] bg-[#485EA9] text-white rounded hover:bg-[#3A99CF] font-bold"
-                                  >
-                                    <Send className="h-3 w-3" />
-                                    <span>Resend Invite</span>
-                                  </button>
-                                  {invStatus !== 'REVOKED' && (
+                    return (
+                      <tr key={u.id} className="hover:bg-slate-50">
+                        <td className="py-2.5 px-3">
+                          <div className="font-medium text-slate-900">{u.full_name}</div>
+                          <div className="text-slate-500 font-mono">{u.username} · {u.email}</div>
+                        </td>
+                        <td className="py-2.5 px-3 font-medium text-slate-800">{u.role_name}</td>
+                        <td className="py-2.5 px-3 text-slate-600">
+                          {u.assignments.length === 0
+                            ? 'Unassigned'
+                            : u.assignments.map(formatAssignmentText).join(', ')}
+                        </td>
+                        <td className="py-2.5 px-3 space-y-0.5">
+                          <div className={u.is_active ? 'text-[#3A99CF] font-bold' : 'text-[#D29441] font-bold'}>
+                            {u.is_active ? 'Active' : isActivated ? 'Deactivated' : 'Inactive (Pending)'}
+                          </div>
+                          <div className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${badgeStyle}`}>
+                            {invStatus === 'ACTIVATED'
+                              ? 'Activated'
+                              : invStatus === 'SENT'
+                              ? 'Invitation Sent'
+                              : invStatus === 'FAILED'
+                              ? 'Email Failed'
+                              : invStatus === 'EXPIRED'
+                              ? 'Invite Expired'
+                              : invStatus === 'REVOKED'
+                              ? 'Invite Revoked'
+                              : 'Pending Invite'}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-slate-500">{u.last_login_at ? u.last_login_at.slice(0, 19) : 'Never'}</td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1">
+                          {isProtectedSuperAdmin ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                              <Lock className="h-3 w-3" />
+                              <span>Protected</span>
+                            </span>
+                          ) : (
+                            manageable && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(u)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 border border-[#3A99CF] text-[#485EA9] rounded hover:bg-[#3A99CF]/10 font-bold"
+                                >
+                                  <UserCog className="h-3 w-3" />
+                                  <span>Role &amp; Geo</span>
+                                </button>
+                                {!isActivated ? (
+                                  <>
                                     <button
                                       type="button"
-                                      onClick={() => handleRevokeInvitation(u)}
+                                      onClick={() => handleResendInvitation(u)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 border border-[#485EA9] bg-[#485EA9] text-white rounded hover:bg-[#3A99CF] font-bold"
+                                    >
+                                      <Send className="h-3 w-3" />
+                                      <span>Resend</span>
+                                    </button>
+                                    {invStatus !== 'REVOKED' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRevokeInvitation(u)}
+                                        className="inline-flex items-center gap-1 px-2 py-1 border border-[#D29441] text-[#D29441] rounded hover:bg-[#D29441]/10"
+                                      >
+                                        <Ban className="h-3 w-3" />
+                                        <span>Revoke</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => handleInspectInvitation(u)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
+                                    >
+                                      <Info className="h-3 w-3" />
+                                      <span>Info</span>
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleStatus(u)}
+                                      className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
+                                    >
+                                      {u.is_active ? 'Deactivate' : 'Activate'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => issueResetToken(u)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
+                                    >
+                                      <KeyRound className="h-3 w-3" />
+                                      <span>Reset</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => revokeAllSessions(u)}
                                       className="inline-flex items-center gap-1 px-2 py-1 border border-[#D29441] text-[#D29441] rounded hover:bg-[#D29441]/10"
                                     >
-                                      <Ban className="h-3 w-3" />
+                                      <ShieldOff className="h-3 w-3" />
                                       <span>Revoke</span>
                                     </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => handleInspectInvitation(u)}
-                                    className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
-                                  >
-                                    <Info className="h-3 w-3" />
-                                    <span>Invite Info</span>
-                                  </button>
-                                </>
-                              ) : (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => toggleStatus(u)}
-                                    className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
-                                  >
-                                    {u.is_active ? 'Deactivate' : 'Activate'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => issueResetToken(u)}
-                                    className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-100"
-                                  >
-                                    <KeyRound className="h-3 w-3" />
-                                    <span>Reset Token</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => revokeAllSessions(u)}
-                                    className="inline-flex items-center gap-1 px-2 py-1 border border-[#D29441] text-[#D29441] rounded hover:bg-[#D29441]/10"
-                                  >
-                                    <ShieldOff className="h-3 w-3" />
-                                    <span>Revoke Sessions</span>
-                                  </button>
-                                </>
-                              )}
-                            </>
-                          )
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDeletingUser(u);
+                                    setDeleteReason('');
+                                    setDeleteConfirmUsername('');
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 border border-[#D29441] text-[#D29441] rounded hover:bg-[#D29441] hover:text-white font-bold transition-colors"
+                                  title="Permanently delete user account"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  <span>Delete</span>
+                                </button>
+                              </>
+                            )
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
               </tbody>
             </table>
           </div>
@@ -620,14 +790,14 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
         </div>
       </div>
 
-      {/* Invite User Modal (Automated Account Activation) */}
+      {/* Invite User Modal */}
       {showCreate && (
         <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center p-4 z-50">
-          <form onSubmit={handleCreateUser} className="bg-white border border-slate-200 rounded-lg max-w-lg w-full p-5 space-y-3.5">
+          <form onSubmit={handleCreateUser} className="bg-white border border-slate-200 rounded-lg max-w-xl w-full p-5 space-y-3.5 max-h-[90vh] overflow-y-auto">
             <div>
-              <h3 className="text-sm font-bold text-slate-900">Invite Campaign User &amp; Assign Geography</h3>
+              <h3 className="text-sm font-bold text-slate-900">Invite Campaign User &amp; Assign New Oromia Geography</h3>
               <p className="text-[11px] text-slate-600 mt-0.5">
-                No manual password is created by the administrator. An official invitation email with a single-use activation link is dispatched so the user sets their own password.
+                An official activation link is emailed so the user sets their own password. Assignments follow Region → Zone / Town / City → Administration → Woreda.
               </p>
             </div>
             <div className="grid grid-cols-2 gap-3">
@@ -651,10 +821,17 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
               </div>
             </div>
             <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Role</label>
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700">Role</label>
+                <input
+                  type="text"
+                  value={roleSearch}
+                  onChange={(e) => setRoleSearch(e.target.value)}
+                  placeholder="Filter roles..."
+                  className="w-full px-2 py-1 text-[11px] border border-slate-200 rounded bg-slate-50"
+                />
                 <select value={roleCode} onChange={(e) => setRoleCode(e.target.value)} className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white">
-                  {assignableRoles.map((r) => (
+                  {filteredCreateRoles.map((r) => (
                     <option key={r.code} value={r.code}>{r.name}</option>
                   ))}
                 </select>
@@ -672,103 +849,109 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
                 />
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Scope Level</label>
-                <select
-                  value={scopeLevel}
-                  onChange={async (e) => {
-                    const nextScope = e.target.value as ScopeLevel;
-                    setScopeLevel(nextScope);
-                    if (nextScope === 'SETTLEMENT' && woredaId) {
-                      const list = await loadSettlementsForWoreda(woredaId);
-                      if (list[0]) setSettlementId(list[0].id);
-                    }
-                  }}
-                  className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
-                >
-                  {canAssignNational && <option value="NATIONAL">National / Global</option>}
-                  <option value="REGION">Region (Oromia)</option>
-                  <option value="ZONE">Zone</option>
-                  <option value="WOREDA">Woreda</option>
-                  <option value="SETTLEMENT">Settlement / Kebele</option>
-                </select>
-              </div>
-              {scopeLevel === 'ZONE' && (
+
+            <div className="border-t border-slate-200 pt-3 space-y-2.5 text-xs">
+              <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Assigned Zone</label>
-                  <select value={zoneId} onChange={(e) => setZoneId(Number(e.target.value))} className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white">
-                    {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                  <label className="block font-medium text-slate-700 mb-1">Scope Level</label>
+                  <select
+                    value={scopeLevel}
+                    onChange={(e) => setScopeLevel(e.target.value as ScopeLevel)}
+                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                  >
+                    {canAssignNational && <option value="NATIONAL">National / Global</option>}
+                    <option value="REGION">Region (Oromia)</option>
+                    <option value="ZONE">Zone / Town / City</option>
+                    <option value="ADMINISTRATION">Administration</option>
+                    <option value="WOREDA">Woreda</option>
                   </select>
                 </div>
+                {(scopeLevel === 'ZONE' || scopeLevel === 'ADMINISTRATION' || scopeLevel === 'WOREDA') && (
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Search Places</label>
+                    <input
+                      type="text"
+                      value={geoSearch}
+                      onChange={(e) => setGeoSearch(e.target.value)}
+                      placeholder="Type zone, admin, or woreda..."
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {(scopeLevel === 'ZONE' || scopeLevel === 'ADMINISTRATION' || scopeLevel === 'WOREDA') && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Zone / Town / City</label>
+                    <select
+                      required
+                      value={selectedZone}
+                      onChange={(e) => {
+                        const nz = e.target.value;
+                        setSelectedZone(nz);
+                        const nextOpts = computeGeoOptions(nz, '', geoSearch);
+                        const firstAdm = nextOpts.adminsList[0]?.[0] || '';
+                        setSelectedAdmin(firstAdm);
+                        const firstW = units.find((u) => u.zone_town_city === nz && (!firstAdm || u.administration === firstAdm));
+                        setSelectedUnitId(firstW?.id || 0);
+                      }}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                    >
+                      <option value="">Select Zone / Town / City...</option>
+                      {createGeo.zonesList.map((z) => (
+                        <option key={z} value={z}>{z}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {(scopeLevel === 'ADMINISTRATION' || scopeLevel === 'WOREDA') && (
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Administration</label>
+                      <select
+                        required
+                        value={selectedAdmin}
+                        onChange={(e) => {
+                          const na = e.target.value;
+                          setSelectedAdmin(na);
+                          const firstW = units.find(
+                            (u) => (!selectedZone || u.zone_town_city === selectedZone) && u.administration === na
+                          );
+                          setSelectedUnitId(firstW?.id || 0);
+                        }}
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                      >
+                        <option value="">Select Administration...</option>
+                        {createGeo.adminsList.map(([code, full]) => (
+                          <option key={code} value={code}>{full}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
               )}
-              {(scopeLevel === 'WOREDA' || scopeLevel === 'SETTLEMENT') && (
+
+              {scopeLevel === 'WOREDA' && (
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Zone Filter</label>
+                  <label className="block font-medium text-slate-700 mb-1">
+                    Woreda ({createGeo.woredasList.length} matching selected parent)
+                  </label>
                   <select
-                    value={zoneId}
-                    onChange={async (e) => {
-                      const nz = Number(e.target.value);
-                      setZoneId(nz);
-                      const firstW = woredas.find((w) => w.zone_id === nz);
-                      if (firstW) {
-                        setWoredaId(firstW.id);
-                        if (scopeLevel === 'SETTLEMENT') {
-                          const list = await loadSettlementsForWoreda(firstW.id);
-                          setSettlementId(list[0]?.id || 0);
-                        }
-                      }
-                    }}
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
+                    required
+                    value={selectedUnitId}
+                    onChange={(e) => setSelectedUnitId(Number(e.target.value))}
+                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
                   >
-                    {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                    <option value={0}>Select Woreda...</option>
+                    {createGeo.woredasList.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.woreda_name} ({u.administration_full_name})
+                      </option>
+                    ))}
                   </select>
                 </div>
               )}
             </div>
-
-            {(scopeLevel === 'WOREDA' || scopeLevel === 'SETTLEMENT') && (
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Assigned Woreda</label>
-                  <select
-                    value={woredaId}
-                    onChange={async (e) => {
-                      const nw = Number(e.target.value);
-                      setWoredaId(nw);
-                      if (scopeLevel === 'SETTLEMENT') {
-                        const list = await loadSettlementsForWoreda(nw);
-                        setSettlementId(list[0]?.id || 0);
-                      }
-                    }}
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
-                  >
-                    {filteredCreateWoredas.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
-                  </select>
-                </div>
-                {scopeLevel === 'SETTLEMENT' && (
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Assigned Settlement / Kebele</label>
-                    <select
-                      required
-                      value={settlementId}
-                      onChange={(e) => setSettlementId(Number(e.target.value))}
-                      className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
-                    >
-                      {createSettlements.length === 0 ? (
-                        <option value={0}>No settlements in selected woreda</option>
-                      ) : (
-                        createSettlements.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.name} {s.kebele_name ? `(${s.kebele_name})` : ''}
-                          </option>
-                        ))
-                      )}
-                    </select>
-                  </div>
-                )}
-              </div>
-            )}
 
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowCreate(false)} className="px-3 py-1.5 text-xs border border-slate-300 rounded">Cancel</button>
@@ -788,9 +971,9 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
       {/* Change Role & Geographical Assignment Modal */}
       {editingUser && (
         <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center p-4 z-50">
-          <form onSubmit={handleSaveRoleAndGeo} className="bg-white border border-slate-200 rounded-lg max-w-lg w-full p-5 space-y-4 text-xs">
+          <form onSubmit={handleSaveRoleAndGeo} className="bg-white border border-slate-200 rounded-lg max-w-xl w-full p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
             <div>
-              <h3 className="text-sm font-bold text-slate-900">Change Role &amp; Geographical Assignment</h3>
+              <h3 className="text-sm font-bold text-slate-900">Change Role &amp; New Oromia Assignment</h3>
               <p className="text-slate-600 mt-0.5">
                 Updating <strong className="text-slate-900">{editingUser.full_name}</strong> (<span className="font-mono">{editingUser.username}</span>)
               </p>
@@ -810,133 +993,182 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">New Role</label>
+              <div className="space-y-1">
+                <label className="block font-medium text-slate-700">New Role</label>
+                <input
+                  type="text"
+                  value={editRoleSearch}
+                  onChange={(e) => setEditRoleSearch(e.target.value)}
+                  placeholder="Filter roles..."
+                  className="w-full px-2 py-1 text-[11px] border border-slate-200 rounded bg-slate-50"
+                />
                 <select
                   value={editRoleCode}
                   onChange={(e) => setEditRoleCode(e.target.value)}
                   className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white font-medium"
                 >
-                  {assignableRoles.map((r) => (
+                  {filteredEditRoles.map((r) => (
                     <option key={r.code} value={r.code}>{r.name}</option>
                   ))}
                 </select>
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">New Geographical Level</label>
+                <label className="block font-medium text-slate-700 mb-1">New Scope Level</label>
                 <select
                   value={editScopeLevel}
-                  onChange={async (e) => {
-                    const nextScope = e.target.value as ScopeLevel;
-                    setEditScopeLevel(nextScope);
-                    if (nextScope === 'SETTLEMENT' && editWoredaId) {
-                      const list = await loadSettlementsForWoreda(editWoredaId);
-                      setEditSettlementId(list[0]?.id || 0);
-                    }
-                  }}
+                  onChange={(e) => setEditScopeLevel(e.target.value as ScopeLevel)}
                   className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
                 >
                   {canAssignNational && <option value="NATIONAL">National / Global</option>}
                   <option value="REGION">Region (Oromia)</option>
-                  <option value="ZONE">Zone</option>
+                  <option value="ZONE">Zone / Town / City</option>
+                  <option value="ADMINISTRATION">Administration</option>
                   <option value="WOREDA">Woreda</option>
-                  <option value="SETTLEMENT">Settlement / Kebele</option>
                 </select>
               </div>
             </div>
 
-            {editScopeLevel === 'ZONE' && (
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Assigned Zone</label>
-                <select
-                  value={editZoneId}
-                  onChange={(e) => setEditZoneId(Number(e.target.value))}
-                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                >
-                  {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
-                </select>
-              </div>
-            )}
-
-            {(editScopeLevel === 'WOREDA' || editScopeLevel === 'SETTLEMENT') && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {(editScopeLevel === 'ZONE' || editScopeLevel === 'ADMINISTRATION' || editScopeLevel === 'WOREDA') && (
+              <div className="space-y-2.5">
                 <div>
-                  <label className="block font-medium text-slate-700 mb-1">Zone</label>
-                  <select
-                    value={editZoneId}
-                    onChange={async (e) => {
-                      const nz = Number(e.target.value);
-                      setEditZoneId(nz);
-                      const firstW = woredas.find((w) => w.zone_id === nz);
-                      if (firstW) {
-                        setEditWoredaId(firstW.id);
-                        if (editScopeLevel === 'SETTLEMENT') {
-                          const list = await loadSettlementsForWoreda(firstW.id);
-                          setEditSettlementId(list[0]?.id || 0);
-                        }
-                      }
-                    }}
-                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                  >
-                    {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
-                  </select>
+                  <label className="block font-medium text-slate-700 mb-1">Search Places</label>
+                  <input
+                    type="text"
+                    value={editGeoSearch}
+                    onChange={(e) => setEditGeoSearch(e.target.value)}
+                    placeholder="Type partial zone, administration, or woreda name..."
+                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded"
+                  />
                 </div>
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Woreda</label>
-                  <select
-                    value={editWoredaId}
-                    onChange={async (e) => {
-                      const nw = Number(e.target.value);
-                      setEditWoredaId(nw);
-                      if (editScopeLevel === 'SETTLEMENT') {
-                        const list = await loadSettlementsForWoreda(nw);
-                        setEditSettlementId(list[0]?.id || 0);
-                      }
-                    }}
-                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                  >
-                    {filteredEditWoredas.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
-                  </select>
-                </div>
-              </div>
-            )}
-
-            {editScopeLevel === 'SETTLEMENT' && (
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Settlement / Kebele</label>
-                <select
-                  required
-                  value={editSettlementId}
-                  onChange={(e) => setEditSettlementId(Number(e.target.value))}
-                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                >
-                  {editSettlements.length === 0 ? (
-                    <option value={0}>No settlements found in selected woreda</option>
-                  ) : (
-                    editSettlements.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name} {s.kebele_name ? `(${s.kebele_name})` : ''}
-                      </option>
-                    ))
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Zone / Town / City</label>
+                    <select
+                      required
+                      value={editZone}
+                      onChange={(e) => {
+                        const nz = e.target.value;
+                        setEditZone(nz);
+                        const nextOpts = computeGeoOptions(nz, '', editGeoSearch);
+                        const firstAdm = nextOpts.adminsList[0]?.[0] || '';
+                        setEditAdmin(firstAdm);
+                        const firstW = units.find((u) => u.zone_town_city === nz && (!firstAdm || u.administration === firstAdm));
+                        setEditUnitId(firstW?.id || 0);
+                      }}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                    >
+                      <option value="">Select Zone / Town / City...</option>
+                      {editGeo.zonesList.map((z) => <option key={z} value={z}>{z}</option>)}
+                    </select>
+                  </div>
+                  {(editScopeLevel === 'ADMINISTRATION' || editScopeLevel === 'WOREDA') && (
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Administration</label>
+                      <select
+                        required
+                        value={editAdmin}
+                        onChange={(e) => {
+                          const na = e.target.value;
+                          setEditAdmin(na);
+                          const firstW = units.find((u) => (!editZone || u.zone_town_city === editZone) && u.administration === na);
+                          setEditUnitId(firstW?.id || 0);
+                        }}
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                      >
+                        <option value="">Select Administration...</option>
+                        {editGeo.adminsList.map(([code, full]) => <option key={code} value={code}>{full}</option>)}
+                      </select>
+                    </div>
                   )}
-                </select>
+                </div>
+                {editScopeLevel === 'WOREDA' && (
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Woreda ({editGeo.woredasList.length} matching selected parent)
+                    </label>
+                    <select
+                      required
+                      value={editUnitId}
+                      onChange={(e) => setEditUnitId(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                    >
+                      <option value={0}>Select Woreda...</option>
+                      {editGeo.woredasList.map((u) => (
+                        <option key={u.id} value={u.id}>{u.woreda_name} ({u.administration_full_name})</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
             )}
 
             <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditingUser(null)} className="px-3 py-1.5 border border-slate-300 rounded">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingEdit || (editScopeLevel === 'WOREDA' && !editUnitId)}
+                className="px-3.5 py-1.5 bg-[#485EA9] hover:bg-[#3A99CF] text-white rounded font-bold disabled:opacity-40 transition-colors"
+              >
+                {savingEdit ? 'Saving Changes...' : 'Save Role & Geographical Assignment'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Permanent Delete User Confirmation Modal */}
+      {deletingUser && (
+        <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center p-4 z-50">
+          <form onSubmit={handlePermanentDelete} className="bg-white border border-[#D29441] rounded-lg max-w-md w-full p-5 space-y-4 text-xs">
+            <div className="flex items-start gap-2.5">
+              <Trash2 className="h-5 w-5 text-[#D29441] shrink-0 mt-0.5" />
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Permanently Delete User Account</h3>
+                <p className="text-slate-600 mt-1">
+                  You are about to permanently remove <strong>{deletingUser.full_name}</strong> (<span className="font-mono">{deletingUser.username}</span>). Sessions, tokens, and geographical assignments will be revoked immediately. Historical report attribution and audit logs are preserved.
+                </p>
+              </div>
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">Deletion Reason (logged in audit trail)</label>
+              <input
+                type="text"
+                required
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+                placeholder="e.g. Account transferred / created in error"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">
+                Type <code className="font-mono font-bold text-[#D29441]">{deletingUser.username}</code> to confirm permanent deletion
+              </label>
+              <input
+                type="text"
+                required
+                value={deleteConfirmUsername}
+                onChange={(e) => setDeleteConfirmUsername(e.target.value)}
+                placeholder={deletingUser.username}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setEditingUser(null)}
+                onClick={() => setDeletingUser(null)}
                 className="px-3 py-1.5 border border-slate-300 rounded"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                disabled={savingEdit || (editScopeLevel === 'SETTLEMENT' && !editSettlementId)}
-                className="px-3.5 py-1.5 bg-[#485EA9] hover:bg-[#3A99CF] text-white rounded font-bold disabled:opacity-40 transition-colors"
+                disabled={deletingBusy || deleteConfirmUsername.trim() !== deletingUser.username || !deleteReason.trim()}
+                className="px-3.5 py-1.5 bg-[#D29441] text-white font-bold rounded disabled:opacity-40"
               >
-                {savingEdit ? 'Saving Changes...' : 'Save Role & Geographical Assignment'}
+                {deletingBusy ? 'Deleting...' : 'Permanently Delete User'}
               </button>
             </div>
           </form>
@@ -958,7 +1190,6 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
                 {inspectingInviteUser.user.invitationStatus}
               </span>
             </div>
-
             <div className="space-y-2 max-h-64 overflow-y-auto">
               {inspectingInviteUser.invitations.length === 0 ? (
                 <div className="text-slate-500">No invitation records recorded.</div>
@@ -975,14 +1206,11 @@ export function UsersPage({ zones, woredas }: { zones: ZoneItem[]; woredas: Wore
                     <div className="text-slate-600">Expires: {new Date(inv.expires_at).toLocaleString()}</div>
                     {inv.sent_at && <div className="text-slate-600">Sent: {new Date(inv.sent_at).toLocaleString()}</div>}
                     {inv.revoked_at && <div className="text-[#D29441]">Revoked: {new Date(inv.revoked_at).toLocaleString()}</div>}
-                    {inv.last_error && (
-                      <div className="text-[#D29441] font-medium">Delivery Error: {inv.last_error}</div>
-                    )}
+                    {inv.last_error && <div className="text-[#D29441] font-medium">Delivery Error: {inv.last_error}</div>}
                   </div>
                 ))
               )}
             </div>
-
             <div className="flex justify-end">
               <button
                 type="button"

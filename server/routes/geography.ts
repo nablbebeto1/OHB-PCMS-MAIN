@@ -7,69 +7,173 @@ import {
   recordAuditLog,
   requirePermission,
 } from '../middleware/auth.ts';
+import {
+  filterUnitsByUserAndSelection,
+  loadNewOromiaUnits,
+  normalizeLookupToken,
+} from '../utils/newOromiaScope.ts';
 
 export function createGeographyRouter(db: DbClient) {
   const router = express.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
 
+  // Full NEW_OROMIA hierarchy (Zone / Town / City -> Administration -> Woreda)
+  router.get('/hierarchy', async (req: Request, res: Response) => {
+    const user = req.authUser!;
+    const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : null;
+    const administration = req.query.administration ? String(req.query.administration).trim() : null;
+    const search = req.query.search ? String(req.query.search).trim() : null;
+
+    const allUnits = await loadNewOromiaUnits(db);
+    const scopedAll = filterUnitsByUserAndSelection(allUnits, user);
+    const filtered = filterUnitsByUserAndSelection(allUnits, user, {
+      zoneTownCity,
+      administration,
+      search,
+    });
+
+    const zones = Array.from(new Set(scopedAll.map((u) => u.zone_town_city))).sort((a, b) => a.localeCompare(b));
+    const filteredZones = Array.from(new Set(filtered.map((u) => u.zone_town_city))).sort((a, b) => a.localeCompare(b));
+
+    const adminSource = zoneTownCity
+      ? scopedAll.filter((u) => normalizeLookupToken(u.zone_town_city) === normalizeLookupToken(zoneTownCity))
+      : scopedAll;
+    const administrations = Array.from(
+      new Map(
+        adminSource.map((u) => [
+          `${u.zone_town_city}|||${u.administration}`,
+          {
+            zoneTownCity: u.zone_town_city,
+            administration: u.administration,
+            administrationFullName: u.administration_full_name,
+          },
+        ])
+      ).values()
+    ).sort((a, b) => a.administrationFullName.localeCompare(b.administrationFullName));
+
+    res.json({
+      structureCode: 'NEW_OROMIA',
+      region: 'Oromia',
+      zones,
+      filteredZones,
+      administrations,
+      units: filtered.map((u) => ({
+        id: Number(u.id),
+        zoneTownCity: u.zone_town_city,
+        administration: u.administration,
+        administrationFullName: u.administration_full_name,
+        woredaName: u.woreda_name,
+        oldWoredaId: u.mapped_old_woreda_id ?? u.old_woreda_id ?? null,
+      })),
+    });
+  });
+
   router.get('/regions', async (_req: Request, res: Response) => {
     const regions = await db.query(`SELECT id, code, name, is_active FROM regions WHERE is_active = 1 ORDER BY name`);
     res.json({ regions });
   });
 
+  // Zones / Town / City exclusively from NEW_OROMIA structure
   router.get('/zones', async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const regionId = req.query.regionId ? Number(req.query.regionId) : null;
-    const scope = buildWoredaScopeFilter(user, regionId ? 2 : 1, 'w.id', 'z.id', 'z.region_id');
+    const search = req.query.search ? String(req.query.search).trim() : null;
+    const allUnits = await loadNewOromiaUnits(db);
+    const scoped = filterUnitsByUserAndSelection(allUnits, user, { search });
 
-    const params: unknown[] = [];
-    let where = 'z.is_active = 1';
-    if (regionId) {
-      where += ' AND z.region_id = $1';
-      params.push(regionId);
+    const seen = new Map<string, { id: number; zone_town_city: string; name: string; region_id: number; region_name: string; zone_type: string; units_count: number; administrations_count: number }>();
+    const adminSets = new Map<string, Set<string>>();
+    let idx = 1;
+    for (const u of scoped) {
+      const k = u.zone_town_city;
+      if (!seen.has(k)) {
+        seen.set(k, {
+          id: idx++,
+          zone_town_city: k,
+          name: k,
+          region_id: 1,
+          region_name: 'Oromia',
+          zone_type: 'ZONE_TOWN_CITY',
+          units_count: 0,
+          administrations_count: 0,
+        });
+        adminSets.set(k, new Set());
+      }
+      const entry = seen.get(k)!;
+      entry.units_count += 1;
+      adminSets.get(k)!.add(u.administration);
     }
+    const zones = Array.from(seen.values())
+      .map((z) => ({ ...z, administrations_count: adminSets.get(z.zone_town_city)?.size || 0 }))
+      .sort((a, b) => a.name.localeCompare(b.name));
 
-    const zones = await db.query(
-      `SELECT DISTINCT z.id, z.region_id, z.code, z.name, z.zone_type, r.name AS region_name
-       FROM zones z
-       JOIN regions r ON r.id = z.region_id
-       LEFT JOIN woredas w ON w.zone_id = z.id
-       WHERE ${where} AND ${scope.sql}
-       ORDER BY z.name`,
-      [...params, ...scope.params]
-    );
-    res.json({ zones });
+    res.json({ zones, structureCode: 'NEW_OROMIA' });
   });
 
+  // Administrations exclusively from NEW_OROMIA structure (filtered by optional zoneTownCity & search)
+  router.get('/administrations', async (req: Request, res: Response) => {
+    const user = req.authUser!;
+    const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : null;
+    const search = req.query.search ? String(req.query.search).trim() : null;
+    const allUnits = await loadNewOromiaUnits(db);
+    const scoped = filterUnitsByUserAndSelection(allUnits, user, { zoneTownCity, search });
+
+    const map = new Map<string, { zone_town_city: string; administration: string; administration_full_name: string; woredas_count: number }>();
+    for (const u of scoped) {
+      const k = `${u.zone_town_city}|||${u.administration}`;
+      if (!map.has(k)) {
+        map.set(k, {
+          zone_town_city: u.zone_town_city,
+          administration: u.administration,
+          administration_full_name: u.administration_full_name,
+          woredas_count: 0,
+        });
+      }
+      map.get(k)!.woredas_count += 1;
+    }
+
+    const administrations = Array.from(map.values()).sort((a, b) =>
+      a.administration_full_name.localeCompare(b.administration_full_name)
+    );
+    res.json({ administrations, structureCode: 'NEW_OROMIA' });
+  });
+
+  // Woredas exclusively from NEW_OROMIA structure (id = administrative_structure_units.id)
   router.get('/woredas', async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
-    const params: unknown[] = [];
-    let idx = 1;
-    let where = 'w.is_active = 1';
-    if (zoneId) {
-      where += ` AND w.zone_id = $${idx++}`;
-      params.push(zoneId);
-    }
-    const scope = buildWoredaScopeFilter(user, idx, 'w.id', 'z.id', 'z.region_id');
+    const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : req.query.zone ? String(req.query.zone).trim() : null;
+    const administration = req.query.administration ? String(req.query.administration).trim() : null;
+    const search = req.query.search ? String(req.query.search).trim() : null;
 
-    const woredas = await db.query(
-      `SELECT w.id, w.zone_id, w.code, w.name, w.aliases_json, w.display_order,
-              z.name AS zone_name, z.region_id, r.name AS region_name
-       FROM woredas w
-       JOIN zones z ON z.id = w.zone_id
-       JOIN regions r ON r.id = z.region_id
-       WHERE ${where} AND ${scope.sql}
-       ORDER BY COALESCE(w.display_order, 9999), w.name`,
-      [...params, ...scope.params]
-    );
-    res.json({ woredas });
+    const allUnits = await loadNewOromiaUnits(db);
+    const scoped = filterUnitsByUserAndSelection(allUnits, user, {
+      zoneTownCity,
+      administration,
+      search,
+    });
+
+    const woredas = scoped.map((u) => ({
+      id: Number(u.id),
+      administrative_unit_id: Number(u.id),
+      name: u.woreda_name,
+      woreda_name: u.woreda_name,
+      zone_town_city: u.zone_town_city,
+      zone_name: u.zone_town_city,
+      administration: u.administration,
+      administration_full_name: u.administration_full_name,
+      region_id: 1,
+      region_name: 'Oromia',
+      display_order: u.display_order,
+      old_woreda_id: u.mapped_old_woreda_id ?? u.old_woreda_id ?? null,
+    }));
+
+    res.json({ woredas, structureCode: 'NEW_OROMIA' });
   });
 
   router.get('/settlements', async (req: Request, res: Response) => {
     const user = req.authUser!;
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
+    const unitId = req.query.administrativeUnitId ? Number(req.query.administrativeUnitId) : null;
     const securityOnly = req.query.securityOnly === 'true';
     const params: unknown[] = [];
     let idx = 1;
@@ -77,6 +181,10 @@ export function createGeographyRouter(db: DbClient) {
     if (woredaId) {
       where += ` AND s.woreda_id = $${idx++}`;
       params.push(woredaId);
+    }
+    if (unitId) {
+      where += ` AND EXISTS (SELECT 1 FROM administrative_unit_mappings aum WHERE aum.new_unit_id = $${idx++} AND aum.old_woreda_id = s.woreda_id)`;
+      params.push(unitId);
     }
     if (securityOnly) {
       where += ' AND s.is_security_affected = 1';
@@ -98,7 +206,7 @@ export function createGeographyRouter(db: DbClient) {
     res.json({ settlements });
   });
 
-  // Update verified settlement coordinates (requires security_area:manage or campaign:manage)
+  // Update verified settlement coordinates (requires security_area:manage)
   router.patch('/settlements/:id/coordinates', requirePermission('security_area:manage'), async (req: Request, res: Response) => {
     const user = req.authUser!;
     const settlementId = Number(req.params.id);

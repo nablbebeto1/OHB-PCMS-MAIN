@@ -3,21 +3,21 @@
 Base Prefix: `/api/v1`
 
 ## 1. Authentication & Sessions
-- `GET /auth/bootstrap-status` — Check whether the initial Super Administrator account needs to be claimed (`requiresBootstrap: true|false`).
-- `POST /auth/bootstrap-admin` — One-time creation of the initial Super Administrator (locked permanently once `COUNT(users) > 0`).
-- `POST /auth/login` — Authenticates username/email + password; returns short-lived JWT `accessToken` in JSON body and sets `HttpOnly` refresh cookie (`ohb_refresh_token`).
-- `POST /auth/refresh` — Issues a new JWT `accessToken` using the `HttpOnly` refresh cookie (with origin verification).
+- `GET /auth/bootstrap-status` — Check whether the initial Super Administrator account needs to be claimed (`needsInitialAdminSetup: true|false`).
+- `POST /auth/bootstrap-admin` — One-time creation of the initial Super Administrator (locked permanently once a `SUPER_ADMIN` exists).
+- `POST /auth/login` — Authenticates username/email (`identifier`, or `username`/`email` aliases) + password; returns short-lived JWT `accessToken` in JSON body and sets `HttpOnly` refresh cookie (`ohb_refresh`).
+- `POST /auth/refresh` — Issues a new JWT `accessToken` using the `HttpOnly` refresh cookie (with origin / `X-Requested-With: OHB-PCMS` verification).
 - `POST /auth/logout` — Revokes the active session JTI and clears the refresh cookie.
 - `GET /auth/me` — Returns authenticated user profile, 12-role metadata, permission codes, and geographical assignments.
 - `POST /auth/change-password` — Updates password for the signed-in user.
 - `POST /auth/reset-password-with-token` — Consumes an administrator-issued single-use reset token and revokes all active sessions.
 - `GET /auth/sessions` & `POST /auth/sessions/:id/revoke` — Lists and revokes user sessions.
 
-## 2. Users, Roles & Geographical Scope (`Region -> Zone -> Woreda -> Settlement`)
-- `GET /users/roles` — Lists all 12 system roles (`SUPER_ADMIN`, `REGIONAL_NATIONAL_ADMIN`, `REGIONAL_COORDINATOR`, `ZONE_COORDINATOR`, `WOREDA_ADMIN`, `DATA_ENTRY_OFFICER`, `VACCINE_LOGISTICS_OFFICER`, `SURVEILLANCE_OFFICER`, `SECURITY_MONITORING_OFFICER`, `SOCIAL_MOBILIZATION_OFFICER`, `COMMAND_ROOM_VIEWER`, `AUDITOR`).
-- `GET /users`, `POST /users`, `PATCH /users/:id` — Manages users and multi-level geographical assignments.
-- `POST /users/:id/activate`, `POST /users/:id/deactivate` — Activates or deactivates accounts (deactivation revokes all active sessions immediately).
-- `POST /users/:id/reset-token` — Issues a time-limited, single-use password reset token.
+## 2. Users, Roles & Geographical Scope (`Zone / Town / City -> Administration -> Woreda`)
+- `GET /users/roles` — Lists all 12 system roles (`SUPER_ADMIN`, `REGIONAL_ADMIN`, `REGIONAL_COORDINATOR`, `ZONE_COORDINATOR`, `WOREDA_ADMIN`, `DATA_ENTRY_OFFICER`, `VACCINE_LOGISTICS_OFFICER`, `SURVEILLANCE_OFFICER`, `SECURITY_MONITORING_OFFICER`, `SOCIAL_MOBILIZATION_OFFICER`, `COMMAND_ROOM_VIEWER`, `AUDITOR`).
+- `GET /users`, `POST /users`, `PUT /users/:id`, `DELETE /users/:id` — Manages users and multi-level geographical assignments.
+- `PATCH /users/:id/status` — Activates or deactivates accounts (deactivation revokes all active sessions immediately).
+- `POST /users/:id/password-reset-token` — Issues a time-limited, single-use password reset token.
 
 ## 3. Geography & Campaigns
 - `GET /geography/regions`, `/zones`, `/woredas`, `/settlements` — Strictly filtered to the signed-in user's geographical assignments.

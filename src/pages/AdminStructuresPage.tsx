@@ -13,7 +13,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
-import { apiRequest, ApiError, getAccessToken, resolveApiBase } from '../lib/api.ts';
+import { apiFormUpload, apiRequest, ApiError } from '../lib/api.ts';
 
 interface AdminStructureMeta {
   id: number;
@@ -302,34 +302,17 @@ export function AdminStructuresPage() {
     setError(null);
     setMessage(null);
     try {
-      const token = getAccessToken();
-      let res: Response;
+      let data: { validation: CsvValidationSummary };
       if (useBundled) {
-        res = await fetch(`${resolveApiBase()}/admin-structures/new/validate`, {
+        data = await apiRequest('/admin-structures/new/validate', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            'X-Requested-With': 'OHB-PCMS',
-          },
-          credentials: 'include',
           body: JSON.stringify({ useBundled: true }),
         });
       } else {
         const fd = new FormData();
         fd.append('file', csvFile!);
-        res = await fetch(`${resolveApiBase()}/admin-structures/new/validate`, {
-          method: 'POST',
-          headers: {
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            'X-Requested-With': 'OHB-PCMS',
-          },
-          credentials: 'include',
-          body: fd,
-        });
+        data = await apiFormUpload('/admin-structures/new/validate', fd);
       }
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'CSV validation failed.');
       setValidationReport(data.validation);
       setMessage(
         data.validation.ok
@@ -349,37 +332,20 @@ export function AdminStructuresPage() {
     setError(null);
     setMessage(null);
     try {
-      const token = getAccessToken();
-      let res: Response;
+      let data: { validation: CsvValidationSummary; importedCount: number; preservedMappingsCount: number };
       if (useBundled) {
-        res = await fetch(`${resolveApiBase()}/admin-structures/new/import`, {
+        data = await apiRequest('/admin-structures/new/import', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            'X-Requested-With': 'OHB-PCMS',
-          },
-          credentials: 'include',
           body: JSON.stringify({ useBundled: true }),
         });
       } else {
         const fd = new FormData();
         fd.append('file', csvFile!);
-        res = await fetch(`${resolveApiBase()}/admin-structures/new/import`, {
-          method: 'POST',
-          headers: {
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            'X-Requested-With': 'OHB-PCMS',
-          },
-          credentials: 'include',
-          body: fd,
-        });
+        data = await apiFormUpload('/admin-structures/new/import', fd);
       }
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'CSV import failed.');
       setValidationReport(data.validation);
       setMessage(
-        `New Oromia Administrative Structure imported (${data.importedCount} units). Preserved ${data.preservedMappingsCount} confirmed mapping(s). Old Oromia structure untouched.`
+        `New Oromia Administrative Structure imported (${data.importedCount} units). Preserved ${data.preservedMappingsCount} historical link(s).`
       );
       await loadAll();
     } catch (err) {
@@ -397,9 +363,9 @@ export function AdminStructuresPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-bold text-[#485EA9]">Oromia Administrative Structures (New &amp; Old)</h2>
+          <h2 className="text-xl font-bold text-[#485EA9]">Oromia Administrative Structure</h2>
           <p className="text-xs text-slate-600 mt-0.5">
-            Inspect New vs. Preserved Old Oromia administrative hierarchies, manage controlled mapping, and validate/import authoritative CSV datasets
+            Active New Oromia administrative hierarchy (sole active structure across dashboards, reports, access control, and imports), with CSV validation and exact-match historical archive reconciliation
           </p>
         </div>
       </div>
@@ -442,9 +408,9 @@ export function AdminStructuresPage() {
 
         <div className="bg-white border border-slate-200 rounded-lg p-4 border-t-4 border-t-[#485EA9] space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-bold text-slate-900">{oldMeta?.name || 'Old Oromia Administrative Structure'}</h3>
-            <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700 tabular-nums">
-              {oldMeta?.version || 'OLD'} · Preserved
+            <h3 className="text-sm font-bold text-slate-700">Legacy Historical Archive (Inactive)</h3>
+            <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-600 tabular-nums">
+              Read-Only Archive
               {oldMeta?.sourceChecksum ? ` · #${oldMeta.sourceChecksum.slice(0, 8)}` : ''}
             </span>
           </div>
@@ -480,7 +446,7 @@ export function AdminStructuresPage() {
           }`}
         >
           <Layers className="h-3.5 w-3.5" />
-          <span>New Structure ({newUnits.length})</span>
+          <span>Active Structure ({newUnits.length})</span>
         </button>
         <button
           type="button"
@@ -490,7 +456,7 @@ export function AdminStructuresPage() {
           }`}
         >
           <History className="h-3.5 w-3.5" />
-          <span>Old Structure ({oldWoredas.length})</span>
+          <span>Historical Archive ({oldWoredas.length})</span>
         </button>
         <button
           type="button"
@@ -612,7 +578,7 @@ export function AdminStructuresPage() {
           {subTab === 'old' && (
             <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-4">
               <div className="p-3 bg-[#F5F7FA] border border-slate-200 rounded text-xs text-slate-700">
-                The <strong>Old Oromia Administrative Structure</strong> is preserved intact as the historical reporting reference so existing campaign years, targets, daily reports, and geographical assignments remain unbroken.
+                This <strong>read-only historical archive</strong> is retained solely for database referential integrity with past campaign records and is inactive across all dropdowns, dashboards, user assignments, and Excel imports.
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                 <div>

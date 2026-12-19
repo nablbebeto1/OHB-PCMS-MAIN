@@ -11,6 +11,7 @@ import {
   type AuthUser,
 } from '../middleware/auth.ts';
 import { sendEmailNotification } from '../services/emailService.ts';
+import { buildNewUnitScopeSql, resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
 
 function buildGeoFilterClause(
   user: AuthUser,
@@ -61,39 +62,12 @@ interface NewStructureUnitSummary {
 async function resolveStructureSelection(
   db: DbClient,
   user: AuthUser,
-  rawStructure: unknown,
+  _rawStructure: unknown,
   zoneTownCity: string | null,
   administration: string | null,
-  newUnitId: number | null
+  newUnitId: number | null,
+  search: string | null = null
 ) {
-  const up = String(rawStructure || 'OLD').trim().toUpperCase();
-  const isNew = up === 'NEW' || up === 'NEW_OROMIA';
-  if (!isNew) {
-    const oldStruct = await db.queryOne<{ version?: string | null; source_checksum?: string | null }>(
-      `SELECT version, source_checksum FROM administrative_structures WHERE code = 'OLD_OROMIA'`
-    );
-    const oldCounts = await db.queryOne<{ total_units: number; zones_count: number }>(
-      `SELECT COUNT(*) AS total_units, COUNT(DISTINCT zone_id) AS zones_count FROM woredas WHERE is_active = 1`
-    );
-    return {
-      isNew: false as const,
-      allowedOldWoredaIds: null as number[] | null,
-      units: [] as NewStructureUnitSummary[],
-      structureMeta: {
-        code: 'OLD' as const,
-        structureCode: 'OLD_OROMIA' as const,
-        name: 'Old Oromia Administrative Structure',
-        version: oldStruct?.version || `OLD-${Number(oldCounts?.total_units || 0)}`,
-        sourceChecksum: oldStruct?.source_checksum || null,
-        totalUnits: Number(oldCounts?.total_units || 0),
-        zonesCount: Number(oldCounts?.zones_count || 0),
-        administrationsCount: Number(oldCounts?.zones_count || 0),
-        mappedUnitsCount: Number(oldCounts?.total_units || 0),
-        unmappedUnitsCount: 0,
-      },
-    };
-  }
-
   const newStruct = await db.queryOne<{ id: number; version?: string | null; source_checksum?: string | null }>(
     `SELECT id, version, source_checksum FROM administrative_structures WHERE code = 'NEW_OROMIA'`
   );
@@ -121,25 +95,25 @@ async function resolveStructureSelection(
   let idx = 2;
   let where = `asu.structure_id = $1 AND asu.is_active = 1`;
   if (zoneTownCity) {
-    where += ` AND asu.zone_town_city = $${idx++}`;
+    where += ` AND LOWER(asu.zone_town_city) = LOWER($${idx++})`;
     params.push(zoneTownCity);
   }
   if (administration) {
-    where += ` AND asu.administration = $${idx++}`;
+    where += ` AND (LOWER(asu.administration) = LOWER($${idx++}) OR LOWER(asu.administration_full_name) = LOWER($${idx - 1}))`;
     params.push(administration);
   }
   if (newUnitId) {
     where += ` AND asu.id = $${idx++}`;
     params.push(newUnitId);
   }
-
-  let scopeSql = '1 = 1';
-  let scopeParams: unknown[] = [];
-  if (!isNationalOrSuper(user)) {
-    const scope = buildWoredaScopeFilter(user, idx, 'm.old_woreda_id', 'ow.zone_id', 'oz.region_id');
-    scopeSql = `(m.mapping_status = 'CONFIRMED' AND ${scope.sql})`;
-    scopeParams = scope.params;
+  const cleanSearch = String(search || '').trim().toLowerCase();
+  if (cleanSearch) {
+    const p = `$${idx++}`;
+    where += ` AND (LOWER(asu.zone_town_city) LIKE ${p} OR LOWER(asu.administration) LIKE ${p} OR LOWER(asu.administration_full_name) LIKE ${p} OR LOWER(asu.woreda_name) LIKE ${p})`;
+    params.push(`%${cleanSearch}%`);
   }
+
+  const scope = buildNewUnitScopeSql(user, idx, 'asu');
 
   const units = await db.query<NewStructureUnitSummary>(
     `SELECT asu.id, asu.zone_town_city, asu.administration, asu.administration_full_name, asu.woreda_name,
@@ -148,9 +122,9 @@ async function resolveStructureSelection(
      LEFT JOIN administrative_unit_mappings m ON m.new_unit_id = asu.id
      LEFT JOIN woredas ow ON ow.id = m.old_woreda_id
      LEFT JOIN zones oz ON oz.id = ow.zone_id
-     WHERE ${where} AND ${scopeSql}
+     WHERE ${where} AND ${scope.sql}
      ORDER BY COALESCE(asu.display_order, 9999), asu.zone_town_city, asu.administration, asu.woreda_name`,
-    [...params, ...scopeParams]
+    [...params, ...scope.params]
   );
 
   const mappedIds = Array.from(
@@ -240,7 +214,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
   // 1. Extended Executive Dashboard (supports OLD and NEW Oromia Administrative Structures cleanly without mixing)
   router.get('/dashboard', async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const regionId = req.query.regionId ? Number(req.query.regionId) : null;
     const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
@@ -248,14 +222,16 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : null;
     const administration = req.query.administration ? String(req.query.administration).trim() : null;
     const newUnitId = req.query.newUnitId ? Number(req.query.newUnitId) : null;
+    const search = req.query.search ? String(req.query.search).trim() : null;
 
     const structureCtx = await resolveStructureSelection(
       db,
       user,
-      req.query.structure,
+      'NEW',
       zoneTownCity,
       administration,
-      newUnitId
+      newUnitId,
+      search
     );
     const meta = await getCampaignMeta(db, campaignId);
     const filter = buildGeoFilterClause(
@@ -772,7 +748,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
   // 2. Regional Performance Analytics (with strict incomplete/unapproved warnings)
   router.get('/analytics', async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const regionId = req.query.regionId ? Number(req.query.regionId) : null;
     const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
@@ -1040,7 +1016,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
   // 3. Command Room 5-Screen Unified Payload
   router.get('/command-room', async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const regionId = req.query.regionId ? Number(req.query.regionId) : null;
     const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
@@ -1710,7 +1686,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
 
   router.post('/early-warnings/scan', requirePermission('alert:manage'), async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const campaignId = Number(req.body?.campaignId || req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.body?.campaignId ?? req.query.campaignId);
     const result = await runEarlyWarningScan(campaignId);
     await recordAuditLog(db, {
       actorUserId: actor.id,
@@ -1725,7 +1701,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
 
   router.get('/early-warnings', requireSettingVisible('earlyWarnings'), requirePermission('alert:read'), async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const runScan = req.query.scan !== 'false';
     const status = req.query.status ? String(req.query.status) : null;
     const severity = req.query.severity ? String(req.query.severity) : null;
@@ -1857,7 +1833,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
   // 5. GIS & Verified Geographical Monitoring (strictly verified GPS only — zero invented coordinates)
   router.get('/gis-monitoring', async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const regionId = req.query.regionId ? Number(req.query.regionId) : null;
     const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
@@ -1951,14 +1927,16 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : null;
     const administration = req.query.administration ? String(req.query.administration).trim() : null;
     const newUnitId = req.query.newUnitId ? Number(req.query.newUnitId) : null;
+    const search = req.query.search ? String(req.query.search).trim() : null;
 
     const structureCtx = await resolveStructureSelection(
       db,
       user,
-      req.query.structure,
+      'NEW',
       zoneTownCity,
       administration,
-      newUnitId
+      newUnitId,
+      search
     );
 
     const yearRow = requestedYear

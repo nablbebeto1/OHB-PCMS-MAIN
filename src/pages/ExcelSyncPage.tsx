@@ -12,7 +12,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useBranding } from '../context/BrandingContext.tsx';
-import { apiRequest, ApiError, downloadProtectedFile, getAccessToken, resolveApiBase } from '../lib/api.ts';
+import { apiFormUpload, apiRequest, ApiError, downloadProtectedFile } from '../lib/api.ts';
 import type { Campaign } from '../types/pcms.ts';
 
 interface DatasetFieldDef {
@@ -228,21 +228,7 @@ export function ExcelSyncPage({
       formData.append('campaignId', String(targetCampaignId));
       formData.append('datasetType', selectedDatasetType);
 
-      const token = getAccessToken();
-      const resp = await fetch(`${resolveApiBase()}/excel-sync/upload`, {
-        method: 'POST',
-        headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          'X-Requested-With': 'OHB-PCMS',
-        },
-        credentials: 'include',
-        body: formData,
-      });
-      if (!resp.ok) {
-        const body = (await resp.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail || `Upload failed (${resp.status})`);
-      }
-      const data = (await resp.json()) as UploadInitResponse;
+      const data = await apiFormUpload<UploadInitResponse>('/excel-sync/upload', formData);
       setUploadInit(data);
       setSelectedDatasetType(data.detectedDatasetType);
       setSelectedWorksheets(data.sheets.filter((s) => !s.isSummarySheet).map((s) => s.worksheet));

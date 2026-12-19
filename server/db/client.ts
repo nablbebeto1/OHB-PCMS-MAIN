@@ -228,7 +228,8 @@ export async function initDb(): Promise<DbClient> {
   if (hasPgEnv) {
     const isProduction = process.env.APP_ENV === 'production' || process.env.NODE_ENV === 'production';
     if (isPlaceholderDatabaseConfig(rawUrl)) {
-      console.log(
+      const logger = isProduction ? console.warn : console.log;
+      logger(
         `[OHB-PCMS DB] Using embedded local SQL store (${resolveSqliteDbPath()}) while DATABASE_URL uses placeholder credentials.`
       );
     } else {

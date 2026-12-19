@@ -5,6 +5,20 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const splitProxyTarget =
+    process.env.FRONTEND_SPLIT_DEV === 'true'
+      ? process.env.VITE_DEV_PROXY_TARGET || `http://127.0.0.1:${process.env.BACKEND_PORT || 4949}`
+      : undefined;
+  const apiProxy = splitProxyTarget
+    ? {
+        '/api': {
+          target: splitProxyTarget,
+          changeOrigin: true,
+          secure: false,
+        },
+      }
+    : undefined;
+
   return {
     plugins: [
       react(),
@@ -41,6 +55,12 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      ...(apiProxy ? {proxy: apiProxy} : {}),
+    },
+    preview: {
+      host: process.env.FRONTEND_HOST || '127.0.0.1',
+      port: Number(process.env.FRONTEND_PORT || 1119),
+      ...(apiProxy ? {proxy: apiProxy} : {}),
     },
   };
 });

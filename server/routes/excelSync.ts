@@ -4,6 +4,7 @@ import multer from 'multer';
 import type { DbClient } from '../db/client.ts';
 import { createAuthMiddleware, recordAuditLog, requireSuperAdmin } from '../middleware/auth.ts';
 import { sha256Hex } from '../utils/security.ts';
+import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
 import {
   DATASET_DEFINITIONS,
   validateUploadMagicBytes,
@@ -121,7 +122,13 @@ export function createExcelSyncRouter(db: DbClient) {
   router.post('/upload', syncUpload.single('file'), async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const file = req.file;
-    const campaignId = Number(req.body?.campaignId || 1);
+    let campaignId: number;
+    try {
+      campaignId = await resolveActiveCampaignId(db, req.body?.campaignId);
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'No active campaign configured.' });
+      return;
+    }
     const requestedDatasetType = req.body?.datasetType ? (String(req.body.datasetType) as DatasetType) : undefined;
 
     if (!file) {

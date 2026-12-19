@@ -9,6 +9,7 @@ import {
   requirePermission,
   requireSettingVisible,
 } from '../middleware/auth.ts';
+import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
 
 export function createSurveillanceRouter(db: DbClient) {
   const router = express.Router();
@@ -20,7 +21,7 @@ export function createSurveillanceRouter(db: DbClient) {
   router.get('/', requirePermission('surveillance:read'), async (req: Request, res: Response) => {
     const user = req.authUser!;
     const canReadSensitive = user.permissions.includes('surveillance:sensitive_read');
-    const campaignId = Number(req.query.campaignId || 1);
+    const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const alertType = req.query.alertType ? String(req.query.alertType) : null;
     const status = req.query.status ? String(req.query.status) : null;
 

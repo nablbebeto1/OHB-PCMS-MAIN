@@ -11,18 +11,23 @@ import {
   requirePermission,
   requireSettingVisible,
 } from '../middleware/auth.ts';
-import { sha256Hex } from '../utils/security.ts';
+import { isValidPasswordHash, sha256Hex } from '../utils/security.ts';
 import { isValidEmail, sendEmailNotification, sendUserInvitationEmail } from '../services/emailService.ts';
 
+import { canUserAccessNewUnit, loadNewOromiaUnits, normalizeLookupToken } from '../utils/newOromiaScope.ts';
+
 interface NormalizedGeoAssignment {
-  scopeLevel: 'NATIONAL' | 'REGION' | 'ZONE' | 'WOREDA' | 'SETTLEMENT';
+  scopeLevel: 'NATIONAL' | 'REGION' | 'ZONE' | 'ADMINISTRATION' | 'WOREDA' | 'SETTLEMENT';
   regionId: number | null;
   zoneId: number | null;
   woredaId: number | null;
   settlementId: number | null;
+  zoneTownCity: string | null;
+  administration: string | null;
+  administrativeUnitId: number | null;
 }
 
-const VALID_SCOPES = new Set(['NATIONAL', 'REGION', 'ZONE', 'WOREDA', 'SETTLEMENT']);
+const VALID_SCOPES = new Set(['NATIONAL', 'REGION', 'ZONE', 'ADMINISTRATION', 'WOREDA', 'SETTLEMENT']);
 
 async function normalizeAndValidateAssignments(
   db: DbClient,
@@ -37,9 +42,21 @@ async function normalizeAndValidateAssignments(
 
   const normalized: NormalizedGeoAssignment[] = [];
   const actorIsNationalOrSuper = isNationalOrSuper(actor);
+  const newUnits = await loadNewOromiaUnits(db);
+  const unitById = new Map(newUnits.map((u) => [Number(u.id), u]));
 
   for (const raw of list) {
-    const scope = String((raw as { scopeLevel?: string })?.scopeLevel || '').toUpperCase();
+    const item = (raw || {}) as {
+      scopeLevel?: string;
+      regionId?: number;
+      zoneId?: number;
+      woredaId?: number;
+      settlementId?: number;
+      zoneTownCity?: string;
+      administration?: string;
+      administrativeUnitId?: number;
+    };
+    const scope = String(item.scopeLevel || '').toUpperCase();
     if (!VALID_SCOPES.has(scope)) {
       return { ok: false, status: 400, detail: `Invalid geographical scope_level: ${scope}` };
     }
@@ -49,26 +66,73 @@ async function normalizeAndValidateAssignments(
       if (!actorIsNationalOrSuper) {
         return { ok: false, status: 403, detail: 'You cannot assign NATIONAL scope outside your regional/zone jurisdiction.' };
       }
-      normalized.push({ scopeLevel: 'NATIONAL', regionId: null, zoneId: null, woredaId: null, settlementId: null });
+      normalized.push({
+        scopeLevel: 'NATIONAL',
+        regionId: null,
+        zoneId: null,
+        woredaId: null,
+        settlementId: null,
+        zoneTownCity: null,
+        administration: null,
+        administrativeUnitId: null,
+      });
       continue;
     }
 
     if (scopeLevel === 'REGION') {
-      const regionId = Number((raw as { regionId?: number }).regionId);
-      if (!regionId) return { ok: false, status: 400, detail: 'regionId is required for REGION scope.' };
+      const regionId = Number(item.regionId || 1);
       const reg = await db.queryOne<{ id: number }>(`SELECT id FROM regions WHERE id = $1`, [regionId]);
       if (!reg) return { ok: false, status: 400, detail: `Region id=${regionId} not found.` };
-      if (!actorIsNationalOrSuper && !actor.assignments.some((a) => a.scope_level === 'REGION' && a.region_id === regionId)) {
+      if (!actorIsNationalOrSuper && !actor.assignments.some((a) => a.scope_level === 'REGION')) {
         return { ok: false, status: 403, detail: 'Access denied: cannot assign a Region outside your assigned scope.' };
       }
-      normalized.push({ scopeLevel: 'REGION', regionId, zoneId: null, woredaId: null, settlementId: null });
+      normalized.push({
+        scopeLevel: 'REGION',
+        regionId: reg.id,
+        zoneId: null,
+        woredaId: null,
+        settlementId: null,
+        zoneTownCity: null,
+        administration: null,
+        administrativeUnitId: null,
+      });
       continue;
     }
 
     if (scopeLevel === 'ZONE') {
-      const zoneId = Number((raw as { zoneId?: number }).zoneId);
-      if (!zoneId) return { ok: false, status: 400, detail: 'zoneId is required for ZONE scope.' };
-      const zRow = await db.queryOne<{ id: number; region_id: number }>(`SELECT id, region_id FROM zones WHERE id = $1`, [zoneId]);
+      if (item.zoneTownCity && String(item.zoneTownCity).trim()) {
+        const zTarget = String(item.zoneTownCity).trim();
+        const matchUnit = newUnits.find((u) => normalizeLookupToken(u.zone_town_city) === normalizeLookupToken(zTarget));
+        if (!matchUnit) {
+          return { ok: false, status: 400, detail: `Zone / Town / City "${zTarget}" not found in the active Oromia administrative structure.` };
+        }
+        if (!actorIsNationalOrSuper) {
+          const allowed = actor.assignments.some(
+            (a) =>
+              a.scope_level === 'REGION' ||
+              (a.scope_level === 'ZONE' &&
+                normalizeLookupToken(a.zone_town_city || a.zone_name) === normalizeLookupToken(matchUnit.zone_town_city))
+          );
+          if (!allowed) {
+            return { ok: false, status: 403, detail: `Access denied: cannot assign "${matchUnit.zone_town_city}" outside your jurisdiction.` };
+          }
+        }
+        normalized.push({
+          scopeLevel: 'ZONE',
+          regionId: 1,
+          zoneId: null,
+          woredaId: null,
+          settlementId: null,
+          zoneTownCity: matchUnit.zone_town_city,
+          administration: null,
+          administrativeUnitId: null,
+        });
+        continue;
+      }
+
+      const zoneId = Number(item.zoneId);
+      if (!zoneId) return { ok: false, status: 400, detail: 'Zone / Town / City selection is required for ZONE scope.' };
+      const zRow = await db.queryOne<{ id: number; region_id: number; name: string }>(`SELECT id, region_id, name FROM zones WHERE id = $1`, [zoneId]);
       if (!zRow) return { ok: false, status: 400, detail: `Zone id=${zoneId} not found.` };
       if (!actorIsNationalOrSuper) {
         const hasZoneAccess = actor.assignments.some(
@@ -80,13 +144,113 @@ async function normalizeAndValidateAssignments(
           return { ok: false, status: 403, detail: 'Access denied: cannot assign a Zone outside your jurisdiction.' };
         }
       }
-      normalized.push({ scopeLevel: 'ZONE', regionId: zRow.region_id, zoneId: zRow.id, woredaId: null, settlementId: null });
+      normalized.push({
+        scopeLevel: 'ZONE',
+        regionId: zRow.region_id,
+        zoneId: zRow.id,
+        woredaId: null,
+        settlementId: null,
+        zoneTownCity: zRow.name,
+        administration: null,
+        administrativeUnitId: null,
+      });
+      continue;
+    }
+
+    if (scopeLevel === 'ADMINISTRATION') {
+      const zName = String(item.zoneTownCity || '').trim();
+      const aName = String(item.administration || '').trim();
+      if (!aName) return { ok: false, status: 400, detail: 'Administration selection is required for ADMINISTRATION scope.' };
+      const matchUnit = newUnits.find(
+        (u) =>
+          (normalizeLookupToken(u.administration) === normalizeLookupToken(aName) ||
+            normalizeLookupToken(u.administration_full_name) === normalizeLookupToken(aName)) &&
+          (!zName || normalizeLookupToken(u.zone_town_city) === normalizeLookupToken(zName))
+      );
+      if (!matchUnit) {
+        return { ok: false, status: 400, detail: `Administration "${aName}" not found under "${zName || 'any Zone / Town / City'}".` };
+      }
+      if (!actorIsNationalOrSuper) {
+        const allowed = actor.assignments.some(
+          (a) =>
+            a.scope_level === 'REGION' ||
+            (a.scope_level === 'ZONE' &&
+              normalizeLookupToken(a.zone_town_city || a.zone_name) === normalizeLookupToken(matchUnit.zone_town_city)) ||
+            (a.scope_level === 'ADMINISTRATION' &&
+              normalizeLookupToken(a.administration) === normalizeLookupToken(matchUnit.administration) &&
+              (!a.zone_town_city || normalizeLookupToken(a.zone_town_city) === normalizeLookupToken(matchUnit.zone_town_city)))
+        );
+        if (!allowed) {
+          return { ok: false, status: 403, detail: `Access denied: cannot assign administration "${matchUnit.administration_full_name}" outside your jurisdiction.` };
+        }
+      }
+      normalized.push({
+        scopeLevel: 'ADMINISTRATION',
+        regionId: 1,
+        zoneId: null,
+        woredaId: null,
+        settlementId: null,
+        zoneTownCity: matchUnit.zone_town_city,
+        administration: matchUnit.administration,
+        administrativeUnitId: null,
+      });
       continue;
     }
 
     if (scopeLevel === 'WOREDA') {
-      const woredaId = Number((raw as { woredaId?: number }).woredaId);
-      if (!woredaId) return { ok: false, status: 400, detail: 'woredaId is required for WOREDA scope.' };
+      if (item.administrativeUnitId) {
+        const unit = unitById.get(Number(item.administrativeUnitId));
+        if (!unit) {
+          return { ok: false, status: 400, detail: `Woreda unit id=${item.administrativeUnitId} not found in active Oromia administrative structure.` };
+        }
+        // Validate parent-child consistency if parent names were supplied
+        if (item.zoneTownCity && normalizeLookupToken(item.zoneTownCity) !== normalizeLookupToken(unit.zone_town_city)) {
+          return { ok: false, status: 400, detail: `Selected Woreda "${unit.woreda_name}" does not belong to Zone "${item.zoneTownCity}".` };
+        }
+        if (
+          item.administration &&
+          normalizeLookupToken(item.administration) !== normalizeLookupToken(unit.administration) &&
+          normalizeLookupToken(item.administration) !== normalizeLookupToken(unit.administration_full_name)
+        ) {
+          return { ok: false, status: 400, detail: `Selected Woreda "${unit.woreda_name}" does not belong to Administration "${item.administration}".` };
+        }
+        if (!canUserAccessNewUnit(actor, unit)) {
+          return { ok: false, status: 403, detail: `Access denied: cannot assign Woreda "${unit.woreda_name}" outside your jurisdiction.` };
+        }
+        normalized.push({
+          scopeLevel: 'WOREDA',
+          regionId: 1,
+          zoneId: null,
+          woredaId: unit.mapped_old_woreda_id ?? unit.old_woreda_id ?? null,
+          settlementId: null,
+          zoneTownCity: unit.zone_town_city,
+          administration: unit.administration,
+          administrativeUnitId: Number(unit.id),
+        });
+        continue;
+      }
+
+      const woredaId = Number(item.woredaId);
+      if (!woredaId) return { ok: false, status: 400, detail: 'Woreda selection is required for WOREDA scope.' };
+      // Check if ID matches a NEW_OROMIA unit first
+      const directNewUnit = unitById.get(woredaId);
+      if (directNewUnit) {
+        if (!canUserAccessNewUnit(actor, directNewUnit)) {
+          return { ok: false, status: 403, detail: 'Access denied: cannot assign a Woreda outside your jurisdiction.' };
+        }
+        normalized.push({
+          scopeLevel: 'WOREDA',
+          regionId: 1,
+          zoneId: null,
+          woredaId: directNewUnit.mapped_old_woreda_id ?? directNewUnit.old_woreda_id ?? null,
+          settlementId: null,
+          zoneTownCity: directNewUnit.zone_town_city,
+          administration: directNewUnit.administration,
+          administrativeUnitId: Number(directNewUnit.id),
+        });
+        continue;
+      }
+
       const wRow = await db.queryOne<{ id: number; zone_id: number; region_id: number }>(
         `SELECT w.id, w.zone_id, z.region_id FROM woredas w JOIN zones z ON z.id = w.zone_id WHERE w.id = $1`,
         [woredaId]
@@ -95,12 +259,21 @@ async function normalizeAndValidateAssignments(
       if (!(await canAccessWoreda(db, actor, wRow.id))) {
         return { ok: false, status: 403, detail: 'Access denied: cannot assign a Woreda outside your jurisdiction.' };
       }
-      normalized.push({ scopeLevel: 'WOREDA', regionId: wRow.region_id, zoneId: wRow.zone_id, woredaId: wRow.id, settlementId: null });
+      normalized.push({
+        scopeLevel: 'WOREDA',
+        regionId: wRow.region_id,
+        zoneId: wRow.zone_id,
+        woredaId: wRow.id,
+        settlementId: null,
+        zoneTownCity: null,
+        administration: null,
+        administrativeUnitId: null,
+      });
       continue;
     }
 
     // SETTLEMENT (Kebele / Settlement)
-    const settlementId = Number((raw as { settlementId?: number }).settlementId);
+    const settlementId = Number(item.settlementId);
     if (!settlementId) return { ok: false, status: 400, detail: 'settlementId is required for SETTLEMENT scope.' };
     const sRow = await db.queryOne<{ id: number; woreda_id: number; zone_id: number; region_id: number }>(
       `SELECT s.id, s.woreda_id, w.zone_id, z.region_id
@@ -120,6 +293,9 @@ async function normalizeAndValidateAssignments(
       zoneId: sRow.zone_id,
       woredaId: sRow.woreda_id,
       settlementId: sRow.id,
+      zoneTownCity: null,
+      administration: null,
+      administrativeUnitId: null,
     });
   }
 
@@ -173,18 +349,30 @@ async function getTargetUserSnapshot(db: DbClient, targetId: number) {
     zone_id: number | null;
     woreda_id: number | null;
     settlement_id: number | null;
+    zone_town_city: string | null;
+    administration: string | null;
+    administrative_unit_id: number | null;
+    administration_full_name: string | null;
     region_name: string | null;
     zone_name: string | null;
     woreda_name: string | null;
     settlement_name: string | null;
   }>(
     `SELECT uga.id, uga.scope_level, uga.region_id, uga.zone_id, uga.woreda_id, uga.settlement_id,
-            rg.name AS region_name, zn.name AS zone_name, wr.name AS woreda_name, st.name AS settlement_name
+            COALESCE(uga.zone_town_city, asu.zone_town_city, zn.name) AS zone_town_city,
+            COALESCE(uga.administration, asu.administration) AS administration,
+            uga.administrative_unit_id,
+            asu.administration_full_name,
+            COALESCE(rg.name, 'Oromia') AS region_name,
+            COALESCE(uga.zone_town_city, asu.zone_town_city, zn.name) AS zone_name,
+            COALESCE(asu.woreda_name, wr.name) AS woreda_name,
+            st.name AS settlement_name
      FROM user_geographical_assignments uga
      LEFT JOIN regions rg ON rg.id = uga.region_id
      LEFT JOIN zones zn ON zn.id = uga.zone_id
      LEFT JOIN woredas wr ON wr.id = uga.woreda_id
      LEFT JOIN settlements st ON st.id = uga.settlement_id
+     LEFT JOIN administrative_structure_units asu ON asu.id = uga.administrative_unit_id
      WHERE uga.user_id = $1`,
     [targetId]
   );
@@ -202,6 +390,9 @@ function formatAssignmentsSummary(
     scopeLevel?: string;
     region_name?: string | null;
     zone_name?: string | null;
+    zone_town_city?: string | null;
+    administration?: string | null;
+    administration_full_name?: string | null;
     woreda_name?: string | null;
     settlement_name?: string | null;
   }>
@@ -210,10 +401,13 @@ function formatAssignmentsSummary(
   return assignments
     .map((a) => {
       const level = a.scope_level || a.scopeLevel || 'WOREDA';
+      const zName = a.zone_town_city || a.zone_name || '';
+      const admName = a.administration_full_name || a.administration || '';
       if (level === 'NATIONAL') return 'National / Regional (All Oromia)';
-      if (level === 'SETTLEMENT') return `Settlement: ${a.settlement_name || ''} (${a.woreda_name || ''}, ${a.zone_name || ''})`;
-      if (level === 'WOREDA') return `Woreda: ${a.woreda_name || ''} (${a.zone_name || ''})`;
-      if (level === 'ZONE') return `Zone: ${a.zone_name || ''}`;
+      if (level === 'SETTLEMENT') return `Settlement: ${a.settlement_name || ''} (${a.woreda_name || ''}, ${zName})`;
+      if (level === 'WOREDA') return `Woreda: ${a.woreda_name || ''} (${admName || zName})`;
+      if (level === 'ADMINISTRATION') return `Administration: ${admName} (${zName})`;
+      if (level === 'ZONE') return `Zone / Town / City: ${zName}`;
       return `Region: ${a.region_name || 'Oromia'}`;
     })
     .join('; ');
@@ -271,12 +465,41 @@ async function actorCanManageTargetUser(
       if (actor.assignments.some((aa) => aa.scope_level === 'REGION' && aa.region_id === ta.region_id)) {
         return { ok: true };
       }
-    } else if (ta.scope_level === 'ZONE' && ta.zone_id) {
+    } else if (ta.scope_level === 'ZONE' && (ta.zone_town_city || ta.zone_id)) {
       if (
         actor.assignments.some(
           (aa) =>
-            (aa.scope_level === 'REGION' && aa.region_id === ta.region_id) ||
-            (aa.scope_level === 'ZONE' && aa.zone_id === ta.zone_id)
+            aa.scope_level === 'REGION' ||
+            (aa.scope_level === 'ZONE' &&
+              ((ta.zone_town_city && normalizeLookupToken(aa.zone_town_city || aa.zone_name) === normalizeLookupToken(ta.zone_town_city)) ||
+                (ta.zone_id != null && aa.zone_id === ta.zone_id)))
+        )
+      ) {
+        return { ok: true };
+      }
+    } else if (ta.scope_level === 'ADMINISTRATION' && ta.administration) {
+      if (
+        actor.assignments.some(
+          (aa) =>
+            aa.scope_level === 'REGION' ||
+            (aa.scope_level === 'ZONE' &&
+              normalizeLookupToken(aa.zone_town_city || aa.zone_name) === normalizeLookupToken(ta.zone_town_city)) ||
+            (aa.scope_level === 'ADMINISTRATION' &&
+              normalizeLookupToken(aa.administration) === normalizeLookupToken(ta.administration))
+        )
+      ) {
+        return { ok: true };
+      }
+    } else if (ta.scope_level === 'WOREDA' && ta.administrative_unit_id) {
+      if (
+        actor.assignments.some(
+          (aa) =>
+            aa.scope_level === 'REGION' ||
+            (aa.scope_level === 'ZONE' &&
+              normalizeLookupToken(aa.zone_town_city || aa.zone_name) === normalizeLookupToken(ta.zone_town_city)) ||
+            (aa.scope_level === 'ADMINISTRATION' &&
+              normalizeLookupToken(aa.administration) === normalizeLookupToken(ta.administration)) ||
+            (aa.scope_level === 'WOREDA' && Number(aa.administrative_unit_id) === Number(ta.administrative_unit_id))
         )
       ) {
         return { ok: true };
@@ -344,18 +567,30 @@ export function createUsersRouter(db: DbClient) {
       zone_id: number | null;
       woreda_id: number | null;
       settlement_id: number | null;
+      zone_town_city: string | null;
+      administration: string | null;
+      administrative_unit_id: number | null;
+      administration_full_name: string | null;
       region_name: string | null;
       zone_name: string | null;
       woreda_name: string | null;
       settlement_name: string | null;
     }>(
       `SELECT uga.id, uga.user_id, uga.scope_level, uga.region_id, uga.zone_id, uga.woreda_id, uga.settlement_id,
-              rg.name AS region_name, zn.name AS zone_name, wr.name AS woreda_name, st.name AS settlement_name
+              COALESCE(uga.zone_town_city, asu.zone_town_city, zn.name) AS zone_town_city,
+              COALESCE(uga.administration, asu.administration) AS administration,
+              uga.administrative_unit_id,
+              asu.administration_full_name,
+              COALESCE(rg.name, 'Oromia') AS region_name,
+              COALESCE(uga.zone_town_city, asu.zone_town_city, zn.name) AS zone_name,
+              COALESCE(asu.woreda_name, wr.name) AS woreda_name,
+              st.name AS settlement_name
        FROM user_geographical_assignments uga
        LEFT JOIN regions rg ON rg.id = uga.region_id
        LEFT JOIN zones zn ON zn.id = uga.zone_id
        LEFT JOIN woredas wr ON wr.id = uga.woreda_id
-       LEFT JOIN settlements st ON st.id = uga.settlement_id`
+       LEFT JOIN settlements st ON st.id = uga.settlement_id
+       LEFT JOIN administrative_structure_units asu ON asu.id = uga.administrative_unit_id`
     );
 
     const latestInvitations = await db.query<{
@@ -414,17 +649,35 @@ export function createUsersRouter(db: DbClient) {
     });
 
     if (!isNationalOrSuper(user)) {
-      const myZones = new Set(user.assignments.map((a) => a.zone_id).filter(Boolean));
+      const myZones = new Set(user.assignments.map((a) => normalizeLookupToken(a.zone_town_city || a.zone_name)).filter(Boolean));
+      const myAdmins = new Set(user.assignments.filter((a) => a.scope_level === 'ADMINISTRATION').map((a) => normalizeLookupToken(a.administration)).filter(Boolean));
+      const myUnits = new Set(user.assignments.map((a) => a.administrative_unit_id).filter(Boolean));
       const myWoredas = new Set(user.assignments.map((a) => a.woreda_id).filter(Boolean));
-      const myRegions = new Set(user.assignments.map((a) => a.region_id).filter(Boolean));
+      const myRegions = user.assignments.some((a) => a.scope_level === 'REGION');
       enriched = enriched.filter((u) => {
         if (u.role_code === 'SUPER_ADMIN') return false;
+        if (myRegions) return true;
         return u.assignments.some(
           (a) =>
-            (a.region_id && myRegions.has(a.region_id)) ||
-            (a.zone_id && myZones.has(a.zone_id)) ||
+            (a.zone_town_city && myZones.has(normalizeLookupToken(a.zone_town_city))) ||
+            (a.administration && myAdmins.has(normalizeLookupToken(a.administration))) ||
+            (a.administrative_unit_id && myUnits.has(a.administrative_unit_id)) ||
             (a.woreda_id && myWoredas.has(a.woreda_id))
         );
+      });
+    }
+
+    const searchParam = String(req.query.search || '').trim();
+    if (searchParam) {
+      const q = normalizeLookupToken(searchParam);
+      enriched = enriched.filter((u) => {
+        const assignText = u.assignments
+          .map((a) => `${a.scope_level} ${a.zone_town_city || ''} ${a.administration || ''} ${a.administration_full_name || ''} ${a.woreda_name || ''} ${a.zone_name || ''}`)
+          .join(' ');
+        const haystack = normalizeLookupToken(
+          `${u.full_name} ${u.username} ${u.email} ${u.phone_number || ''} ${u.role_name} ${u.role_code} ${assignText}`
+        );
+        return haystack.includes(q);
       });
     }
 
@@ -509,9 +762,11 @@ export function createUsersRouter(db: DbClient) {
 
       for (const a of geoCheck.assignments) {
         await tx.execute(
-          `INSERT INTO user_geographical_assignments (user_id, scope_level, region_id, zone_id, woreda_id, settlement_id, assigned_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [uid, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, actor.id]
+          `INSERT INTO user_geographical_assignments (
+            user_id, scope_level, region_id, zone_id, woreda_id, settlement_id,
+            zone_town_city, administration, administrative_unit_id, assigned_by
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [uid, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, a.zoneTownCity, a.administration, a.administrativeUnitId, actor.id]
         );
       }
 
@@ -838,9 +1093,11 @@ export function createUsersRouter(db: DbClient) {
         await tx.execute(`DELETE FROM user_geographical_assignments WHERE user_id = $1`, [targetId]);
         for (const a of normalizedAssignments) {
           await tx.execute(
-            `INSERT INTO user_geographical_assignments (user_id, scope_level, region_id, zone_id, woreda_id, settlement_id, assigned_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-            [targetId, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, actor.id]
+            `INSERT INTO user_geographical_assignments (
+              user_id, scope_level, region_id, zone_id, woreda_id, settlement_id,
+              zone_town_city, administration, administrative_unit_id, assigned_by
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+            [targetId, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, a.zoneTownCity, a.administration, a.administrativeUnitId, actor.id]
           );
         }
       }
@@ -893,7 +1150,7 @@ export function createUsersRouter(db: DbClient) {
 
     const { isActive } = req.body ?? {};
     const activeInt = isActive ? 1 : 0;
-    if (activeInt === 1 && !String(target.password_hash || '').startsWith('scrypt:')) {
+    if (activeInt === 1 && !isValidPasswordHash(target.password_hash)) {
       res.status(400).json({
         detail: 'This invited user has not completed account activation and password setup yet. Use Resend Invitation instead.',
       });
@@ -1021,6 +1278,168 @@ export function createUsersRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
+  });
+
+  // Permanently Delete User (distinct from Deactivate; preserves campaign history & audit logs via attribution snapshots)
+  router.delete('/:id', requirePermission('user:manage'), async (req: Request, res: Response) => {
+    const actor = req.authUser!;
+    const targetId = Number(req.params.id);
+    if (!Number.isFinite(targetId) || targetId <= 0) {
+      res.status(400).json({ detail: 'Invalid user ID.' });
+      return;
+    }
+
+    if (targetId === actor.id) {
+      res.status(400).json({ detail: 'You cannot permanently delete your own active account.' });
+      return;
+    }
+
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: 'User not found.' });
+      return;
+    }
+
+    const manageCheck = await actorCanManageTargetUser(db, actor, target);
+    if (!manageCheck.ok) {
+      res.status(manageCheck.status).json({ detail: manageCheck.detail });
+      return;
+    }
+
+    // Never allow deleting the last active SUPER_ADMIN
+    if (target.role_code === 'SUPER_ADMIN') {
+      const remainingSupers = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt
+         FROM users u
+         JOIN roles r ON r.id = u.role_id
+         WHERE r.code = 'SUPER_ADMIN' AND u.is_active = 1 AND u.id <> $1`,
+        [targetId]
+      );
+      if (Number(remainingSupers?.cnt || 0) === 0) {
+        res.status(409).json({
+          detail: 'Cannot delete the last active Super Administrator account. Assign another active Super Administrator first.',
+        });
+        return;
+      }
+    }
+
+    const reason = String(req.body?.reason || req.query.reason || '').trim() || 'Administrative permanent deletion';
+    const deletedAt = new Date().toISOString();
+    const preservedLabel = `${target.full_name} (Deleted User)`;
+
+    await db.transaction(async (tx) => {
+      // 1. Preserve historical attribution snapshots on report audit/submission tables before clearing FK
+      await tx.execute(
+        `UPDATE report_submissions
+         SET submitted_by_username = COALESCE(submitted_by_username, $1),
+             submitted_by_name = COALESCE(submitted_by_name, $2),
+             submitted_by = NULL
+         WHERE submitted_by = $3`,
+        [target.username, preservedLabel, targetId]
+      );
+      await tx.execute(
+        `UPDATE report_approvals
+         SET actor_username = COALESCE(actor_username, $1),
+             actor_name = COALESCE(actor_name, $2),
+             actor_id = NULL
+         WHERE actor_id = $3`,
+        [target.username, preservedLabel, targetId]
+      );
+      await tx.execute(
+        `UPDATE report_correction_requests
+         SET requested_by_username = COALESCE(requested_by_username, $1),
+             requested_by_name = COALESCE(requested_by_name, $2),
+             requested_by = NULL
+         WHERE requested_by = $3`,
+        [target.username, preservedLabel, targetId]
+      );
+
+      // 2. Null out nullable user references across all historical operational & config tables (preserves records intact)
+      const nullifyRefs: Array<[string, string]> = [
+        ['daily_reports', 'created_by'],
+        ['daily_reports', 'submitted_by'],
+        ['daily_reports', 'reviewed_by'],
+        ['daily_reports', 'approved_by'],
+        ['campaign_years', 'created_by'],
+        ['campaigns', 'created_by'],
+        ['campaign_targets', 'created_by'],
+        ['vaccine_transactions', 'recorded_by'],
+        ['security_affected_areas', 'responsible_officer_id'],
+        ['surveillance_alerts', 'created_by'],
+        ['zero_dose_records', 'recorded_by'],
+        ['under_vaccinated_records', 'recorded_by'],
+        ['operational_alerts', 'acknowledged_by'],
+        ['operational_alerts', 'resolved_by'],
+        ['import_batches', 'uploaded_by'],
+        ['import_batches', 'rolled_back_by'],
+        ['excel_sync_jobs', 'uploaded_by'],
+        ['excel_sync_jobs', 'confirmed_by'],
+        ['excel_sync_jobs', 'rolled_back_by'],
+        ['backup_records', 'triggered_by'],
+        ['system_settings', 'updated_by'],
+        ['role_settings_visibility', 'updated_by'],
+        ['branding_settings', 'updated_by'],
+        ['email_templates', 'updated_by'],
+        ['email_notification_settings', 'updated_by'],
+        ['email_logs', 'triggered_by_user_id'],
+        ['administrative_unit_mappings', 'mapped_by'],
+        ['administrative_import_history', 'imported_by'],
+        ['user_geographical_assignments', 'assigned_by'],
+        ['user_invitations', 'invited_by'],
+        ['password_reset_tokens', 'created_by'],
+      ];
+      for (const [tbl, col] of nullifyRefs) {
+        await tx.execute(`UPDATE ${tbl} SET ${col} = NULL WHERE ${col} = $1`, [targetId]).catch(() => undefined);
+      }
+
+      // Preserve audit logs permanently with readable username snapshot
+      await tx.execute(
+        `UPDATE audit_logs SET actor_username = COALESCE(actor_username, $1), actor_user_id = NULL WHERE actor_user_id = $2`,
+        [target.username, targetId]
+      );
+
+      // 3. Remove active auth tokens, sessions, assignments, invitations, notifications
+      await tx.execute(`DELETE FROM user_sessions WHERE user_id = $1`, [targetId]);
+      await tx.execute(`DELETE FROM password_reset_tokens WHERE user_id = $1`, [targetId]);
+      await tx.execute(`DELETE FROM user_invitations WHERE user_id = $1`, [targetId]);
+      await tx.execute(`DELETE FROM user_geographical_assignments WHERE user_id = $1`, [targetId]);
+      await tx.execute(`DELETE FROM notifications WHERE recipient_user_id = $1`, [targetId]);
+
+      // 4. Permanently delete the user account record
+      await tx.execute(`DELETE FROM users WHERE id = $1`, [targetId]);
+    });
+
+    await recordAuditLog(db, {
+      actorUserId: actor.id,
+      actorUsername: actor.username,
+      action: 'USER_PERMANENTLY_DELETED',
+      entityType: 'users',
+      entityId: targetId,
+      beforeState: {
+        id: target.id,
+        username: target.username,
+        email: target.email,
+        fullName: target.full_name,
+        roleCode: target.role_code,
+        isActive: Boolean(target.is_active),
+        assignments: target.assignments,
+      },
+      afterState: {
+        deletedBy: actor.username,
+        deletedAt,
+        reason,
+        historyPreservedAs: preservedLabel,
+      },
+      req,
+    });
+
+    res.json({
+      ok: true,
+      deletedUserId: targetId,
+      username: target.username,
+      reason,
+      deletedAt,
+    });
   });
 
   return router;

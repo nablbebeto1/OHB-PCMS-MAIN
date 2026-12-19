@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { resolveApiBase } from '../lib/api.ts';
+import { apiRequest, resolveApiBase } from '../lib/api.ts';
 
 export type BrandingAssetSlot =
   | 'primary_logo'
@@ -216,9 +216,14 @@ export function BrandingProvider({ children }: { children: React.ReactNode }) {
 
   const refreshBranding = useCallback(async () => {
     try {
-      const res = await fetch(`${resolveApiBase()}/branding/active`, { credentials: 'include' });
-      if (!res.ok) return;
-      const data = await res.json();
+      const data = await apiRequest<{
+        settings?: Partial<BrandingSettings>;
+        preloader?: Partial<PreloaderConfig>;
+        preloaderDefaults?: Partial<PreloaderConfig>;
+        assets?: Partial<Record<BrandingAssetSlot, BrandingAssetInfo>>;
+        activeCampaign?: ActiveCampaignSummary | null;
+        defaults?: Partial<BrandingSettings>;
+      }>('/branding/active', { skipAuthRefresh: true });
       if (data.settings) setSavedBranding({ ...DEFAULT_BRANDING, ...data.settings });
       if (data.preloader) setSavedPreloader({ ...DEFAULT_PRELOADER_CONFIG, ...data.preloader });
       if (data.preloaderDefaults) setPreloaderDefaults({ ...DEFAULT_PRELOADER_CONFIG, ...data.preloaderDefaults });

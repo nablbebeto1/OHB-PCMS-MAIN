@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Database, Download, RotateCcw, Upload } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
-import { apiRequest, ApiError, downloadProtectedFile, getAccessToken, resolveApiBase } from '../lib/api.ts';
+import { apiFormUpload, apiRequest, ApiError, downloadProtectedFile } from '../lib/api.ts';
 import type { Campaign, WoredaItem, ZoneItem } from '../types/pcms.ts';
 
 interface SheetInfo {
@@ -164,15 +164,12 @@ export function ImportExportPage({
       fd.append('file', file);
       fd.append('campaignId', String(campaign.id));
 
-      const token = getAccessToken();
-      const res = await fetch(`${resolveApiBase()}/imports/upload`, {
-        method: 'POST',
-        headers: token ? { Authorization: `Bearer ${token}`, 'X-Requested-With': 'OHB-PCMS' } : { 'X-Requested-With': 'OHB-PCMS' },
-        credentials: 'include',
-        body: fd,
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Upload failed');
+      const data = await apiFormUpload<{
+        batchId: number;
+        sheets: SheetInfo[];
+        columns: string[];
+        defaultMapping?: Record<string, string>;
+      }>('/imports/upload', fd);
 
       setBatchId(data.batchId);
       setSheets(data.sheets);

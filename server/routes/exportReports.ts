@@ -4,6 +4,7 @@ import autoTable from 'jspdf-autotable';
 import type { Request, Response } from 'express';
 import type { DbClient } from '../db/client.ts';
 import { buildWoredaScopeFilter, recordAuditLog } from '../middleware/auth.ts';
+import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
 
 export type ReportType =
   | 'daily_admin'
@@ -36,7 +37,7 @@ export async function handleStructuredExport(db: DbClient, req: Request, res: Re
   const user = req.authUser!;
   const format = String(req.query.format || 'xlsx').toLowerCase();
   const reportType = (String(req.query.reportType || 'campaign_cumulative') as ReportType);
-  const campaignId = Number(req.query.campaignId || 1);
+  const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
   const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
   const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
   const campaignDayId = req.query.campaignDayId ? Number(req.query.campaignDayId) : null;
