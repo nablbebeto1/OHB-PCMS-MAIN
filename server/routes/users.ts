@@ -14,10 +14,12 @@ import {
 import { isValidPasswordHash, sha256Hex } from '../utils/security.ts';
 import { isValidEmail, sendEmailNotification, sendUserInvitationEmail } from '../services/emailService.ts';
 
+import { asyncHandler } from '../utils/asyncHandler.ts';
 import { canUserAccessNewUnit, loadNewOromiaUnits, normalizeLookupToken } from '../utils/newOromiaScope.ts';
 
 interface NormalizedGeoAssignment {
   scopeLevel: 'NATIONAL' | 'REGION' | 'ZONE' | 'ADMINISTRATION' | 'WOREDA' | 'SETTLEMENT';
+  structureCode: 'ALL' | 'NEW_OROMIA' | 'OLD_OROMIA';
   regionId: number | null;
   zoneId: number | null;
   woredaId: number | null;
@@ -25,6 +27,26 @@ interface NormalizedGeoAssignment {
   zoneTownCity: string | null;
   administration: string | null;
   administrativeUnitId: number | null;
+}
+
+const ROLE_RANK: Record<string, number> = {
+  SUPER_ADMIN: 100,
+  REGIONAL_ADMIN: 90,
+  REGIONAL_COORDINATOR: 80,
+  ZONE_COORDINATOR: 70,
+  WOREDA_ADMIN: 60,
+  VACCINE_LOGISTICS_OFFICER: 40,
+  SURVEILLANCE_OFFICER: 40,
+  SECURITY_MONITORING_OFFICER: 40,
+  SOCIAL_MOBILIZATION_OFFICER: 40,
+  DATA_ENTRY_OFFICER: 30,
+  AUDITOR: 20,
+  COMMAND_ROOM_VIEWER: 10,
+};
+
+function parsePositiveIntId(raw: unknown): number | null {
+  const num = Number(raw);
+  return Number.isInteger(num) && num > 0 ? num : null;
 }
 
 const VALID_SCOPES = new Set(['NATIONAL', 'REGION', 'ZONE', 'ADMINISTRATION', 'WOREDA', 'SETTLEMENT']);
@@ -68,6 +90,7 @@ async function normalizeAndValidateAssignments(
       }
       normalized.push({
         scopeLevel: 'NATIONAL',
+        structureCode: 'ALL',
         regionId: null,
         zoneId: null,
         woredaId: null,
@@ -88,6 +111,7 @@ async function normalizeAndValidateAssignments(
       }
       normalized.push({
         scopeLevel: 'REGION',
+        structureCode: 'ALL',
         regionId: reg.id,
         zoneId: null,
         woredaId: null,
@@ -119,6 +143,7 @@ async function normalizeAndValidateAssignments(
         }
         normalized.push({
           scopeLevel: 'ZONE',
+          structureCode: 'NEW_OROMIA',
           regionId: 1,
           zoneId: null,
           woredaId: null,
@@ -146,6 +171,7 @@ async function normalizeAndValidateAssignments(
       }
       normalized.push({
         scopeLevel: 'ZONE',
+        structureCode: 'OLD_OROMIA',
         regionId: zRow.region_id,
         zoneId: zRow.id,
         woredaId: null,
@@ -186,6 +212,7 @@ async function normalizeAndValidateAssignments(
       }
       normalized.push({
         scopeLevel: 'ADMINISTRATION',
+        structureCode: 'NEW_OROMIA',
         regionId: 1,
         zoneId: null,
         woredaId: null,
@@ -219,6 +246,7 @@ async function normalizeAndValidateAssignments(
         }
         normalized.push({
           scopeLevel: 'WOREDA',
+          structureCode: 'NEW_OROMIA',
           regionId: 1,
           zoneId: null,
           woredaId: unit.mapped_old_woreda_id ?? unit.old_woreda_id ?? null,
@@ -240,6 +268,7 @@ async function normalizeAndValidateAssignments(
         }
         normalized.push({
           scopeLevel: 'WOREDA',
+          structureCode: 'NEW_OROMIA',
           regionId: 1,
           zoneId: null,
           woredaId: directNewUnit.mapped_old_woreda_id ?? directNewUnit.old_woreda_id ?? null,
@@ -261,6 +290,7 @@ async function normalizeAndValidateAssignments(
       }
       normalized.push({
         scopeLevel: 'WOREDA',
+        structureCode: 'OLD_OROMIA',
         regionId: wRow.region_id,
         zoneId: wRow.zone_id,
         woredaId: wRow.id,
@@ -289,6 +319,7 @@ async function normalizeAndValidateAssignments(
     }
     normalized.push({
       scopeLevel: 'SETTLEMENT',
+      structureCode: 'OLD_OROMIA',
       regionId: sRow.region_id,
       zoneId: sRow.zone_id,
       woredaId: sRow.woreda_id,
@@ -299,21 +330,39 @@ async function normalizeAndValidateAssignments(
     });
   }
 
-  return { ok: true, assignments: normalized };
+  // Deduplicate identical geographical assignments
+  const seen = new Set<string>();
+  const deduped: NormalizedGeoAssignment[] = [];
+  for (const a of normalized) {
+    const key = [
+      a.scopeLevel,
+      a.structureCode,
+      a.regionId ?? '',
+      a.zoneId ?? '',
+      a.woredaId ?? '',
+      a.settlementId ?? '',
+      normalizeLookupToken(a.zoneTownCity),
+      normalizeLookupToken(a.administration),
+      a.administrativeUnitId ?? '',
+    ].join('|');
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(a);
+    }
+  }
+
+  return { ok: true, assignments: deduped };
 }
 
 function validateActorRoleGovernance(actor: AuthUser, requestedRoleCode: string): string | null {
-  if (requestedRoleCode === 'SUPER_ADMIN' && actor.roleCode !== 'SUPER_ADMIN') {
+  if (actor.roleCode === 'SUPER_ADMIN') return null;
+  if (requestedRoleCode === 'SUPER_ADMIN') {
     return 'Only a Super Administrator can create or assign the SUPER_ADMIN role.';
   }
-  if (actor.roleCode === 'REGIONAL_COORDINATOR' && ['SUPER_ADMIN', 'REGIONAL_ADMIN'].includes(requestedRoleCode)) {
-    return 'Regional Coordinators cannot assign SUPER_ADMIN or REGIONAL_ADMIN roles.';
-  }
-  if (
-    actor.roleCode === 'WOREDA_ADMIN' &&
-    ['SUPER_ADMIN', 'REGIONAL_ADMIN', 'REGIONAL_COORDINATOR', 'ZONE_COORDINATOR'].includes(requestedRoleCode)
-  ) {
-    return 'Woreda Administrators cannot assign higher administrative or coordinator roles.';
+  const actorRank = ROLE_RANK[actor.roleCode] ?? 0;
+  const targetRank = ROLE_RANK[requestedRoleCode] ?? 999;
+  if (targetRank >= actorRank) {
+    return `Your role (${actor.roleName}) cannot assign an equal or higher-privileged role (${requestedRoleCode}).`;
   }
   return null;
 }
@@ -381,7 +430,15 @@ async function getTargetUserSnapshot(db: DbClient, targetId: number) {
 }
 
 function resolveBaseAppUrl(req: Request): string {
-  return (process.env.APP_URL || `${req.protocol}://${req.get('host') || 'localhost:3000'}`).replace(/\/$/, '');
+  const configured = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (configured && /^https?:\/\//i.test(configured) && !/your-domain\.example/i.test(configured)) {
+    return configured;
+  }
+  const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const proto = fwdProto === 'https' || fwdProto === 'http' ? fwdProto : req.protocol || 'http';
+  const fwdHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const host = (fwdHost || req.get('host') || 'localhost:3000').replace(/[^\w.:-]/g, '');
+  return `${proto}://${host}`.replace(/\/+$/, '');
 }
 
 function formatAssignmentsSummary(
@@ -445,11 +502,13 @@ async function actorCanManageTargetUser(
     };
   }
 
-  if (actor.roleCode === 'REGIONAL_COORDINATOR' && target.role_code === 'REGIONAL_ADMIN') {
+  const actorRank = ROLE_RANK[actor.roleCode] ?? 0;
+  const targetRank = ROLE_RANK[target.role_code] ?? 999;
+  if (targetRank >= actorRank) {
     return {
       ok: false,
       status: 403,
-      detail: 'Regional Coordinators cannot modify Regional Administrator accounts.',
+      detail: `Your role (${actor.roleName}) cannot modify, deactivate, or reset an account with an equal or higher role (${target.role_name}).`,
     };
   }
 
@@ -485,7 +544,10 @@ async function actorCanManageTargetUser(
             (aa.scope_level === 'ZONE' &&
               normalizeLookupToken(aa.zone_town_city || aa.zone_name) === normalizeLookupToken(ta.zone_town_city)) ||
             (aa.scope_level === 'ADMINISTRATION' &&
-              normalizeLookupToken(aa.administration) === normalizeLookupToken(ta.administration))
+              normalizeLookupToken(aa.administration) === normalizeLookupToken(ta.administration) &&
+              (!aa.zone_town_city ||
+                !ta.zone_town_city ||
+                normalizeLookupToken(aa.zone_town_city) === normalizeLookupToken(ta.zone_town_city)))
         )
       ) {
         return { ok: true };
@@ -520,9 +582,16 @@ export function createUsersRouter(db: DbClient) {
   router.use(requireAuth);
   router.use(requireSettingVisible('users'));
 
-  // List roles with permission summaries
-  router.get('/roles', requirePermission('user:read'), async (_req: Request, res: Response) => {
-    const roles = await db.query(
+  // List roles with permission summaries & permission codes
+  router.get('/roles', requirePermission('user:read'), asyncHandler(async (_req: Request, res: Response) => {
+    const roles = await db.query<{
+      id: number;
+      code: string;
+      name: string;
+      description: string;
+      is_read_only: number;
+      permission_count: number;
+    }>(
       `SELECT r.id, r.code, r.name, r.description, r.is_read_only,
               COUNT(rp.permission_id) AS permission_count
        FROM roles r
@@ -530,11 +599,41 @@ export function createUsersRouter(db: DbClient) {
        GROUP BY r.id, r.code, r.name, r.description, r.is_read_only
        ORDER BY r.id`
     );
-    res.json({ roles });
-  });
+    const rpRows = await db.query<{ role_id: number; code: string }>(
+      `SELECT rp.role_id, p.code
+       FROM role_permissions rp
+       JOIN permissions p ON p.id = rp.permission_id
+       ORDER BY p.code`
+    );
+    const permsByRole = new Map<number, string[]>();
+    for (const row of rpRows) {
+      const list = permsByRole.get(Number(row.role_id)) ?? [];
+      list.push(row.code);
+      permsByRole.set(Number(row.role_id), list);
+    }
+    res.json({
+      roles: roles.map((r) => ({
+        ...r,
+        permission_count: Number(r.permission_count || 0),
+        permissions: permsByRole.get(Number(r.id)) ?? [],
+      })),
+    });
+  }));
+
+  // List system permissions catalog
+  router.get('/permissions', requirePermission('user:read'), asyncHandler(async (_req: Request, res: Response) => {
+    const permissions = await db.query(
+      `SELECT p.id, p.code, p.resource, p.action, p.description, COUNT(rp.role_id) AS role_count
+       FROM permissions p
+       LEFT JOIN role_permissions rp ON rp.permission_id = p.id
+       GROUP BY p.id, p.code, p.resource, p.action, p.description
+       ORDER BY p.resource, p.code`
+    );
+    res.json({ permissions });
+  }));
 
   // List users (filtered by geographical scope if not Super Admin / National)
-  router.get('/', requirePermission('user:read'), async (req: Request, res: Response) => {
+  router.get('/', requirePermission('user:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const users = await db.query<{
       id: number;
@@ -682,10 +781,10 @@ export function createUsersRouter(db: DbClient) {
     }
 
     res.json({ users: enriched });
-  });
+  }));
 
   // Create user via Automated Invitation & Account Activation (no manual password creation)
-  router.post('/', requirePermission('user:manage'), async (req: Request, res: Response) => {
+  router.post('/', requirePermission('user:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const { username, email, fullName, phoneNumber, roleCode, assignments, expirationHours } = req.body ?? {};
     const cleanUsername = String(username || '').trim();
@@ -746,38 +845,65 @@ export function createUsersRouter(db: DbClient) {
     // Unusable placeholder until the invited user completes account activation and creates their own password
     const pendingPlaceholderHash = `INVITE_PENDING:${crypto.randomBytes(32).toString('hex')}`;
 
-    const created = await db.transaction(async (tx) => {
-      const uid = await tx.insertReturningId(
-        `INSERT INTO users (username, email, full_name, phone_number, password_hash, role_id, is_active, must_change_password, invitation_status)
-         VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 'PENDING')`,
-        [
-          cleanUsername,
-          cleanEmail,
-          cleanFullName,
-          phoneNumber ? String(phoneNumber).trim() : null,
-          pendingPlaceholderHash,
-          role.id,
-        ]
-      );
-
-      for (const a of geoCheck.assignments) {
-        await tx.execute(
-          `INSERT INTO user_geographical_assignments (
-            user_id, scope_level, region_id, zone_id, woreda_id, settlement_id,
-            zone_town_city, administration, administrative_unit_id, assigned_by
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-          [uid, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, a.zoneTownCity, a.administration, a.administrativeUnitId, actor.id]
+    let created: { uid: number; invId: number };
+    try {
+      created = await db.transaction(async (tx) => {
+        const uid = await tx.insertReturningId(
+          `INSERT INTO users (username, email, full_name, phone_number, password_hash, role_id, is_active, must_change_password, invitation_status)
+           VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 'PENDING')`,
+          [
+            cleanUsername,
+            cleanEmail,
+            cleanFullName,
+            phoneNumber ? String(phoneNumber).trim() : null,
+            pendingPlaceholderHash,
+            role.id,
+          ]
         );
-      }
 
-      const invId = await tx.insertReturningId(
-        `INSERT INTO user_invitations (
-          user_id, email, username, role_code, token_hash, status, expires_at, attempt_count, invited_by, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, 'PENDING', $6, 1, $7, $8, $8)`,
-        [uid, cleanEmail, cleanUsername, cleanRoleCode, tokenHash, expiresAt, actor.id, now]
-      );
-      return { uid, invId };
-    });
+        for (let i = 0; i < geoCheck.assignments.length; i++) {
+          const a = geoCheck.assignments[i];
+          await tx.execute(
+            `INSERT INTO user_geographical_assignments (
+              user_id, scope_level, structure_code, region_id, zone_id, woreda_id, settlement_id,
+              zone_town_city, administration, administrative_unit_id, is_primary, assigned_by
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+            [
+              uid,
+              a.scopeLevel,
+              a.structureCode,
+              a.regionId,
+              a.zoneId,
+              a.woredaId,
+              a.settlementId,
+              a.zoneTownCity,
+              a.administration,
+              a.administrativeUnitId,
+              i === 0 ? 1 : 0,
+              actor.id,
+            ]
+          );
+        }
+
+        const invId = await tx.insertReturningId(
+          `INSERT INTO user_invitations (
+            user_id, email, username, role_code, token_hash, status, expires_at, attempt_count, invited_by, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, 'PENDING', $6, 1, $7, $8, $8)`,
+          [uid, cleanEmail, cleanUsername, cleanRoleCode, tokenHash, expiresAt, actor.id, now]
+        );
+        return { uid, invId };
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      const code = typeof err === 'object' && err && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (/UNIQUE constraint|duplicate key/i.test(msg) || code === '23505') {
+        res.status(409).json({
+          detail: 'An account with this username or email address already exists.',
+        });
+        return;
+      }
+      throw err;
+    }
 
     const snapshot = await getTargetUserSnapshot(db, created.uid);
     const geoSummary = formatAssignmentsSummary(snapshot?.assignments || []);
@@ -840,12 +966,16 @@ export function createUsersRouter(db: DbClient) {
       emailError: emailRes.errorMessage,
       expiresAt,
     });
-  });
+  }));
 
   // View latest & historical invitations for a user
-  router.get('/:id/invitation', requirePermission('user:read'), async (req: Request, res: Response) => {
+  router.get('/:id/invitation', requirePermission('user:read'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const targetId = Number(req.params.id);
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ detail: 'Invalid user ID.' });
+      return;
+    }
     const target = await getTargetUserSnapshot(db, targetId);
     if (!target) {
       res.status(404).json({ detail: 'User not found.' });
@@ -894,12 +1024,16 @@ export function createUsersRouter(db: DbClient) {
       },
       invitations: effective,
     });
-  });
+  }));
 
   // Resend / Retry User Invitation (invalidates prior unused tokens, issues new CSPRNG token)
-  router.post('/:id/resend-invitation', requirePermission('user:manage'), async (req: Request, res: Response) => {
+  router.post('/:id/resend-invitation', requirePermission('user:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const targetId = Number(req.params.id);
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ detail: 'Invalid user ID.' });
+      return;
+    }
     const target = await getTargetUserSnapshot(db, targetId);
     if (!target) {
       res.status(404).json({ detail: 'User not found.' });
@@ -992,12 +1126,16 @@ export function createUsersRouter(db: DbClient) {
       emailError: emailRes.errorMessage,
       expiresAt,
     });
-  });
+  }));
 
   // Revoke Pending User Invitation
-  router.post('/:id/revoke-invitation', requirePermission('user:manage'), async (req: Request, res: Response) => {
+  router.post('/:id/revoke-invitation', requirePermission('user:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const targetId = Number(req.params.id);
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ detail: 'Invalid user ID.' });
+      return;
+    }
     const target = await getTargetUserSnapshot(db, targetId);
     if (!target) {
       res.status(404).json({ detail: 'User not found.' });
@@ -1035,12 +1173,16 @@ export function createUsersRouter(db: DbClient) {
     });
 
     res.json({ ok: true, invitationStatus: 'REVOKED' });
-  });
+  }));
 
   // Update user role, profile, or geographical assignments (Change Role & Geographical Assignment)
-  router.put('/:id', requirePermission('user:manage'), async (req: Request, res: Response) => {
+  router.put('/:id', requirePermission('user:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const targetId = Number(req.params.id);
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ detail: 'Invalid user ID.' });
+      return;
+    }
     const target = await getTargetUserSnapshot(db, targetId);
     if (!target) {
       res.status(404).json({ detail: 'User not found.' });
@@ -1091,13 +1233,27 @@ export function createUsersRouter(db: DbClient) {
 
       if (normalizedAssignments !== null) {
         await tx.execute(`DELETE FROM user_geographical_assignments WHERE user_id = $1`, [targetId]);
-        for (const a of normalizedAssignments) {
+        for (let i = 0; i < normalizedAssignments.length; i++) {
+          const a = normalizedAssignments[i];
           await tx.execute(
             `INSERT INTO user_geographical_assignments (
-              user_id, scope_level, region_id, zone_id, woreda_id, settlement_id,
-              zone_town_city, administration, administrative_unit_id, assigned_by
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-            [targetId, a.scopeLevel, a.regionId, a.zoneId, a.woredaId, a.settlementId, a.zoneTownCity, a.administration, a.administrativeUnitId, actor.id]
+              user_id, scope_level, structure_code, region_id, zone_id, woreda_id, settlement_id,
+              zone_town_city, administration, administrative_unit_id, is_primary, assigned_by
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+            [
+              targetId,
+              a.scopeLevel,
+              a.structureCode,
+              a.regionId,
+              a.zoneId,
+              a.woredaId,
+              a.settlementId,
+              a.zoneTownCity,
+              a.administration,
+              a.administrativeUnitId,
+              i === 0 ? 1 : 0,
+              actor.id,
+            ]
           );
         }
       }
@@ -1126,12 +1282,16 @@ export function createUsersRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true, user: updatedTarget });
-  });
+  }));
 
   // Activate / deactivate user
-  router.patch('/:id/status', requirePermission('user:manage'), async (req: Request, res: Response) => {
+  router.patch('/:id/status', requirePermission('user:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const targetId = Number(req.params.id);
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ detail: 'Invalid user ID.' });
+      return;
+    }
     if (targetId === actor.id) {
       res.status(400).json({ detail: 'You cannot deactivate your own account.' });
       return;
@@ -1176,12 +1336,16 @@ export function createUsersRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Admin-initiated password reset token generation
-  router.post('/:id/password-reset-token', requirePermission('user:manage'), async (req: Request, res: Response) => {
+  router.post('/:id/password-reset-token', requirePermission('user:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const targetId = Number(req.params.id);
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ detail: 'Invalid user ID.' });
+      return;
+    }
     const target = await getTargetUserSnapshot(db, targetId);
     if (!target) {
       res.status(404).json({ detail: 'User not found.' });
@@ -1212,7 +1376,7 @@ export function createUsersRouter(db: DbClient) {
       req,
     });
 
-    const baseAppUrl = (process.env.APP_URL || `${req.protocol}://${req.get('host') || 'localhost:3000'}`).replace(/\/$/, '');
+    const baseAppUrl = resolveBaseAppUrl(req);
     void sendEmailNotification(db, {
       eventKey: 'ADMIN_PASSWORD_RESET',
       recipients: [{ email: target.email, name: target.full_name }],
@@ -1226,12 +1390,16 @@ export function createUsersRouter(db: DbClient) {
     }).catch(() => undefined);
 
     res.json({ resetToken: rawToken, expiresAt, username: target.username });
-  });
+  }));
 
   // View & revoke user sessions (Admin)
-  router.get('/:id/sessions', requirePermission('user:read'), async (req: Request, res: Response) => {
+  router.get('/:id/sessions', requirePermission('user:read'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const targetId = Number(req.params.id);
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ detail: 'Invalid user ID.' });
+      return;
+    }
     const target = await getTargetUserSnapshot(db, targetId);
     if (!target) {
       res.status(404).json({ detail: 'User not found.' });
@@ -1248,11 +1416,15 @@ export function createUsersRouter(db: DbClient) {
       [targetId]
     );
     res.json({ sessions });
-  });
+  }));
 
-  router.post('/:id/sessions/revoke-all', requirePermission('user:manage'), async (req: Request, res: Response) => {
+  router.post('/:id/sessions/revoke-all', requirePermission('user:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const targetId = Number(req.params.id);
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ detail: 'Invalid user ID.' });
+      return;
+    }
     const target = await getTargetUserSnapshot(db, targetId);
     if (!target) {
       res.status(404).json({ detail: 'User not found.' });
@@ -1278,13 +1450,13 @@ export function createUsersRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Permanently Delete User (distinct from Deactivate; preserves campaign history & audit logs via attribution snapshots)
-  router.delete('/:id', requirePermission('user:manage'), async (req: Request, res: Response) => {
+  router.delete('/:id', requirePermission('user:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
-    const targetId = Number(req.params.id);
-    if (!Number.isFinite(targetId) || targetId <= 0) {
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
       res.status(400).json({ detail: 'Invalid user ID.' });
       return;
     }
@@ -1440,7 +1612,7 @@ export function createUsersRouter(db: DbClient) {
       reason,
       deletedAt,
     });
-  });
+  }));
 
   return router;
 }

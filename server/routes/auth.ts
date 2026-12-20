@@ -805,7 +805,16 @@ export function createAuthRouter(db: DbClient) {
     const now = new Date().toISOString();
     const passwordHash = hashPassword(cleanPassword);
 
-    await db.transaction(async (tx) => {
+    const activated = await db.transaction(async (tx) => {
+      const invUpdate = await tx.execute(
+        `UPDATE user_invitations
+         SET status = 'ACTIVATED', username = $1, activated_at = $2, updated_at = $2
+         WHERE id = $3 AND status IN ('PENDING','SENT','FAILED') AND activated_at IS NULL AND revoked_at IS NULL`,
+        [desiredUsername, now, inv.id]
+      );
+      if (invUpdate.rowCount === 0) {
+        return false;
+      }
       await tx.execute(
         `UPDATE users
          SET username = $1, password_hash = $2, is_active = 1, must_change_password = 0,
@@ -815,17 +824,17 @@ export function createAuthRouter(db: DbClient) {
       );
       await tx.execute(
         `UPDATE user_invitations
-         SET status = 'ACTIVATED', username = $1, activated_at = $2, updated_at = $2
-         WHERE id = $3`,
-        [desiredUsername, now, inv.id]
-      );
-      await tx.execute(
-        `UPDATE user_invitations
          SET status = 'REVOKED', revoked_at = $1, updated_at = $1
          WHERE user_id = $2 AND id <> $3 AND status IN ('PENDING','SENT','FAILED')`,
         [now, inv.user_id, inv.id]
       );
+      return true;
     });
+
+    if (!activated) {
+      res.status(409).json({ detail: 'This invitation link has already been used or revoked.' });
+      return;
+    }
 
     await recordAuditLog(db, {
       actorUserId: inv.user_id,

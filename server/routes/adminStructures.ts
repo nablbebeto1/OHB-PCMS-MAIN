@@ -18,6 +18,7 @@ import {
   resolveBundledNewStructureCsvPath,
   setAdminStructurePerspective,
 } from '../services/adminStructureService.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 import { buildNewUnitScopeSql, normalizeLookupToken } from '../utils/newOromiaScope.ts';
 
 const csvUpload = multer({
@@ -45,12 +46,12 @@ export function createAdminStructuresRouter(db: DbClient) {
   router.use(requireAuth);
 
   // 0. Exclusive NEW_OROMIA administrative structure perspective
-  router.get('/perspective', async (_req: Request, res: Response) => {
+  router.get('/perspective', asyncHandler(async (_req: Request, res: Response) => {
     const state = await getAdminStructurePerspective(db);
     res.json({ ...state, perspective: 'NEW', structureCode: 'NEW_OROMIA', lockedToNew: true });
-  });
+  }));
 
-  router.put('/perspective', requirePermission('campaign:manage'), async (req: Request, res: Response) => {
+  router.put('/perspective', requirePermission('campaign:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const saved = await setAdminStructurePerspective(db, 'NEW', actor.id);
     await recordAuditLog(db, {
@@ -62,10 +63,10 @@ export function createAdminStructuresRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true, ...saved, structureCode: 'NEW_OROMIA', lockedToNew: true });
-  });
+  }));
 
   // 1. Overview of New & Old Oromia Administrative Structures
-  router.get('/', async (_req: Request, res: Response) => {
+  router.get('/', asyncHandler(async (_req: Request, res: Response) => {
     const structures = await db.query<{
       id: number;
       code: string;
@@ -137,10 +138,10 @@ export function createAdminStructuresRouter(db: DbClient) {
     }
 
     res.json({ structures: enriched });
-  });
+  }));
 
   // 2. Super Admin comparison, duplicate check, and controlled mapping workspace
-  router.get('/compare', requireSuperAdmin, async (_req: Request, res: Response) => {
+  router.get('/compare', requireSuperAdmin, asyncHandler(async (_req: Request, res: Response) => {
     const newStruct = await db.queryOne<{ id: number; name: string }>(
       `SELECT id, name FROM administrative_structures WHERE code = 'NEW_OROMIA'`
     );
@@ -267,10 +268,10 @@ export function createAdminStructuresRouter(db: DbClient) {
       oldWoredas,
       unmappedOldWoredas,
     });
-  });
+  }));
 
   // 3. Import history for administrative structures (Super Admin only)
-  router.get('/imports', requireSuperAdmin, async (_req: Request, res: Response) => {
+  router.get('/imports', requireSuperAdmin, asyncHandler(async (_req: Request, res: Response) => {
     const history = await db.query(
       `SELECT h.*, s.code AS structure_code, s.name AS structure_name,
               COALESCE(u.full_name, 'System Seed') AS imported_by_name
@@ -280,14 +281,14 @@ export function createAdminStructuresRouter(db: DbClient) {
        ORDER BY h.created_at DESC, h.id DESC LIMIT 30`
     );
     res.json({ history });
-  });
+  }));
 
   // 4. Validate New Oromia Structure CSV (without mutating DB)
   router.post(
     '/new/validate',
     requireSuperAdmin,
     csvUpload.single('file'),
-    async (req: Request, res: Response) => {
+    asyncHandler(async (req: Request, res: Response) => {
       let rawCsv = '';
       let fileName = NEW_OROMIA_CSV_FILENAME;
       if (req.file) {
@@ -311,7 +312,7 @@ export function createAdminStructuresRouter(db: DbClient) {
         validation: summary,
         previewRows: rows.slice(0, 30),
       });
-    }
+    })
   );
 
   // 5. Import / Re-import New Oromia Structure CSV (preserves historical Old structure & confirmed mappings)
@@ -319,7 +320,7 @@ export function createAdminStructuresRouter(db: DbClient) {
     '/new/import',
     requireSuperAdmin,
     csvUpload.single('file'),
-    async (req: Request, res: Response) => {
+    asyncHandler(async (req: Request, res: Response) => {
       const actor = req.authUser!;
       let rawCsv = '';
       let fileName = NEW_OROMIA_CSV_FILENAME;
@@ -365,11 +366,11 @@ export function createAdminStructuresRouter(db: DbClient) {
       }
 
       res.json({ ok: true, ...result });
-    }
+    })
   );
 
   // 6. Controlled Mapping Save (explicit Super Admin review; never fuzzy auto-links)
-  router.put('/mappings', requireSuperAdmin, async (req: Request, res: Response) => {
+  router.put('/mappings', requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const { mappings } = req.body ?? {};
     if (!Array.isArray(mappings) || mappings.length === 0) {
@@ -452,10 +453,10 @@ export function createAdminStructuresRouter(db: DbClient) {
     });
 
     res.json({ ok: true, updatedCount });
-  });
+  }));
 
   // 7. Hierarchy listing for either NEW or OLD administrative structure
-  router.get('/:code/hierarchy', async (req: Request, res: Response) => {
+  router.get('/:code/hierarchy', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const canonicalCode = normalizeStructureCode(String(req.params.code || ''));
     if (!canonicalCode) {
@@ -574,7 +575,7 @@ export function createAdminStructuresRouter(db: DbClient) {
     ).sort((a, b) => a.fullName.localeCompare(b.fullName));
 
     res.json({ structure, units, zoneTownCities, administrations });
-  });
+  }));
 
   return router;
 }

@@ -34,6 +34,7 @@ interface PublicSmtpConfig {
   connectionTimeoutSec: number;
   validateCertificates: boolean;
   isEnabled: boolean;
+  source?: 'DATABASE' | 'ENVIRONMENT' | 'NONE';
   lastTestedAt: string | null;
   lastTestStatus: string | null;
   lastTestMessage: string | null;
@@ -628,6 +629,12 @@ export function SmtpSettingsPage({ campaign }: Props) {
             <ShieldCheck className="h-3.5 w-3.5" />
             <span>{savedConfig?.isEnabled ? 'SMTP Delivery: ACTIVE' : 'SMTP Delivery: DISABLED'}</span>
           </div>
+          {savedConfig?.source === 'ENVIRONMENT' && (
+            <div className="px-3 py-1.5 rounded border border-[#3A99CF]/40 bg-[#3A99CF]/10 text-[#485EA9] font-medium inline-flex items-center gap-1.5">
+              <Server className="h-3.5 w-3.5" />
+              <span>Loaded from Server Env Vars</span>
+            </div>
+          )}
           {savedConfig?.hasPassword && (
             <div className="px-3 py-1.5 rounded border border-slate-200 bg-[#F5F7FA] text-slate-700 font-medium inline-flex items-center gap-1.5">
               <Lock className="h-3.5 w-3.5 text-[#3A99CF]" />

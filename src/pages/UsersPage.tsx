@@ -34,14 +34,27 @@ interface GeoAssignmentRow {
   settlement_name: string | null;
 }
 
+interface RawNewOromiaUnit {
+  id: number | string;
+  zone_town_city?: string;
+  zoneTownCity?: string;
+  administration?: string;
+  administration_full_name?: string;
+  administrationFullName?: string;
+  woreda_name?: string;
+  woredaName?: string;
+  mapped_old_woreda_id?: number | null;
+  old_woreda_id?: number | null;
+  oldWoredaId?: number | null;
+}
+
 interface NewOromiaUnit {
   id: number;
   zone_town_city: string;
   administration: string;
   administration_full_name: string;
   woreda_name: string;
-  mapped_old_woreda_id?: number | null;
-  old_woreda_id?: number | null;
+  old_woreda_id: number | null;
 }
 
 interface InvitationSummary {
@@ -79,12 +92,383 @@ interface RoleRow {
   description: string;
   is_read_only: number;
   permission_count: number;
+  permissions?: string[];
 }
 
 type ScopeLevel = 'NATIONAL' | 'REGION' | 'ZONE' | 'ADMINISTRATION' | 'WOREDA';
 
+interface AssignmentDraft {
+  key: string;
+  regionName: string;
+  zoneTownCity: string;
+  administration: string;
+  unitId: number;
+  zoneSearch: string;
+  adminSearch: string;
+  woredaSearch: string;
+}
+
+const ROLE_RANK: Record<string, number> = {
+  SUPER_ADMIN: 100,
+  REGIONAL_ADMIN: 90,
+  REGIONAL_COORDINATOR: 80,
+  ZONE_COORDINATOR: 70,
+  WOREDA_ADMIN: 60,
+  VACCINE_LOGISTICS_OFFICER: 40,
+  SURVEILLANCE_OFFICER: 40,
+  SECURITY_MONITORING_OFFICER: 40,
+  SOCIAL_MOBILIZATION_OFFICER: 40,
+  DATA_ENTRY_OFFICER: 30,
+  AUDITOR: 20,
+  COMMAND_ROOM_VIEWER: 10,
+};
+
+let draftKeySeq = 1;
+function makeDraft(partial: Partial<AssignmentDraft> = {}): AssignmentDraft {
+  return {
+    key: `geo-${draftKeySeq++}`,
+    regionName: partial.regionName ?? 'Oromia',
+    zoneTownCity: partial.zoneTownCity ?? '',
+    administration: partial.administration ?? '',
+    unitId: partial.unitId ?? 0,
+    zoneSearch: '',
+    adminSearch: '',
+    woredaSearch: '',
+  };
+}
+
 function norm(v: string | null | undefined): string {
   return String(v || '').trim().toLowerCase();
+}
+
+function normalizeUnit(raw: RawNewOromiaUnit): NewOromiaUnit {
+  const zone = String(raw.zone_town_city ?? raw.zoneTownCity ?? '').trim();
+  const admin = String(raw.administration ?? '').trim();
+  const adminFull = String(raw.administration_full_name ?? raw.administrationFullName ?? admin).trim();
+  const woreda = String(raw.woreda_name ?? raw.woredaName ?? '').trim();
+  return {
+    id: Number(raw.id),
+    zone_town_city: zone,
+    administration: admin,
+    administration_full_name: adminFull,
+    woreda_name: woreda,
+    old_woreda_id: raw.mapped_old_woreda_id ?? raw.old_woreda_id ?? raw.oldWoredaId ?? null,
+  };
+}
+
+function canRoleUseMultipleAssignments(roleCode: string, scopeLevel: ScopeLevel): boolean {
+  if (scopeLevel === 'NATIONAL' || scopeLevel === 'REGION') return false;
+  if (roleCode === 'DATA_ENTRY_OFFICER') return false;
+  return true;
+}
+
+interface GeoBuilderProps {
+  units: NewOromiaUnit[];
+  scopeLevel: ScopeLevel;
+  onScopeLevelChange: (next: ScopeLevel) => void;
+  drafts: AssignmentDraft[];
+  onDraftsChange: (next: AssignmentDraft[]) => void;
+  canAssignNational: boolean;
+  canAssignRegion: boolean;
+  allowMultiple: boolean;
+}
+
+function GeoAssignmentBuilder({
+  units,
+  scopeLevel,
+  onScopeLevelChange,
+  drafts,
+  onDraftsChange,
+  canAssignNational,
+  canAssignRegion,
+  allowMultiple,
+}: GeoBuilderProps) {
+  const allZones = useMemo(
+    () => Array.from(new Set(units.map((u) => u.zone_town_city).filter(Boolean))).sort((a, b) => a.localeCompare(b)),
+    [units]
+  );
+
+  function updateDraft(key: string, patch: Partial<AssignmentDraft>) {
+    onDraftsChange(drafts.map((d) => (d.key === key ? { ...d, ...patch } : d)));
+  }
+
+  function removeDraft(key: string) {
+    if (drafts.length <= 1) return;
+    onDraftsChange(drafts.filter((d) => d.key !== key));
+  }
+
+  function addDraft() {
+    onDraftsChange([...drafts, makeDraft()]);
+  }
+
+  return (
+    <div className="border-t border-slate-200 pt-3 space-y-3 text-xs">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="flex-1 min-w-[200px]">
+          <label className="block font-medium text-slate-700 mb-1">Access Scope Level</label>
+          <select
+            value={scopeLevel}
+            onChange={(e) => {
+              const nextScope = e.target.value as ScopeLevel;
+              onScopeLevelChange(nextScope);
+              // Clear invalid selections when scope level changes
+              if (nextScope === 'NATIONAL' || nextScope === 'REGION') {
+                onDraftsChange([makeDraft({ regionName: 'Oromia' })]);
+              } else if (nextScope === 'ZONE') {
+                onDraftsChange(
+                  drafts.slice(0, allowMultiple ? drafts.length : 1).map((d) => ({
+                    ...d,
+                    administration: '',
+                    unitId: 0,
+                    adminSearch: '',
+                    woredaSearch: '',
+                  }))
+                );
+              } else if (nextScope === 'ADMINISTRATION') {
+                onDraftsChange(
+                  drafts.slice(0, allowMultiple ? drafts.length : 1).map((d) => ({
+                    ...d,
+                    unitId: 0,
+                    woredaSearch: '',
+                  }))
+                );
+              } else {
+                onDraftsChange(drafts.slice(0, allowMultiple ? drafts.length : 1));
+              }
+            }}
+            className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+          >
+            {canAssignNational && <option value="NATIONAL">National / Global (All Oromia)</option>}
+            {canAssignRegion && <option value="REGION">Region (Oromia)</option>}
+            <option value="ZONE">Zone / Town / City</option>
+            <option value="ADMINISTRATION">Administration</option>
+            <option value="WOREDA">Woreda</option>
+          </select>
+        </div>
+
+        <div className="text-[11px] text-slate-500">
+          Authoritative Structure: <strong className="text-[#485EA9]">New Oromia ({units.length} units)</strong>
+        </div>
+      </div>
+
+      {scopeLevel === 'NATIONAL' && (
+        <div className="p-2.5 bg-[#F5F7FA] border border-slate-200 rounded text-slate-700">
+          Full regional/national oversight across all Zones, Towns, Cities, Administrations, and Woredas.
+        </div>
+      )}
+
+      {scopeLevel === 'REGION' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">1. Region</label>
+            <select
+              value={drafts[0]?.regionName || 'Oromia'}
+              onChange={(e) => updateDraft(drafts[0].key, { regionName: e.target.value, zoneTownCity: '', administration: '', unitId: 0 })}
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+            >
+              <option value="Oromia">Oromia Region</option>
+            </select>
+          </div>
+          <div className="flex items-end text-[11px] text-slate-600 pb-1.5">
+            Covers all current New Oromia administrative units in Oromia Region.
+          </div>
+        </div>
+      )}
+
+      {(scopeLevel === 'ZONE' || scopeLevel === 'ADMINISTRATION' || scopeLevel === 'WOREDA') && (
+        <div className="space-y-3">
+          {units.length === 0 ? (
+            <div className="p-3 bg-[#D29441]/10 border border-[#D29441] rounded text-slate-900">
+              No New Oromia administrative units are available within your current geographical scope.
+            </div>
+          ) : (
+            drafts.map((draft, idx) => {
+              const filteredZones = draft.zoneSearch
+                ? allZones.filter((z) => norm(z).includes(norm(draft.zoneSearch)))
+                : allZones;
+
+              const inZoneUnits = draft.zoneTownCity
+                ? units.filter((u) => u.zone_town_city === draft.zoneTownCity)
+                : [];
+              const adminsMap = new Map<string, string>();
+              for (const u of inZoneUnits) {
+                if (!adminsMap.has(u.administration)) {
+                  adminsMap.set(u.administration, u.administration_full_name || u.administration);
+                }
+              }
+              const allAdmins = Array.from(adminsMap.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+              const filteredAdmins = draft.adminSearch
+                ? allAdmins.filter(([code, full]) => norm(`${code} ${full}`).includes(norm(draft.adminSearch)))
+                : allAdmins;
+
+              const inAdminUnits =
+                draft.zoneTownCity && draft.administration
+                  ? inZoneUnits.filter((u) => u.administration === draft.administration)
+                  : [];
+              const filteredWoredas = draft.woredaSearch
+                ? inAdminUnits.filter((u) => norm(u.woreda_name).includes(norm(draft.woredaSearch)))
+                : inAdminUnits;
+
+              return (
+                <div key={draft.key} className="p-3 bg-[#F5F7FA] border border-slate-200 rounded space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-[#485EA9] uppercase">
+                      Assignment {drafts.length > 1 ? `#${idx + 1}` : ''} (Region → Zone/Town/City{scopeLevel !== 'ZONE' ? ' → Administration' : ''}{scopeLevel === 'WOREDA' ? ' → Woreda' : ''})
+                    </span>
+                    {drafts.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => removeDraft(draft.key)}
+                        className="inline-flex items-center gap-1 text-[11px] font-bold text-[#D29441] hover:underline"
+                      >
+                        <X className="h-3 w-3" />
+                        <span>Remove</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {/* Level 1: Region */}
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">1. Region</label>
+                      <select
+                        value={draft.regionName}
+                        onChange={(e) => {
+                          // Changing Region clears all child selections
+                          updateDraft(draft.key, {
+                            regionName: e.target.value,
+                            zoneTownCity: '',
+                            administration: '',
+                            unitId: 0,
+                            zoneSearch: '',
+                            adminSearch: '',
+                            woredaSearch: '',
+                          });
+                        }}
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                      >
+                        <option value="Oromia">Oromia Region</option>
+                      </select>
+                    </div>
+
+                    {/* Level 2: Zone / Town / City */}
+                    <div className="space-y-1">
+                      <label className="block font-medium text-slate-700">2. Zone / Town / City</label>
+                      <input
+                        type="text"
+                        value={draft.zoneSearch}
+                        onChange={(e) => updateDraft(draft.key, { zoneSearch: e.target.value })}
+                        placeholder="Search zone / town / city..."
+                        className="w-full px-2 py-1 text-[11px] border border-slate-200 rounded bg-white"
+                      />
+                      <select
+                        required
+                        value={draft.zoneTownCity}
+                        onChange={(e) => {
+                          // Changing Zone clears invalid Administration and Woreda selections
+                          updateDraft(draft.key, {
+                            zoneTownCity: e.target.value,
+                            administration: '',
+                            unitId: 0,
+                            adminSearch: '',
+                            woredaSearch: '',
+                          });
+                        }}
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                      >
+                        <option value="">Select Zone / Town / City...</option>
+                        {filteredZones.map((z) => (
+                          <option key={z} value={z}>{z}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {/* Level 3: Administration */}
+                    {(scopeLevel === 'ADMINISTRATION' || scopeLevel === 'WOREDA') && (
+                      <div className="space-y-1">
+                        <label className="block font-medium text-slate-700">3. Administration</label>
+                        <input
+                          type="text"
+                          value={draft.adminSearch}
+                          disabled={!draft.zoneTownCity}
+                          onChange={(e) => updateDraft(draft.key, { adminSearch: e.target.value })}
+                          placeholder={draft.zoneTownCity ? 'Search administration...' : 'Select zone first'}
+                          className="w-full px-2 py-1 text-[11px] border border-slate-200 rounded bg-white disabled:bg-slate-100"
+                        />
+                        <select
+                          required
+                          disabled={!draft.zoneTownCity}
+                          value={draft.administration}
+                          onChange={(e) => {
+                            // Changing Administration clears invalid Woreda selection
+                            updateDraft(draft.key, {
+                              administration: e.target.value,
+                              unitId: 0,
+                              woredaSearch: '',
+                            });
+                          }}
+                          className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white disabled:bg-slate-100"
+                        >
+                          <option value="">
+                            {draft.zoneTownCity ? `Select Administration (${filteredAdmins.length})...` : 'Select Zone / Town / City first'}
+                          </option>
+                          {filteredAdmins.map(([code, full]) => (
+                            <option key={code} value={code}>{full}</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {/* Level 4: Woreda */}
+                    {scopeLevel === 'WOREDA' && (
+                      <div className="space-y-1">
+                        <label className="block font-medium text-slate-700">4. Woreda</label>
+                        <input
+                          type="text"
+                          value={draft.woredaSearch}
+                          disabled={!draft.administration}
+                          onChange={(e) => updateDraft(draft.key, { woredaSearch: e.target.value })}
+                          placeholder={draft.administration ? 'Search woreda...' : 'Select administration first'}
+                          className="w-full px-2 py-1 text-[11px] border border-slate-200 rounded bg-white disabled:bg-slate-100"
+                        />
+                        <select
+                          required
+                          disabled={!draft.administration}
+                          value={draft.unitId}
+                          onChange={(e) => updateDraft(draft.key, { unitId: Number(e.target.value) })}
+                          className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white disabled:bg-slate-100"
+                        >
+                          <option value={0}>
+                            {draft.administration ? `Select Woreda (${filteredWoredas.length})...` : 'Select Administration first'}
+                          </option>
+                          {filteredWoredas.map((u) => (
+                            <option key={u.id} value={u.id}>
+                              {u.woreda_name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+
+          {allowMultiple && units.length > 0 && (
+            <button
+              type="button"
+              onClick={addDraft}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border border-[#3A99CF] text-[#485EA9] rounded hover:bg-[#3A99CF]/10 font-bold text-[11px]"
+            >
+              <Plus className="h-3 w-3" />
+              <span>Add Another {scopeLevel === 'ZONE' ? 'Zone / Town / City' : scopeLevel === 'ADMINISTRATION' ? 'Administration' : 'Woreda'}</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneItem[]; woredas: WoredaItem[] }) {
@@ -111,10 +495,7 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
   const [roleCode, setRoleCode] = useState('DATA_ENTRY_OFFICER');
   const [roleSearch, setRoleSearch] = useState('');
   const [scopeLevel, setScopeLevel] = useState<ScopeLevel>('WOREDA');
-  const [geoSearch, setGeoSearch] = useState('');
-  const [selectedZone, setSelectedZone] = useState('');
-  const [selectedAdmin, setSelectedAdmin] = useState('');
-  const [selectedUnitId, setSelectedUnitId] = useState<number>(0);
+  const [createDrafts, setCreateDrafts] = useState<AssignmentDraft[]>([makeDraft()]);
 
   // Invitation History Detail Modal State
   const [inspectingInviteUser, setInspectingInviteUser] = useState<{
@@ -137,10 +518,7 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
   const [editRoleCode, setEditRoleCode] = useState<string>('');
   const [editRoleSearch, setEditRoleSearch] = useState('');
   const [editScopeLevel, setEditScopeLevel] = useState<ScopeLevel>('WOREDA');
-  const [editGeoSearch, setEditGeoSearch] = useState('');
-  const [editZone, setEditZone] = useState('');
-  const [editAdmin, setEditAdmin] = useState('');
-  const [editUnitId, setEditUnitId] = useState<number>(0);
+  const [editDrafts, setEditDrafts] = useState<AssignmentDraft[]>([makeDraft()]);
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Permanent Delete User Modal State
@@ -156,11 +534,11 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
       const [uRes, rRes, gRes] = await Promise.all([
         apiRequest<{ users: UserRow[] }>('/users'),
         apiRequest<{ roles: RoleRow[] }>('/users/roles'),
-        apiRequest<{ units: NewOromiaUnit[] }>('/geography/hierarchy'),
+        apiRequest<{ units: RawNewOromiaUnit[] }>('/geography/hierarchy'),
       ]);
       setUsers(uRes.users || []);
       setRoles(rRes.roles || []);
-      setUnits(gRes.units || []);
+      setUnits((gRes.units || []).map(normalizeUnit).filter((u) => Number.isFinite(u.id) && u.id > 0 && u.zone_town_city));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to load user directory.');
     } finally {
@@ -172,56 +550,15 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
     loadUsersAndGeo();
   }, [loadUsersAndGeo]);
 
-  // Helper: dependent NEW_OROMIA options filtered by optional partial search
-  const computeGeoOptions = useCallback(
-    (zoneVal: string, adminVal: string, q: string) => {
-      const nq = norm(q);
-      const matchingUnits = nq
-        ? units.filter((u) =>
-            norm(`${u.zone_town_city} ${u.administration} ${u.administration_full_name} ${u.woreda_name}`).includes(nq)
-          )
-        : units;
-
-      const zonesList = Array.from(new Set(matchingUnits.map((u) => u.zone_town_city))).sort((a, b) => a.localeCompare(b));
-      const inZone = zoneVal ? matchingUnits.filter((u) => u.zone_town_city === zoneVal) : matchingUnits;
-      const adminsMap = new Map<string, string>();
-      for (const u of inZone) {
-        if (!adminsMap.has(u.administration)) {
-          adminsMap.set(u.administration, u.administration_full_name || u.administration);
-        }
-      }
-      const adminsList = Array.from(adminsMap.entries()).sort((a, b) => a[1].localeCompare(b[1]));
-      const inAdmin = adminVal ? inZone.filter((u) => u.administration === adminVal) : inZone;
-
-      return { zonesList, adminsList, woredasList: inAdmin };
-    },
-    [units]
-  );
-
-  const createGeo = useMemo(
-    () => computeGeoOptions(selectedZone, selectedAdmin, geoSearch),
-    [computeGeoOptions, selectedZone, selectedAdmin, geoSearch]
-  );
-
-  const editGeo = useMemo(
-    () => computeGeoOptions(editZone, editAdmin, editGeoSearch),
-    [computeGeoOptions, editZone, editAdmin, editGeoSearch]
-  );
-
-  // Filter roles actor is authorized to assign
+  // Filter roles actor is authorized to assign (strict rank hierarchy matching server)
   const assignableRoles = useMemo(
     () =>
       roles.filter((r) => {
         if (currentUser?.roleCode === 'SUPER_ADMIN') return true;
         if (r.code === 'SUPER_ADMIN') return false;
-        if (currentUser?.roleCode === 'REGIONAL_COORDINATOR' && r.code === 'REGIONAL_ADMIN') return false;
-        if (
-          currentUser?.roleCode === 'WOREDA_ADMIN' &&
-          ['REGIONAL_ADMIN', 'REGIONAL_COORDINATOR', 'ZONE_COORDINATOR'].includes(r.code)
-        ) {
-          return false;
-        }
-        return true;
+        const actorRank = ROLE_RANK[currentUser?.roleCode || ''] ?? 0;
+        const targetRank = ROLE_RANK[r.code] ?? 999;
+        return targetRank < actorRank;
       }),
     [roles, currentUser?.roleCode]
   );
@@ -242,12 +579,18 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
     currentUser?.roleCode === 'SUPER_ADMIN' ||
     (currentUser?.roleCode === 'REGIONAL_ADMIN' && currentUser.assignments.some((a) => a.scope_level === 'NATIONAL'));
 
+  const canAssignRegion =
+    canAssignNational ||
+    Boolean(currentUser?.assignments.some((a) => a.scope_level === 'REGION'));
+
   function canActorManageUser(target: UserRow): boolean {
     if (!hasPermission('user:manage')) return false;
     if (target.id === currentUser?.id) return false;
-    if (target.role_code === 'SUPER_ADMIN' && currentUser?.roleCode !== 'SUPER_ADMIN') return false;
-    if (target.role_code === 'REGIONAL_ADMIN' && currentUser?.roleCode === 'REGIONAL_COORDINATOR') return false;
-    return true;
+    if (currentUser?.roleCode === 'SUPER_ADMIN') return true;
+    if (target.role_code === 'SUPER_ADMIN') return false;
+    const actorRank = ROLE_RANK[currentUser?.roleCode || ''] ?? 0;
+    const targetRank = ROLE_RANK[target.role_code] ?? 999;
+    return targetRank < actorRank;
   }
 
   function formatAssignmentText(a: GeoAssignmentRow): string {
@@ -275,45 +618,72 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
     });
   }, [users, directorySearch]);
 
-  function buildAssignmentPayload(
+  function buildAssignmentsPayload(
     lvl: ScopeLevel,
-    zoneVal: string,
-    adminVal: string,
-    unitIdVal: number
-  ) {
-    if (lvl === 'NATIONAL') return [{ scopeLevel: 'NATIONAL' }];
-    if (lvl === 'REGION') return [{ scopeLevel: 'REGION', regionId: 1 }];
-    if (lvl === 'ZONE') {
-      return [{ scopeLevel: 'ZONE', zoneTownCity: zoneVal }];
-    }
-    if (lvl === 'ADMINISTRATION') {
-      const match = units.find((u) => u.administration === adminVal && (!zoneVal || u.zone_town_city === zoneVal));
-      return [
-        {
+    drafts: AssignmentDraft[]
+  ): { ok: true; payload: Array<Record<string, unknown>> } | { ok: false; error: string } {
+    if (lvl === 'NATIONAL') return { ok: true, payload: [{ scopeLevel: 'NATIONAL' }] };
+    if (lvl === 'REGION') return { ok: true, payload: [{ scopeLevel: 'REGION', regionId: 1 }] };
+
+    const out: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < drafts.length; i++) {
+      const d = drafts[i];
+      if (!d.zoneTownCity) {
+        return { ok: false, error: `Please select a Zone / Town / City for assignment #${i + 1}.` };
+      }
+      if (lvl === 'ZONE') {
+        out.push({ scopeLevel: 'ZONE', zoneTownCity: d.zoneTownCity });
+        continue;
+      }
+      if (!d.administration) {
+        return { ok: false, error: `Please select an Administration under "${d.zoneTownCity}" for assignment #${i + 1}.` };
+      }
+      const matchAdmin = units.find((u) => u.zone_town_city === d.zoneTownCity && u.administration === d.administration);
+      if (!matchAdmin) {
+        return { ok: false, error: `Selected Administration does not belong to "${d.zoneTownCity}". Please re-select.` };
+      }
+      if (lvl === 'ADMINISTRATION') {
+        out.push({
           scopeLevel: 'ADMINISTRATION',
-          zoneTownCity: match?.zone_town_city || zoneVal,
-          administration: match?.administration || adminVal,
-        },
-      ];
-    }
-    const unit = units.find((u) => u.id === unitIdVal);
-    return [
-      {
+          zoneTownCity: matchAdmin.zone_town_city,
+          administration: matchAdmin.administration,
+        });
+        continue;
+      }
+      if (!d.unitId) {
+        return { ok: false, error: `Please select a Woreda under "${matchAdmin.administration_full_name}" for assignment #${i + 1}.` };
+      }
+      const matchUnit = units.find(
+        (u) => u.id === d.unitId && u.zone_town_city === d.zoneTownCity && u.administration === d.administration
+      );
+      if (!matchUnit) {
+        return { ok: false, error: `Selected Woreda does not match parent Zone and Administration. Please re-select.` };
+      }
+      out.push({
         scopeLevel: 'WOREDA',
-        administrativeUnitId: unit?.id ?? unitIdVal,
-        zoneTownCity: unit?.zone_town_city || zoneVal,
-        administration: unit?.administration || adminVal,
-      },
-    ];
+        administrativeUnitId: matchUnit.id,
+        zoneTownCity: matchUnit.zone_town_city,
+        administration: matchUnit.administration,
+      });
+    }
+    if (out.length === 0) {
+      return { ok: false, error: 'At least one geographical assignment is required.' };
+    }
+    return { ok: true, payload: out };
   }
 
   async function handleCreateUser(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
     setMessage(null);
-    setCreatingInvite(true);
-    const assignments = buildAssignmentPayload(scopeLevel, selectedZone, selectedAdmin, selectedUnitId);
 
+    const built = buildAssignmentsPayload(scopeLevel, createDrafts);
+    if (!built.ok) {
+      setError(built.error);
+      return;
+    }
+
+    setCreatingInvite(true);
     try {
       const res = await apiRequest<{
         id: number;
@@ -330,7 +700,7 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
           phoneNumber: phone.trim() || null,
           roleCode,
           expirationHours,
-          assignments,
+          assignments: built.payload,
         }),
       });
       const createdName = username.trim();
@@ -341,14 +711,14 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
       setFullName('');
       setPhone('');
       setRoleSearch('');
-      setGeoSearch('');
+      setCreateDrafts([makeDraft()]);
       if (res.emailSent) {
         setMessage(
           `Invitation created and sent to ${createdEmail} for "${createdName}". Account stays inactive until they activate via link (expires ${new Date(res.expiresAt).toLocaleString()}).`
         );
       } else {
         setError(
-          `User "${createdName}" created in Pending state, but the email could not be sent (${res.emailError || 'SMTP delivery failed'}). Verify SMTP settings and click "Resend Invite".`
+          `User "${createdName}" created in Pending state, but the email could not be sent (${res.emailError || 'SMTP delivery failed'}). Configure SMTP and click "Resend" to retry.`
         );
       }
       await loadUsersAndGeo();
@@ -419,46 +789,61 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
     setError(null);
     setMessage(null);
     setEditRoleSearch('');
-    setEditGeoSearch('');
-    const first = u.assignments[0];
-    const rawLevel = String(first?.scope_level || 'WOREDA');
+
+    const rawLevel = String(u.assignments[0]?.scope_level || 'WOREDA');
     const initScope: ScopeLevel = (
       ['NATIONAL', 'REGION', 'ZONE', 'ADMINISTRATION', 'WOREDA'].includes(rawLevel) ? rawLevel : 'WOREDA'
     ) as ScopeLevel;
 
-    const unitMatch =
-      (first?.administrative_unit_id ? units.find((item) => item.id === Number(first.administrative_unit_id)) : undefined) ||
-      units[0];
-
-    const initZone = first?.zone_town_city || unitMatch?.zone_town_city || '';
-    const initAdmin =
-      first?.administration ||
-      units.find((item) => !initZone || item.zone_town_city === initZone)?.administration ||
-      '';
-    const initUnitId =
-      (first?.administrative_unit_id ? Number(first.administrative_unit_id) : 0) ||
-      units.find((item) => (!initZone || item.zone_town_city === initZone) && (!initAdmin || item.administration === initAdmin))?.id ||
-      0;
+    const mappedDrafts =
+      initScope === 'NATIONAL' || initScope === 'REGION' || u.assignments.length === 0
+        ? [makeDraft({ regionName: 'Oromia' })]
+        : u.assignments
+            .filter((a) => a.scope_level === initScope)
+            .map((a) => {
+              const unitMatch = a.administrative_unit_id
+                ? units.find((item) => item.id === Number(a.administrative_unit_id))
+                : undefined;
+              const z = unitMatch?.zone_town_city || a.zone_town_city || '';
+              const validZone = units.some((item) => item.zone_town_city === z) ? z : '';
+              const adm = unitMatch?.administration || a.administration || '';
+              const validAdmin =
+                validZone && units.some((item) => item.zone_town_city === validZone && item.administration === adm)
+                  ? adm
+                  : '';
+              const validUnitId =
+                initScope === 'WOREDA' && unitMatch && validZone && validAdmin ? unitMatch.id : 0;
+              return makeDraft({
+                regionName: 'Oromia',
+                zoneTownCity: validZone,
+                administration: initScope === 'ZONE' ? '' : validAdmin,
+                unitId: validUnitId,
+              });
+            });
 
     setEditingUser(u);
     setEditRoleCode(u.role_code);
     setEditScopeLevel(initScope);
-    setEditZone(initZone);
-    setEditAdmin(initAdmin);
-    setEditUnitId(initUnitId);
+    setEditDrafts(mappedDrafts.length > 0 ? mappedDrafts : [makeDraft()]);
   }
 
   async function handleSaveRoleAndGeo(e: React.FormEvent) {
     e.preventDefault();
     if (!editingUser) return;
-    setSavingEdit(true);
     setError(null);
     setMessage(null);
+
+    const built = buildAssignmentsPayload(editScopeLevel, editDrafts);
+    if (!built.ok) {
+      setError(built.error);
+      return;
+    }
+
+    setSavingEdit(true);
     try {
-      const assignments = buildAssignmentPayload(editScopeLevel, editZone, editAdmin, editUnitId);
       await apiRequest(`/users/${editingUser.id}`, {
         method: 'PUT',
-        body: JSON.stringify({ roleCode: editRoleCode, assignments }),
+        body: JSON.stringify({ roleCode: editRoleCode, assignments: built.payload }),
       });
       setMessage(`Updated role and New Oromia assignment for ${editingUser.full_name} (${editingUser.username}).`);
       setEditingUser(null);
@@ -546,12 +931,11 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
           <button
             type="button"
             onClick={() => {
-              const firstUnit = units[0];
-              setSelectedZone(firstUnit?.zone_town_city || '');
-              setSelectedAdmin(firstUnit?.administration || '');
-              setSelectedUnitId(firstUnit?.id || 0);
+              setError(null);
+              setMessage(null);
               setRoleSearch('');
-              setGeoSearch('');
+              setCreateDrafts([makeDraft({ regionName: 'Oromia' })]);
+              setScopeLevel('WOREDA');
               if (assignableRoles.length > 0 && !assignableRoles.some((r) => r.code === roleCode)) {
                 setRoleCode(assignableRoles[0].code);
               }
@@ -565,8 +949,16 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
         )}
       </div>
 
-      {error && <div className="p-3 bg-[#D29441]/10 border border-[#D29441] rounded text-xs text-slate-900">{error}</div>}
-      {message && <div className="p-3 bg-[#3A99CF]/10 border border-[#3A99CF] rounded text-xs text-[#485EA9] font-medium">{message}</div>}
+      {error && (
+        <div role="alert" className="p-3 bg-[#D29441]/10 border border-[#D29441] rounded text-xs text-slate-900">
+          {error}
+        </div>
+      )}
+      {message && (
+        <div className="p-3 bg-[#3A99CF]/10 border border-[#3A99CF] rounded text-xs text-[#485EA9] font-medium">
+          {message}
+        </div>
+      )}
 
       {resetTokenBanner && (
         <div className="p-3.5 bg-[#D29441]/10 border border-[#D29441] rounded text-xs text-slate-900 flex items-center justify-between gap-4">
@@ -626,7 +1018,7 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
                 {filteredUsers.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-6 px-3 text-center text-slate-500">
-                      No users match "{directorySearch}".
+                      {directorySearch ? `No users match "${directorySearch}".` : 'No users found within your assigned scope.'}
                     </td>
                   </tr>
                 ) : (
@@ -793,24 +1185,32 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
       {/* Invite User Modal */}
       {showCreate && (
         <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center p-4 z-50">
-          <form onSubmit={handleCreateUser} className="bg-white border border-slate-200 rounded-lg max-w-xl w-full p-5 space-y-3.5 max-h-[90vh] overflow-y-auto">
+          <form onSubmit={handleCreateUser} className="bg-white border border-slate-200 rounded-lg max-w-2xl w-full p-5 space-y-3.5 max-h-[90vh] overflow-y-auto">
             <div>
               <h3 className="text-sm font-bold text-slate-900">Invite Campaign User &amp; Assign New Oromia Geography</h3>
               <p className="text-[11px] text-slate-600 mt-0.5">
-                An official activation link is emailed so the user sets their own password. Assignments follow Region → Zone / Town / City → Administration → Woreda.
+                An official single-use activation link is emailed so the user sets their own password. Assignments follow Region → Zone / Town / City → Administration → Woreda.
               </p>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
                 <input type="text" required value={fullName} onChange={(e) => setFullName(e.target.value)} className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded" />
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Username</label>
-                <input type="text" required value={username} onChange={(e) => setUsername(e.target.value)} className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded" />
+                <input
+                  type="text"
+                  required
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  pattern="[a-zA-Z0-9_.\-]{3,40}"
+                  title="3-40 characters using letters, numbers, dots, underscores, or hyphens"
+                  className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded"
+                />
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Official Email</label>
                 <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded" />
@@ -820,7 +1220,7 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
                 <input type="text" value={phone} onChange={(e) => setPhone(e.target.value)} className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded" />
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-slate-700">Role</label>
                 <input
@@ -830,7 +1230,17 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
                   placeholder="Filter roles..."
                   className="w-full px-2 py-1 text-[11px] border border-slate-200 rounded bg-slate-50"
                 />
-                <select value={roleCode} onChange={(e) => setRoleCode(e.target.value)} className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white">
+                <select
+                  value={roleCode}
+                  onChange={(e) => {
+                    const nextRole = e.target.value;
+                    setRoleCode(nextRole);
+                    if (!canRoleUseMultipleAssignments(nextRole, scopeLevel) && createDrafts.length > 1) {
+                      setCreateDrafts(createDrafts.slice(0, 1));
+                    }
+                  }}
+                  className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
+                >
                   {filteredCreateRoles.map((r) => (
                     <option key={r.code} value={r.code}>{r.name}</option>
                   ))}
@@ -850,108 +1260,16 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
               </div>
             </div>
 
-            <div className="border-t border-slate-200 pt-3 space-y-2.5 text-xs">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Scope Level</label>
-                  <select
-                    value={scopeLevel}
-                    onChange={(e) => setScopeLevel(e.target.value as ScopeLevel)}
-                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                  >
-                    {canAssignNational && <option value="NATIONAL">National / Global</option>}
-                    <option value="REGION">Region (Oromia)</option>
-                    <option value="ZONE">Zone / Town / City</option>
-                    <option value="ADMINISTRATION">Administration</option>
-                    <option value="WOREDA">Woreda</option>
-                  </select>
-                </div>
-                {(scopeLevel === 'ZONE' || scopeLevel === 'ADMINISTRATION' || scopeLevel === 'WOREDA') && (
-                  <div>
-                    <label className="block font-medium text-slate-700 mb-1">Search Places</label>
-                    <input
-                      type="text"
-                      value={geoSearch}
-                      onChange={(e) => setGeoSearch(e.target.value)}
-                      placeholder="Type zone, admin, or woreda..."
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded"
-                    />
-                  </div>
-                )}
-              </div>
-
-              {(scopeLevel === 'ZONE' || scopeLevel === 'ADMINISTRATION' || scopeLevel === 'WOREDA') && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block font-medium text-slate-700 mb-1">Zone / Town / City</label>
-                    <select
-                      required
-                      value={selectedZone}
-                      onChange={(e) => {
-                        const nz = e.target.value;
-                        setSelectedZone(nz);
-                        const nextOpts = computeGeoOptions(nz, '', geoSearch);
-                        const firstAdm = nextOpts.adminsList[0]?.[0] || '';
-                        setSelectedAdmin(firstAdm);
-                        const firstW = units.find((u) => u.zone_town_city === nz && (!firstAdm || u.administration === firstAdm));
-                        setSelectedUnitId(firstW?.id || 0);
-                      }}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                    >
-                      <option value="">Select Zone / Town / City...</option>
-                      {createGeo.zonesList.map((z) => (
-                        <option key={z} value={z}>{z}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {(scopeLevel === 'ADMINISTRATION' || scopeLevel === 'WOREDA') && (
-                    <div>
-                      <label className="block font-medium text-slate-700 mb-1">Administration</label>
-                      <select
-                        required
-                        value={selectedAdmin}
-                        onChange={(e) => {
-                          const na = e.target.value;
-                          setSelectedAdmin(na);
-                          const firstW = units.find(
-                            (u) => (!selectedZone || u.zone_town_city === selectedZone) && u.administration === na
-                          );
-                          setSelectedUnitId(firstW?.id || 0);
-                        }}
-                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                      >
-                        <option value="">Select Administration...</option>
-                        {createGeo.adminsList.map(([code, full]) => (
-                          <option key={code} value={code}>{full}</option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {scopeLevel === 'WOREDA' && (
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">
-                    Woreda ({createGeo.woredasList.length} matching selected parent)
-                  </label>
-                  <select
-                    required
-                    value={selectedUnitId}
-                    onChange={(e) => setSelectedUnitId(Number(e.target.value))}
-                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                  >
-                    <option value={0}>Select Woreda...</option>
-                    {createGeo.woredasList.map((u) => (
-                      <option key={u.id} value={u.id}>
-                        {u.woreda_name} ({u.administration_full_name})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-            </div>
+            <GeoAssignmentBuilder
+              units={units}
+              scopeLevel={scopeLevel}
+              onScopeLevelChange={setScopeLevel}
+              drafts={createDrafts}
+              onDraftsChange={setCreateDrafts}
+              canAssignNational={canAssignNational}
+              canAssignRegion={canAssignRegion}
+              allowMultiple={canRoleUseMultipleAssignments(roleCode, scopeLevel)}
+            />
 
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowCreate(false)} className="px-3 py-1.5 text-xs border border-slate-300 rounded">Cancel</button>
@@ -971,7 +1289,7 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
       {/* Change Role & Geographical Assignment Modal */}
       {editingUser && (
         <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center p-4 z-50">
-          <form onSubmit={handleSaveRoleAndGeo} className="bg-white border border-slate-200 rounded-lg max-w-xl w-full p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
+          <form onSubmit={handleSaveRoleAndGeo} className="bg-white border border-slate-200 rounded-lg max-w-2xl w-full p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
             <div>
               <h3 className="text-sm font-bold text-slate-900">Change Role &amp; New Oromia Assignment</h3>
               <p className="text-slate-600 mt-0.5">
@@ -992,115 +1310,42 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="block font-medium text-slate-700">New Role</label>
-                <input
-                  type="text"
-                  value={editRoleSearch}
-                  onChange={(e) => setEditRoleSearch(e.target.value)}
-                  placeholder="Filter roles..."
-                  className="w-full px-2 py-1 text-[11px] border border-slate-200 rounded bg-slate-50"
-                />
-                <select
-                  value={editRoleCode}
-                  onChange={(e) => setEditRoleCode(e.target.value)}
-                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white font-medium"
-                >
-                  {filteredEditRoles.map((r) => (
-                    <option key={r.code} value={r.code}>{r.name}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">New Scope Level</label>
-                <select
-                  value={editScopeLevel}
-                  onChange={(e) => setEditScopeLevel(e.target.value as ScopeLevel)}
-                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                >
-                  {canAssignNational && <option value="NATIONAL">National / Global</option>}
-                  <option value="REGION">Region (Oromia)</option>
-                  <option value="ZONE">Zone / Town / City</option>
-                  <option value="ADMINISTRATION">Administration</option>
-                  <option value="WOREDA">Woreda</option>
-                </select>
-              </div>
+            <div className="space-y-1 max-w-sm">
+              <label className="block font-medium text-slate-700">New Role</label>
+              <input
+                type="text"
+                value={editRoleSearch}
+                onChange={(e) => setEditRoleSearch(e.target.value)}
+                placeholder="Filter roles..."
+                className="w-full px-2 py-1 text-[11px] border border-slate-200 rounded bg-slate-50"
+              />
+              <select
+                value={editRoleCode}
+                onChange={(e) => {
+                  const nextRole = e.target.value;
+                  setEditRoleCode(nextRole);
+                  if (!canRoleUseMultipleAssignments(nextRole, editScopeLevel) && editDrafts.length > 1) {
+                    setEditDrafts(editDrafts.slice(0, 1));
+                  }
+                }}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white font-medium"
+              >
+                {filteredEditRoles.map((r) => (
+                  <option key={r.code} value={r.code}>{r.name}</option>
+                ))}
+              </select>
             </div>
 
-            {(editScopeLevel === 'ZONE' || editScopeLevel === 'ADMINISTRATION' || editScopeLevel === 'WOREDA') && (
-              <div className="space-y-2.5">
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Search Places</label>
-                  <input
-                    type="text"
-                    value={editGeoSearch}
-                    onChange={(e) => setEditGeoSearch(e.target.value)}
-                    placeholder="Type partial zone, administration, or woreda name..."
-                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded"
-                  />
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block font-medium text-slate-700 mb-1">Zone / Town / City</label>
-                    <select
-                      required
-                      value={editZone}
-                      onChange={(e) => {
-                        const nz = e.target.value;
-                        setEditZone(nz);
-                        const nextOpts = computeGeoOptions(nz, '', editGeoSearch);
-                        const firstAdm = nextOpts.adminsList[0]?.[0] || '';
-                        setEditAdmin(firstAdm);
-                        const firstW = units.find((u) => u.zone_town_city === nz && (!firstAdm || u.administration === firstAdm));
-                        setEditUnitId(firstW?.id || 0);
-                      }}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                    >
-                      <option value="">Select Zone / Town / City...</option>
-                      {editGeo.zonesList.map((z) => <option key={z} value={z}>{z}</option>)}
-                    </select>
-                  </div>
-                  {(editScopeLevel === 'ADMINISTRATION' || editScopeLevel === 'WOREDA') && (
-                    <div>
-                      <label className="block font-medium text-slate-700 mb-1">Administration</label>
-                      <select
-                        required
-                        value={editAdmin}
-                        onChange={(e) => {
-                          const na = e.target.value;
-                          setEditAdmin(na);
-                          const firstW = units.find((u) => (!editZone || u.zone_town_city === editZone) && u.administration === na);
-                          setEditUnitId(firstW?.id || 0);
-                        }}
-                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                      >
-                        <option value="">Select Administration...</option>
-                        {editGeo.adminsList.map(([code, full]) => <option key={code} value={code}>{full}</option>)}
-                      </select>
-                    </div>
-                  )}
-                </div>
-                {editScopeLevel === 'WOREDA' && (
-                  <div>
-                    <label className="block font-medium text-slate-700 mb-1">
-                      Woreda ({editGeo.woredasList.length} matching selected parent)
-                    </label>
-                    <select
-                      required
-                      value={editUnitId}
-                      onChange={(e) => setEditUnitId(Number(e.target.value))}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
-                    >
-                      <option value={0}>Select Woreda...</option>
-                      {editGeo.woredasList.map((u) => (
-                        <option key={u.id} value={u.id}>{u.woreda_name} ({u.administration_full_name})</option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </div>
-            )}
+            <GeoAssignmentBuilder
+              units={units}
+              scopeLevel={editScopeLevel}
+              onScopeLevelChange={setEditScopeLevel}
+              drafts={editDrafts}
+              onDraftsChange={setEditDrafts}
+              canAssignNational={canAssignNational}
+              canAssignRegion={canAssignRegion}
+              allowMultiple={canRoleUseMultipleAssignments(editRoleCode, editScopeLevel)}
+            />
 
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setEditingUser(null)} className="px-3 py-1.5 border border-slate-300 rounded">
@@ -1108,7 +1353,7 @@ export function UsersPage({ zones: _zones, woredas: _woredas }: { zones: ZoneIte
               </button>
               <button
                 type="submit"
-                disabled={savingEdit || (editScopeLevel === 'WOREDA' && !editUnitId)}
+                disabled={savingEdit}
                 className="px-3.5 py-1.5 bg-[#485EA9] hover:bg-[#3A99CF] text-white rounded font-bold disabled:opacity-40 transition-colors"
               >
                 {savingEdit ? 'Saving Changes...' : 'Save Role & Geographical Assignment'}

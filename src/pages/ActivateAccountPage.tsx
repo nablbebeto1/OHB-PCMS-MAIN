@@ -14,6 +14,8 @@ interface ActivationAccountPreview {
     scope_level: string;
     region_name: string | null;
     zone_name: string | null;
+    administration?: string | null;
+    administration_full_name?: string | null;
     woreda_name: string | null;
     settlement_name: string | null;
   }>;
@@ -115,8 +117,15 @@ export function ActivateAccountPage() {
   function formatScopeLabel(a: ActivationAccountPreview['assignments'][number]): string {
     if (a.scope_level === 'NATIONAL') return 'National / Regional (All Oromia)';
     if (a.scope_level === 'SETTLEMENT') return `Settlement: ${a.settlement_name || ''} (${a.woreda_name || ''}, ${a.zone_name || ''})`;
-    if (a.scope_level === 'WOREDA') return `Woreda: ${a.woreda_name || ''} (${a.zone_name || ''})`;
-    if (a.scope_level === 'ZONE') return `Zone: ${a.zone_name || ''}`;
+    if (a.scope_level === 'WOREDA') {
+      const parent = [a.administration_full_name || a.administration, a.zone_name].filter(Boolean).join(', ');
+      return `Woreda: ${a.woreda_name || ''}${parent ? ` (${parent})` : ''}`;
+    }
+    if (a.scope_level === 'ADMINISTRATION') {
+      const adm = a.administration_full_name || a.administration || '';
+      return `Administration: ${adm}${a.zone_name ? ` (${a.zone_name})` : ''}`;
+    }
+    if (a.scope_level === 'ZONE') return `Zone / Town / City: ${a.zone_name || ''}`;
     return `Region: ${a.region_name || 'Oromia'}`;
   }
 

@@ -940,7 +940,32 @@ export async function ensureSchema(db: DbClient): Promise<void> {
         )
       : null;
 
-    if (tableCheck && !hasMig004) {
+    let needsMig004 = !hasMig004;
+    if (!needsMig004) {
+      for (const tbl of [
+        'user_geographical_assignments',
+        'campaign_targets',
+        'import_batches',
+        'excel_sync_jobs',
+        'daily_reports',
+        'vaccine_transactions',
+        'surveillance_alerts',
+        'security_affected_areas',
+        'zero_dose_records',
+        'under_vaccinated_records',
+        'vaccination_teams',
+        'social_mobilization_records',
+        'operational_alerts',
+      ]) {
+        const cols = await db.query<{ name: string }>(`PRAGMA table_info(${tbl})`);
+        if (cols.length > 0 && !cols.some((c) => c.name === 'structure_code')) {
+          needsMig004 = true;
+          break;
+        }
+      }
+    }
+
+    if (needsMig004) {
       await runSqliteMigration004(db);
     }
   }

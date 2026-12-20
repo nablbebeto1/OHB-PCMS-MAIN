@@ -7,6 +7,7 @@ import {
   recordAuditLog,
   requirePermission,
 } from '../middleware/auth.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 import {
   filterUnitsByUserAndSelection,
   loadNewOromiaUnits,
@@ -19,7 +20,7 @@ export function createGeographyRouter(db: DbClient) {
   router.use(requireAuth);
 
   // Full NEW_OROMIA hierarchy (Zone / Town / City -> Administration -> Woreda)
-  router.get('/hierarchy', async (req: Request, res: Response) => {
+  router.get('/hierarchy', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : null;
     const administration = req.query.administration ? String(req.query.administration).trim() : null;
@@ -61,21 +62,25 @@ export function createGeographyRouter(db: DbClient) {
       units: filtered.map((u) => ({
         id: Number(u.id),
         zoneTownCity: u.zone_town_city,
+        zone_town_city: u.zone_town_city,
         administration: u.administration,
         administrationFullName: u.administration_full_name,
+        administration_full_name: u.administration_full_name,
         woredaName: u.woreda_name,
+        woreda_name: u.woreda_name,
         oldWoredaId: u.mapped_old_woreda_id ?? u.old_woreda_id ?? null,
+        old_woreda_id: u.mapped_old_woreda_id ?? u.old_woreda_id ?? null,
       })),
     });
-  });
+  }));
 
-  router.get('/regions', async (_req: Request, res: Response) => {
+  router.get('/regions', asyncHandler(async (_req: Request, res: Response) => {
     const regions = await db.query(`SELECT id, code, name, is_active FROM regions WHERE is_active = 1 ORDER BY name`);
     res.json({ regions });
-  });
+  }));
 
   // Zones / Town / City exclusively from NEW_OROMIA structure
-  router.get('/zones', async (req: Request, res: Response) => {
+  router.get('/zones', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const search = req.query.search ? String(req.query.search).trim() : null;
     const allUnits = await loadNewOromiaUnits(db);
@@ -108,10 +113,10 @@ export function createGeographyRouter(db: DbClient) {
       .sort((a, b) => a.name.localeCompare(b.name));
 
     res.json({ zones, structureCode: 'NEW_OROMIA' });
-  });
+  }));
 
   // Administrations exclusively from NEW_OROMIA structure (filtered by optional zoneTownCity & search)
-  router.get('/administrations', async (req: Request, res: Response) => {
+  router.get('/administrations', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : null;
     const search = req.query.search ? String(req.query.search).trim() : null;
@@ -136,10 +141,10 @@ export function createGeographyRouter(db: DbClient) {
       a.administration_full_name.localeCompare(b.administration_full_name)
     );
     res.json({ administrations, structureCode: 'NEW_OROMIA' });
-  });
+  }));
 
   // Woredas exclusively from NEW_OROMIA structure (id = administrative_structure_units.id)
-  router.get('/woredas', async (req: Request, res: Response) => {
+  router.get('/woredas', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const zoneTownCity = req.query.zoneTownCity ? String(req.query.zoneTownCity).trim() : req.query.zone ? String(req.query.zone).trim() : null;
     const administration = req.query.administration ? String(req.query.administration).trim() : null;
@@ -168,9 +173,9 @@ export function createGeographyRouter(db: DbClient) {
     }));
 
     res.json({ woredas, structureCode: 'NEW_OROMIA' });
-  });
+  }));
 
-  router.get('/settlements', async (req: Request, res: Response) => {
+  router.get('/settlements', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
     const unitId = req.query.administrativeUnitId ? Number(req.query.administrativeUnitId) : null;
@@ -204,12 +209,16 @@ export function createGeographyRouter(db: DbClient) {
       [...params, ...scope.params]
     );
     res.json({ settlements });
-  });
+  }));
 
   // Update verified settlement coordinates (requires security_area:manage)
-  router.patch('/settlements/:id/coordinates', requirePermission('security_area:manage'), async (req: Request, res: Response) => {
+  router.patch('/settlements/:id/coordinates', requirePermission('security_area:manage'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const settlementId = Number(req.params.id);
+    if (!Number.isInteger(settlementId) || settlementId <= 0) {
+      res.status(400).json({ detail: 'Invalid settlement ID.' });
+      return;
+    }
     const { latitude, longitude, coordsVerified, kebeleName } = req.body ?? {};
 
     const sRow = await db.queryOne<{ id: number; woreda_id: number }>(
@@ -250,7 +259,7 @@ export function createGeographyRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   return router;
 }

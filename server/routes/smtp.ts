@@ -1,6 +1,7 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { DbClient } from '../db/client.ts';
 import { createAuthMiddleware, recordAuditLog } from '../middleware/auth.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 import {
   DEFAULT_SENDER_NAME,
   EMAIL_NOTIFICATION_EVENTS,
@@ -36,13 +37,13 @@ export function createSmtpRouter(db: DbClient) {
   router.use(requireAuth, requireSuperAdmin);
 
   // Get current SMTP config (password never returned)
-  router.get('/config', async (_req: Request, res: Response) => {
+  router.get('/config', asyncHandler(async (_req: Request, res: Response) => {
     const config = await getPublicSmtpConfig(db);
     res.json({ config });
-  });
+  }));
 
   // Save or update SMTP config
-  router.put('/config', async (req: Request, res: Response) => {
+  router.put('/config', asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const body = (req.body ?? {}) as SmtpConfigInput;
     try {
@@ -78,10 +79,10 @@ export function createSmtpRouter(db: DbClient) {
       }
       res.status(500).json({ detail: 'Failed to save SMTP configuration.' });
     }
-  });
+  }));
 
   // Enable / Disable SMTP delivery
-  router.patch('/config/status', async (req: Request, res: Response) => {
+  router.patch('/config/status', asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const isEnabled = Boolean(req.body?.isEnabled);
     try {
@@ -104,10 +105,10 @@ export function createSmtpRouter(db: DbClient) {
       }
       res.status(500).json({ detail: 'Failed to update SMTP status.' });
     }
-  });
+  }));
 
   // Test real SMTP connection & authentication
-  router.post('/test-connection', async (req: Request, res: Response) => {
+  router.post('/test-connection', asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const override = req.body && typeof req.body === 'object' && req.body.smtpHost ? (req.body as Partial<SmtpConfigInput>) : undefined;
     const result = await testSmtpConnection(db, override);
@@ -120,10 +121,10 @@ export function createSmtpRouter(db: DbClient) {
       req,
     });
     res.status(result.ok ? 200 : 422).json(result);
-  });
+  }));
 
   // Send real test email
-  router.post('/send-test-email', async (req: Request, res: Response) => {
+  router.post('/send-test-email', asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const recipientEmail = String(req.body?.recipientEmail || '').trim();
     if (!isValidEmail(recipientEmail)) {
@@ -147,10 +148,10 @@ export function createSmtpRouter(db: DbClient) {
       req,
     });
     res.status(result.ok ? 200 : 422).json(result);
-  });
+  }));
 
   // List configurable email notification event settings
-  router.get('/notifications', async (_req: Request, res: Response) => {
+  router.get('/notifications', asyncHandler(async (_req: Request, res: Response) => {
     const rows = await db.query<Record<string, unknown>>(
       `SELECT * FROM email_notification_settings`
     );
@@ -166,10 +167,10 @@ export function createSmtpRouter(db: DbClient) {
       }))
       .sort((a, b) => (orderMap.get(a.eventKey as NotificationEventKey) ?? 99) - (orderMap.get(b.eventKey as NotificationEventKey) ?? 99));
     res.json({ settings: sorted });
-  });
+  }));
 
   // Update a notification event toggle or recipient scope
-  router.patch('/notifications/:eventKey', async (req: Request, res: Response) => {
+  router.patch('/notifications/:eventKey', asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const eventKey = String(req.params.eventKey);
     const existing = await db.queryOne<Record<string, unknown>>(
@@ -203,10 +204,10 @@ export function createSmtpRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true, eventKey, isEnabled: Boolean(nextEnabled), recipientScope: nextScope });
-  });
+  }));
 
   // List editable email templates
-  router.get('/templates', async (_req: Request, res: Response) => {
+  router.get('/templates', asyncHandler(async (_req: Request, res: Response) => {
     const rows = await db.query<Record<string, unknown>>(
       `SELECT t.event_key, t.subject_template, t.body_template, t.sender_name, t.updated_at,
               s.event_name, s.description, s.is_enabled
@@ -238,10 +239,10 @@ export function createSmtpRouter(db: DbClient) {
         '{{reset_link}}',
       ],
     });
-  });
+  }));
 
   // Update editable email template
-  router.put('/templates/:eventKey', async (req: Request, res: Response) => {
+  router.put('/templates/:eventKey', asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const eventKey = String(req.params.eventKey);
     const existing = await db.queryOne(`SELECT event_key FROM email_templates WHERE event_key = $1`, [eventKey]);
@@ -272,10 +273,10 @@ export function createSmtpRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Preview rendered OHB-branded email HTML safely on the server
-  router.post('/templates/:eventKey/preview', async (req: Request, res: Response) => {
+  router.post('/templates/:eventKey/preview', asyncHandler(async (req: Request, res: Response) => {
     const { subjectTemplate, bodyTemplate, senderName } = req.body ?? {};
     const sampleVars: Record<string, string> = {
       user_name: 'Dr. Tolosa Regassa',
@@ -302,10 +303,10 @@ export function createSmtpRouter(db: DbClient) {
       campaignRound: sampleVars.campaign_round,
     });
     res.json({ subject, ...rendered });
-  });
+  }));
 
   // Paginated Email Delivery Logs with search, date filters, status filters
-  router.get('/logs', async (req: Request, res: Response) => {
+  router.get('/logs', asyncHandler(async (req: Request, res: Response) => {
     const page = Math.max(1, Number(req.query.page || 1));
     const pageSize = Math.max(5, Math.min(100, Number(req.query.pageSize || 20)));
     const search = req.query.search ? String(req.query.search).trim() : '';
@@ -370,10 +371,10 @@ export function createSmtpRouter(db: DbClient) {
     };
 
     res.json({ logs, total, page, pageSize, stats });
-  });
+  }));
 
   // Trigger Reporting Deadline Reminders or System Maintenance Notices via Central Email Service
-  router.post('/dispatch-event', async (req: Request, res: Response) => {
+  router.post('/dispatch-event', asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const { eventKey, messageSummary, campaignId } = req.body ?? {};
     if (!['REPORTING_DEADLINE_REMINDER', 'SYSTEM_MAINTENANCE'].includes(String(eventKey))) {
@@ -434,7 +435,7 @@ export function createSmtpRouter(db: DbClient) {
       req,
     });
     res.json(result);
-  });
+  }));
 
   return router;
 }

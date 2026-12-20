@@ -157,6 +157,7 @@ export interface PublicSmtpConfig {
   connectionTimeoutSec: number;
   validateCertificates: boolean;
   isEnabled: boolean;
+  source?: 'DATABASE' | 'ENVIRONMENT' | 'NONE';
   lastTestedAt: string | null;
   lastTestStatus: string | null;
   lastTestMessage: string | null;
@@ -321,6 +322,7 @@ function mapSmtpRowToPublic(row: SmtpRow | null): PublicSmtpConfig {
       connectionTimeoutSec: 15,
       validateCertificates: true,
       isEnabled: false,
+      source: 'NONE',
       lastTestedAt: null,
       lastTestStatus: null,
       lastTestMessage: null,
@@ -340,6 +342,7 @@ function mapSmtpRowToPublic(row: SmtpRow | null): PublicSmtpConfig {
     connectionTimeoutSec: Number(row.connection_timeout_sec || 15),
     validateCertificates: Boolean(row.validate_certificates),
     isEnabled: Boolean(row.is_enabled),
+    source: 'DATABASE',
     lastTestedAt: row.last_tested_at,
     lastTestStatus: row.last_test_status,
     lastTestMessage: row.last_test_message,
@@ -347,9 +350,82 @@ function mapSmtpRowToPublic(row: SmtpRow | null): PublicSmtpConfig {
   };
 }
 
+function readEnvSmtpRuntime(): ResolvedSmtpRuntime | null {
+  const rawHost = (process.env.SMTP_HOST || '').trim();
+  if (!rawHost || /CHANGE_ME|REPLACE_WITH|example\.com/i.test(rawHost)) return null;
+
+  const portNum = Number(process.env.SMTP_PORT || 587);
+  const safePort = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : 587;
+
+  const rawEnc = (process.env.SMTP_ENCRYPTION || '').trim().toUpperCase();
+  const rawSecure = (process.env.SMTP_SECURE || '').trim().toLowerCase();
+  let encryption: SmtpEncryption = 'STARTTLS';
+  if (rawEnc === 'NONE' || rawEnc === 'SSL_TLS' || rawEnc === 'STARTTLS') {
+    encryption = rawEnc;
+  } else if (rawEnc === 'SSL' || rawEnc === 'TLS' || rawSecure === 'true' || rawSecure === '1') {
+    encryption = 'SSL_TLS';
+  } else if (rawSecure === 'false' && safePort === 25) {
+    encryption = 'NONE';
+  } else if (safePort === 465) {
+    encryption = 'SSL_TLS';
+  }
+
+  const username = (process.env.SMTP_USERNAME || process.env.SMTP_USER || '').trim();
+  const password = process.env.SMTP_PASSWORD ?? process.env.SMTP_PASS ?? '';
+  const senderName = sanitizeHeaderText(process.env.SMTP_FROM_NAME || DEFAULT_SENDER_NAME);
+  const senderEmail = (process.env.SMTP_FROM_EMAIL || process.env.SMTP_FROM || '').trim();
+  const replyToEmail = (process.env.SMTP_REPLY_TO || '').trim();
+  const timeoutSec = Number(process.env.SMTP_TIMEOUT_SEC || 15);
+  const timeoutMs = Math.max(3000, Math.min(120000, (Number.isFinite(timeoutSec) ? timeoutSec : 15) * 1000));
+  const rawValidateCerts = (process.env.SMTP_VALIDATE_CERTS || '').trim().toLowerCase();
+  const validateCertificates = rawValidateCerts === 'false' || rawValidateCerts === '0' ? false : true;
+  const rawEnabled = (process.env.SMTP_ENABLED || '').trim().toLowerCase();
+  const isEnabled = rawEnabled === 'false' || rawEnabled === '0' ? false : Boolean(rawHost && isValidEmail(senderEmail));
+
+  return {
+    rowId: null,
+    host: rawHost,
+    port: safePort,
+    encryption,
+    username,
+    password,
+    senderName,
+    senderEmail,
+    replyToEmail,
+    timeoutMs,
+    validateCertificates,
+    isEnabled,
+  };
+}
+
 export async function getPublicSmtpConfig(db: DbClient): Promise<PublicSmtpConfig> {
   const row = await db.queryOne<SmtpRow>(`SELECT * FROM smtp_configurations ORDER BY id DESC LIMIT 1`);
-  return mapSmtpRowToPublic(row);
+  if (row && row.smtp_host?.trim()) {
+    return mapSmtpRowToPublic(row);
+  }
+  const envCfg = readEnvSmtpRuntime();
+  if (envCfg) {
+    return {
+      id: null,
+      smtpHost: envCfg.host,
+      smtpPort: envCfg.port,
+      encryption: envCfg.encryption,
+      smtpUsername: envCfg.username,
+      hasPassword: Boolean(envCfg.password),
+      senderName: envCfg.senderName,
+      senderEmail: envCfg.senderEmail,
+      replyToEmail: envCfg.replyToEmail,
+      connectionTimeoutSec: Math.round(envCfg.timeoutMs / 1000),
+      validateCertificates: envCfg.validateCertificates,
+      isEnabled: envCfg.isEnabled,
+      source: 'ENVIRONMENT',
+      lastTestedAt: null,
+      lastTestStatus: null,
+      lastTestMessage: null,
+      updatedAt: null,
+    };
+  }
+  return mapSmtpRowToPublic(null);
 }
 
 export function validateSmtpConfigInput(input: SmtpConfigInput): string | null {
@@ -477,28 +553,51 @@ interface ResolvedSmtpRuntime {
 
 async function resolveSmtpRuntime(db: DbClient, overrideInput?: Partial<SmtpConfigInput>): Promise<ResolvedSmtpRuntime | null> {
   const existing = await db.queryOne<SmtpRow>(`SELECT * FROM smtp_configurations ORDER BY id DESC LIMIT 1`);
-  if (!existing && !overrideInput?.smtpHost) return null;
+  const hasDbConfig = Boolean(existing && existing.smtp_host && existing.smtp_host.trim());
+  const envFallback = !hasDbConfig ? readEnvSmtpRuntime() : null;
+
+  if (!hasDbConfig && !envFallback && !overrideInput?.smtpHost) return null;
 
   let password = '';
   if (overrideInput && typeof overrideInput.smtpPassword === 'string' && overrideInput.smtpPassword.length > 0) {
     password = overrideInput.smtpPassword;
-  } else if (existing?.smtp_password_encrypted && !overrideInput?.clearPassword) {
+  } else if (hasDbConfig && existing?.smtp_password_encrypted && !overrideInput?.clearPassword) {
     password = decryptSecret(existing.smtp_password_encrypted);
+  } else if (envFallback && !overrideInput?.clearPassword) {
+    password = envFallback.password;
   }
 
+  const baseHost = hasDbConfig ? existing!.smtp_host : envFallback?.host ?? '';
+  const basePort = hasDbConfig ? existing!.smtp_port : envFallback?.port ?? 587;
+  const baseEnc = hasDbConfig ? existing!.encryption : envFallback?.encryption ?? 'STARTTLS';
+  const baseUser = hasDbConfig ? existing!.smtp_username ?? '' : envFallback?.username ?? '';
+  const baseSenderName = hasDbConfig ? existing!.sender_name : envFallback?.senderName ?? DEFAULT_SENDER_NAME;
+  const baseSenderEmail = hasDbConfig ? existing!.sender_email : envFallback?.senderEmail ?? '';
+  const baseReplyTo = hasDbConfig ? existing!.reply_to_email ?? '' : envFallback?.replyToEmail ?? '';
+  const baseTimeoutSec = hasDbConfig
+    ? existing!.connection_timeout_sec ?? 15
+    : envFallback
+      ? Math.round(envFallback.timeoutMs / 1000)
+      : 15;
+  const baseValidateCerts = hasDbConfig
+    ? Boolean(existing!.validate_certificates ?? 1)
+    : envFallback?.validateCertificates ?? true;
+  const baseEnabled = hasDbConfig ? Boolean(existing!.is_enabled ?? 0) : envFallback?.isEnabled ?? false;
+
   return {
-    rowId: existing?.id ?? null,
-    host: (overrideInput?.smtpHost ?? existing?.smtp_host ?? '').trim(),
-    port: Number(overrideInput?.smtpPort ?? existing?.smtp_port ?? 587),
-    encryption: (overrideInput?.encryption ?? existing?.encryption ?? 'STARTTLS') as SmtpEncryption,
-    username: (overrideInput?.smtpUsername ?? existing?.smtp_username ?? '').trim(),
+    rowId: hasDbConfig ? existing!.id : null,
+    host: (overrideInput?.smtpHost ?? baseHost).trim(),
+    port: Number(overrideInput?.smtpPort ?? basePort),
+    encryption: (overrideInput?.encryption ?? baseEnc) as SmtpEncryption,
+    username: (overrideInput?.smtpUsername ?? baseUser).trim(),
     password,
-    senderName: sanitizeHeaderText(overrideInput?.senderName ?? existing?.sender_name ?? DEFAULT_SENDER_NAME),
-    senderEmail: (overrideInput?.senderEmail ?? existing?.sender_email ?? '').trim(),
-    replyToEmail: (overrideInput?.replyToEmail ?? existing?.reply_to_email ?? '').trim(),
-    timeoutMs: Math.max(3000, Math.min(120000, Number(overrideInput?.connectionTimeoutSec ?? existing?.connection_timeout_sec ?? 15) * 1000)),
-    validateCertificates: overrideInput?.validateCertificates !== undefined ? Boolean(overrideInput.validateCertificates) : Boolean(existing?.validate_certificates ?? 1),
-    isEnabled: overrideInput?.isEnabled !== undefined ? Boolean(overrideInput.isEnabled) : Boolean(existing?.is_enabled ?? 0),
+    senderName: sanitizeHeaderText(overrideInput?.senderName ?? baseSenderName),
+    senderEmail: (overrideInput?.senderEmail ?? baseSenderEmail).trim(),
+    replyToEmail: (overrideInput?.replyToEmail ?? baseReplyTo).trim(),
+    timeoutMs: Math.max(3000, Math.min(120000, Number(overrideInput?.connectionTimeoutSec ?? baseTimeoutSec) * 1000)),
+    validateCertificates:
+      overrideInput?.validateCertificates !== undefined ? Boolean(overrideInput.validateCertificates) : baseValidateCerts,
+    isEnabled: overrideInput?.isEnabled !== undefined ? Boolean(overrideInput.isEnabled) : baseEnabled,
   };
 }
 
@@ -1084,7 +1183,21 @@ export async function sendUserInvitationEmail(
     return {
       ok: false,
       deliveryStatus: 'FAILED',
-      errorMessage: 'SMTP email delivery is not configured or enabled. Enable SMTP in Email Settings and click Resend Invitation.',
+      errorMessage:
+        'SMTP email delivery is not configured or enabled. Configure SMTP in Email Settings or via server environment variables (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM_EMAIL), then click Resend Invitation.',
+      logId: null,
+    };
+  }
+
+  const eventSetting = await db.queryOne<{ is_enabled: number }>(
+    `SELECT is_enabled FROM email_notification_settings WHERE event_key = 'USER_INVITATION'`
+  );
+  if (eventSetting && !eventSetting.is_enabled) {
+    return {
+      ok: false,
+      deliveryStatus: 'FAILED',
+      errorMessage:
+        'User Invitation email notifications are currently disabled in Email Settings. Enable the "User Account Invitation & Activation" event and click Resend Invitation.',
       logId: null,
     };
   }

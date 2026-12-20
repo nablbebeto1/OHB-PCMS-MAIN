@@ -237,14 +237,24 @@ export async function apiRequest<T = unknown>(
   }
 
   if (res.status === 204) return undefined as T;
-  const ct = res.headers.get('content-type') || '';
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
   if (!ct.includes('application/json')) {
     const txt = await res.text();
-    if (!txt) return undefined as T;
+    const trimmed = txt.trim();
+    if (!trimmed) return undefined as T;
+    if (trimmed.startsWith('<') || ct.includes('text/html')) {
+      throw new ApiError(
+        res.status,
+        `API endpoint "${path}" returned HTML instead of JSON (HTTP ${res.status}). Verify the backend server is up to date and /api requests are proxied to Node.js rather than falling back to index.html.`
+      );
+    }
     try {
-      return JSON.parse(txt) as T;
+      return JSON.parse(trimmed) as T;
     } catch {
-      throw new ApiError(res.status, 'Server returned an unexpected non-JSON response.');
+      throw new ApiError(
+        res.status,
+        `Server returned an unexpected non-JSON response for "${path}" (HTTP ${res.status}, content-type: ${ct || 'unknown'}).`
+      );
     }
   }
   return (await res.json()) as T;
