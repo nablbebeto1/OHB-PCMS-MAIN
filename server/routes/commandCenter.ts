@@ -12,6 +12,7 @@ import {
 } from '../middleware/auth.ts';
 import { sendEmailNotification } from '../services/emailService.ts';
 import { buildNewUnitScopeSql, resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 
 function buildGeoFilterClause(
   user: AuthUser,
@@ -212,7 +213,7 @@ async function getCampaignMeta(db: DbClient, campaignId: number) {
 
 export function registerCommandCenterRoutes(router: Router, db: DbClient) {
   // 1. Extended Executive Dashboard (supports OLD and NEW Oromia Administrative Structures cleanly without mixing)
-  router.get('/dashboard', async (req: Request, res: Response) => {
+  router.get('/dashboard', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const regionId = req.query.regionId ? Number(req.query.regionId) : null;
@@ -743,10 +744,10 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
       zonePerformance,
       newStructurePerformance,
     });
-  });
+  }));
 
   // 2. Regional Performance Analytics (with strict incomplete/unapproved warnings)
-  router.get('/analytics', async (req: Request, res: Response) => {
+  router.get('/analytics', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const regionId = req.query.regionId ? Number(req.query.regionId) : null;
@@ -1011,10 +1012,10 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
       },
       dailyTrends,
     });
-  });
+  }));
 
   // 3. Command Room 5-Screen Unified Payload
-  router.get('/command-room', async (req: Request, res: Response) => {
+  router.get('/command-room', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const regionId = req.query.regionId ? Number(req.query.regionId) : null;
@@ -1319,7 +1320,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
         })),
       },
     });
-  });
+  }));
 
   // 4. Operational Early-Warning System (Scan, List, Acknowledge, Resolve)
   async function runEarlyWarningScan(campaignId: number) {
@@ -1684,7 +1685,7 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     return { detectedCount: detected.length, newlyInserted };
   }
 
-  router.post('/early-warnings/scan', requirePermission('alert:manage'), async (req: Request, res: Response) => {
+  router.post('/early-warnings/scan', requirePermission('alert:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.body?.campaignId ?? req.query.campaignId);
     const result = await runEarlyWarningScan(campaignId);
@@ -1697,9 +1698,9 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
       req,
     });
     res.json(result);
-  });
+  }));
 
-  router.get('/early-warnings', requireSettingVisible('earlyWarnings'), requirePermission('alert:read'), async (req: Request, res: Response) => {
+  router.get('/early-warnings', requireSettingVisible('earlyWarnings'), requirePermission('alert:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const runScan = req.query.scan !== 'false';
@@ -1758,9 +1759,9 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
     };
 
     res.json({ alerts, counts });
-  });
+  }));
 
-  router.post('/early-warnings/:id/acknowledge', requireSettingVisible('earlyWarnings'), requirePermission('alert:manage'), async (req: Request, res: Response) => {
+  router.post('/early-warnings/:id/acknowledge', requireSettingVisible('earlyWarnings'), requirePermission('alert:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const alertId = Number(req.params.id);
     const note = String(req.body?.note || '').trim();
@@ -1791,9 +1792,9 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
-  router.post('/early-warnings/:id/resolve', requireSettingVisible('earlyWarnings'), requirePermission('alert:manage'), async (req: Request, res: Response) => {
+  router.post('/early-warnings/:id/resolve', requireSettingVisible('earlyWarnings'), requirePermission('alert:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const alertId = Number(req.params.id);
     const note = String(req.body?.note || '').trim();
@@ -1828,10 +1829,10 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // 5. GIS & Verified Geographical Monitoring (strictly verified GPS only — zero invented coordinates)
-  router.get('/gis-monitoring', async (req: Request, res: Response) => {
+  router.get('/gis-monitoring', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const regionId = req.query.regionId ? Number(req.query.regionId) : null;
@@ -1913,12 +1914,12 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
         };
       }),
     });
-  });
+  }));
 
   // (Backup, Restore, Settings Visibility & Data Reset are registered via registerSystemAdminRoutes in modules.ts)
 
   // Combined Annual Overview aggregating Round 1 and Round 2 for a selected Campaign Year
-  router.get('/annual-overview', async (req: Request, res: Response) => {
+  router.get('/annual-overview', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const requestedYear = req.query.year ? Number(req.query.year) : null;
     const regionId = req.query.regionId ? Number(req.query.regionId) : null;
@@ -2266,5 +2267,5 @@ export function registerCommandCenterRoutes(router: Router, db: DbClient) {
       },
       zoneComparison: mappedZoneComparison,
     });
-  });
+  }));
 }

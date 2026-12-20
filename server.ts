@@ -134,9 +134,9 @@ async function startServer() {
     res.status(404).json({ detail: 'API endpoint not found.' });
   });
 
-  // API error handler (clean JSON status codes for Multer/body-parser, never leaks raw SQL/stack traces)
-  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    const e = err as { code?: string; status?: number; statusCode?: number; type?: string; name?: string; message?: string };
+  // API error handler (clean JSON status codes for Multer/body-parser/DB errors, never leaks raw SQL/stack traces)
+  app.use('/api', (err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const e = err as { code?: string; routine?: string; status?: number; statusCode?: number; type?: string; name?: string; message?: string };
     if (e?.name === 'MulterError') {
       if (e.code === 'LIMIT_FILE_SIZE') {
         res.status(413).json({ detail: `Uploaded file exceeds the maximum allowed size (${Math.max(5, Number(process.env.MAX_UPLOAD_SIZE_MB || 25))} MB).` });
@@ -153,18 +153,25 @@ async function startServer() {
       res.status(400).json({ detail: 'Malformed JSON request body.' });
       return;
     }
-    if (process.env.DEBUG === 'true') {
-      console.error('[API Error]', err);
-    }
-    const errWithStatus = err as { statusCode?: number; message?: string };
+    const errWithStatus = err as { statusCode?: number; code?: string; routine?: string; message?: string };
     const status = typeof errWithStatus?.statusCode === 'number' && errWithStatus.statusCode >= 400 && errWithStatus.statusCode < 600
       ? errWithStatus.statusCode
       : 500;
-    res.status(status).json({
-      detail: status >= 500
-        ? 'An internal server error occurred while processing your request.'
-        : errWithStatus?.message || 'Request could not be processed.',
-    });
+    if (status >= 500) {
+      console.error(
+        `[API 5xx] ${req.method} ${req.originalUrl.split('?')[0]} (code=${errWithStatus?.code || 'none'}, routine=${errWithStatus?.routine || 'none'}): ${errWithStatus?.message || 'Internal error'}`
+      );
+      if (process.env.DEBUG === 'true') {
+        console.error('[API Error Detail]', err);
+      }
+    }
+    if (!res.headersSent) {
+      res.status(status).json({
+        detail: status >= 500
+          ? 'An internal server error occurred while processing your request.'
+          : errWithStatus?.message || 'Request could not be processed.',
+      });
+    }
   });
 
   const standaloneBackend = process.env.BACKEND_MODE === 'standalone';
@@ -295,7 +302,18 @@ export class ErrorOverlay {
   });
 }
 
+process.on('unhandledRejection', (reason) => {
+  const e = reason as { code?: string; routine?: string; message?: string };
+  console.error(
+    `[OHB-PCMS UnhandledRejection] (code=${e?.code || 'none'}, routine=${e?.routine || 'none'}): ${e?.message || String(reason)}`
+  );
+});
+
 startServer().catch((err) => {
-  console.error('Failed to start OHB-PCMS server:', err);
+  const e = err as { code?: string; routine?: string; message?: string };
+  console.error(
+    `Failed to start OHB-PCMS server (code=${e?.code || 'none'}, routine=${e?.routine || 'none'}):`,
+    e?.message || err
+  );
   process.exit(1);
 });

@@ -10,6 +10,7 @@ import {
   requireSettingVisible,
 } from '../middleware/auth.ts';
 import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 
 export function createSurveillanceRouter(db: DbClient) {
   const router = express.Router();
@@ -18,7 +19,7 @@ export function createSurveillanceRouter(db: DbClient) {
   router.use(requireSettingVisible('surveillance'));
 
   // List AFP & AEFI alerts; strips sensitive individual case metadata unless role holds surveillance:sensitive_read
-  router.get('/', requirePermission('surveillance:read'), async (req: Request, res: Response) => {
+  router.get('/', requirePermission('surveillance:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const canReadSensitive = user.permissions.includes('surveillance:sensitive_read');
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
@@ -59,10 +60,10 @@ export function createSurveillanceRouter(db: DbClient) {
     }));
 
     res.json({ alerts, canReadSensitive });
-  });
+  }));
 
   // Log a standalone or follow-up AFP/AEFI alert
-  router.post('/', requirePermission('surveillance:manage'), async (req: Request, res: Response) => {
+  router.post('/', requirePermission('surveillance:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const {
       campaignId,
@@ -134,10 +135,10 @@ export function createSurveillanceRouter(db: DbClient) {
       req,
     });
     res.status(201).json({ id });
-  });
+  }));
 
   // Update investigation status, follow-up, and restricted case notes
-  router.put('/:id', requirePermission('surveillance:manage'), async (req: Request, res: Response) => {
+  router.put('/:id', requirePermission('surveillance:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const alertId = Number(req.params.id);
     const existing = await db.queryOne<{ id: number; woreda_id: number; sensitive_case_details_json: string }>(
@@ -192,7 +193,7 @@ export function createSurveillanceRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   return router;
 }

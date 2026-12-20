@@ -10,6 +10,7 @@ import {
   requireSettingVisible,
 } from '../middleware/auth.ts';
 import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 
 export function createVaccinesRouter(db: DbClient) {
   const router = express.Router();
@@ -18,7 +19,7 @@ export function createVaccinesRouter(db: DbClient) {
   router.use(requireSettingVisible('vaccines'));
 
   // Daily vaccine inventory accountability across nOPV2 and bOPV
-  router.get('/inventory', requirePermission('vaccine:read'), async (req: Request, res: Response) => {
+  router.get('/inventory', requirePermission('vaccine:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const vaccineType = req.query.vaccineType ? String(req.query.vaccineType) : null;
@@ -72,10 +73,10 @@ export function createVaccinesRouter(db: DbClient) {
     );
 
     res.json({ inventory: rows, summary });
-  });
+  }));
 
   // Ledger transactions (opening, received, distributed, adjustment, etc.)
-  router.get('/transactions', requirePermission('vaccine:read'), async (req: Request, res: Response) => {
+  router.get('/transactions', requirePermission('vaccine:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
@@ -102,9 +103,9 @@ export function createVaccinesRouter(db: DbClient) {
       [...params, ...scope.params]
     );
     res.json({ transactions });
-  });
+  }));
 
-  router.post('/transactions', requirePermission('vaccine:manage'), async (req: Request, res: Response) => {
+  router.post('/transactions', requirePermission('vaccine:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const {
       campaignId,
@@ -181,7 +182,7 @@ export function createVaccinesRouter(db: DbClient) {
       req,
     });
     res.status(201).json({ id });
-  });
+  }));
 
   return router;
 }

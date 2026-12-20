@@ -20,6 +20,7 @@ import {
   sha256Buffer,
   validateAndSanitizeImageUpload,
 } from '../services/brandingService.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -35,17 +36,17 @@ export function createBrandingRouter(db: DbClient) {
   const requireAuth = createAuthMiddleware(db);
 
   // Public: active branding settings, uploaded asset URLs, and active campaign banner
-  router.get('/active', async (_req: Request, res: Response, next) => {
+  router.get('/active', asyncHandler(async (_req: Request, res: Response, next) => {
     try {
       const bundle = await getActiveBrandingBundle(db);
       res.json(bundle);
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // Public: dynamic Web App Manifest reflecting customized icons, title, and theme color
-  router.get('/manifest.webmanifest', async (_req: Request, res: Response, next) => {
+  router.get('/manifest.webmanifest', asyncHandler(async (_req: Request, res: Response, next) => {
     try {
       const bundle = await getActiveBrandingBundle(db);
     const icons: Array<{ src: string; sizes: string; type: string }> = [];
@@ -84,10 +85,10 @@ export function createBrandingRouter(db: DbClient) {
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // Public: safely serve uploaded branding asset from persistent ./uploads/branding directory
-  router.get('/assets/:slot', async (req: Request, res: Response) => {
+  router.get('/assets/:slot', asyncHandler(async (req: Request, res: Response) => {
     const rawSlot = String(req.params.slot || '').trim();
     if (!isValidSlot(rawSlot)) {
       res.status(404).json({ detail: 'Unknown branding asset slot.' });
@@ -119,7 +120,7 @@ export function createBrandingRouter(db: DbClient) {
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.setHeader('ETag', `"${row.checksum_sha256.slice(0, 16)}"`);
     res.sendFile(safePath);
-  });
+  }));
 
   // Protected SUPER_ADMIN endpoints
   async function saveBrandingFields(
@@ -265,19 +266,19 @@ export function createBrandingRouter(db: DbClient) {
     return getActiveBrandingBundle(db);
   }
 
-  router.put('/settings', requireAuth, requireSuperAdmin, async (req: Request, res: Response) => {
+  router.put('/settings', requireAuth, requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const bundle = await saveBrandingFields(actor.id, actor.username, (req.body ?? {}) as Record<string, unknown>, false, req);
     res.json(bundle);
-  });
+  }));
 
-  router.post('/publish', requireAuth, requireSuperAdmin, async (req: Request, res: Response) => {
+  router.post('/publish', requireAuth, requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const bundle = await saveBrandingFields(actor.id, actor.username, (req.body ?? {}) as Record<string, unknown>, true, req);
     res.json(bundle);
-  });
+  }));
 
-  router.put('/preloader', requireAuth, requireSuperAdmin, async (req: Request, res: Response) => {
+  router.put('/preloader', requireAuth, requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const prevPreloader = await getPreloaderConfig(db);
     const nextPreloader = await savePreloaderConfig(db, actor.id, req.body ?? {});
@@ -300,9 +301,9 @@ export function createBrandingRouter(db: DbClient) {
 
     const bundle = await getActiveBrandingBundle(db);
     res.json(bundle);
-  });
+  }));
 
-  router.post('/preloader/reset', requireAuth, requireSuperAdmin, async (req: Request, res: Response) => {
+  router.post('/preloader/reset', requireAuth, requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const prevPreloader = await getPreloaderConfig(db);
     const nextPreloader = await savePreloaderConfig(db, actor.id, OFFICIAL_OHB_PRELOADER_CONFIG);
@@ -325,14 +326,14 @@ export function createBrandingRouter(db: DbClient) {
 
     const bundle = await getActiveBrandingBundle(db);
     res.json(bundle);
-  });
+  }));
 
   router.post(
     '/assets/:slot',
     requireAuth,
     requireSuperAdmin,
     upload.single('file'),
-    async (req: Request, res: Response) => {
+    asyncHandler(async (req: Request, res: Response) => {
       const actor = req.authUser!;
       const rawSlot = String(req.params.slot || '').trim();
       if (!isValidSlot(rawSlot)) {
@@ -439,10 +440,10 @@ export function createBrandingRouter(db: DbClient) {
 
       const bundle = await getActiveBrandingBundle(db);
       res.status(201).json(bundle);
-    }
+    })
   );
 
-  router.delete('/assets/:slot', requireAuth, requireSuperAdmin, async (req: Request, res: Response) => {
+  router.delete('/assets/:slot', requireAuth, requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const rawSlot = String(req.params.slot || '').trim();
     if (!isValidSlot(rawSlot)) {
@@ -481,9 +482,9 @@ export function createBrandingRouter(db: DbClient) {
 
     const bundle = await getActiveBrandingBundle(db);
     res.json(bundle);
-  });
+  }));
 
-  router.post('/restore-default', requireAuth, requireSuperAdmin, async (req: Request, res: Response) => {
+  router.post('/restore-default', requireAuth, requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const resetAssets = req.body?.resetAssets !== false;
     const prevRow = await db.queryOne<Record<string, unknown>>(`SELECT * FROM branding_settings WHERE id = 1`);
@@ -583,14 +584,14 @@ export function createBrandingRouter(db: DbClient) {
 
     const bundle = await getActiveBrandingBundle(db);
     res.json(bundle);
-  });
+  }));
 
-  router.get('/history', requireAuth, requireSuperAdmin, async (_req: Request, res: Response) => {
+  router.get('/history', requireAuth, requireSuperAdmin, asyncHandler(async (_req: Request, res: Response) => {
     const history = await db.query(
       `SELECT id, action, actor_username, created_at FROM branding_history ORDER BY id DESC LIMIT 50`
     );
     res.json({ history });
-  });
+  }));
 
   return router;
 }

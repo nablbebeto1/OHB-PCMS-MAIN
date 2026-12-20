@@ -11,13 +11,14 @@ import {
 } from '../middleware/auth.ts';
 import { getActiveCampaignPublicSummary } from '../services/brandingService.ts';
 import { sendEmailNotification } from '../services/emailService.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 
 export function createCampaignsRouter(db: DbClient) {
   const router = express.Router();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth);
 
-  router.get('/', requirePermission('campaign:read'), async (_req: Request, res: Response) => {
+  router.get('/', requirePermission('campaign:read'), asyncHandler(async (_req: Request, res: Response) => {
     const campaigns = await db.query<Record<string, unknown>>(
       `SELECT c.*,
               cy.id AS joined_year_id,
@@ -120,15 +121,15 @@ export function createCampaignsRouter(db: DbClient) {
       defaultYear: defaultYear ? Number(defaultYear.year) : null,
       activeSelection: persistedActive,
     });
-  });
+  }));
 
   // Get & persist global active campaign year & round selection
-  router.get('/active-selection', requirePermission('campaign:read'), async (_req: Request, res: Response) => {
+  router.get('/active-selection', requirePermission('campaign:read'), asyncHandler(async (_req: Request, res: Response) => {
     const activeSelection = await getActiveCampaignPublicSummary(db);
     res.json({ activeSelection });
-  });
+  }));
 
-  router.put('/active-selection', requirePermission('campaign:manage'), async (req: Request, res: Response) => {
+  router.put('/active-selection', requirePermission('campaign:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const { campaignId } = req.body ?? {};
     const cid = Number(campaignId);
@@ -201,10 +202,10 @@ export function createCampaignsRouter(db: DbClient) {
 
     const activeSelection = await getActiveCampaignPublicSummary(db);
     res.json({ ok: true, activeSelection });
-  });
+  }));
 
   // List campaign years with Round 1 / Round 2 summaries
-  router.get('/years', requireSettingVisible('campaignSettings'), requirePermission('campaign:read'), async (_req: Request, res: Response) => {
+  router.get('/years', requireSettingVisible('campaignSettings'), requirePermission('campaign:read'), asyncHandler(async (_req: Request, res: Response) => {
     const years = await db.query<Record<string, unknown>>(
       `SELECT * FROM campaign_years ORDER BY year DESC`
     );
@@ -236,10 +237,10 @@ export function createCampaignsRouter(db: DbClient) {
           })),
       })),
     });
-  });
+  }));
 
   // Create a future or historical campaign year (auto-initializing Round 1 & Round 2)
-  router.post('/years', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), async (req: Request, res: Response) => {
+  router.post('/years', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const {
       year,
@@ -349,10 +350,10 @@ export function createCampaignsRouter(db: DbClient) {
       round1CampaignId: created.round1CampaignId,
       round2CampaignId: created.round2CampaignId,
     });
-  });
+  }));
 
   // Update campaign year configuration (set default active year, activate/deactivate/archive year)
-  router.patch('/years/:yearId', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), async (req: Request, res: Response) => {
+  router.patch('/years/:yearId', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const yearId = Number(req.params.yearId);
     const existing = await db.queryOne<Record<string, unknown>>(`SELECT * FROM campaign_years WHERE id = $1`, [yearId]);
@@ -454,10 +455,10 @@ export function createCampaignsRouter(db: DbClient) {
     }
 
     res.json({ ok: true, defaultCampaignId: syncedDefaultCampaignId });
-  });
+  }));
 
   // Activate, deactivate, or configure a specific campaign round (Round 1 / Round 2)
-  router.patch('/:id/round-status', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), async (req: Request, res: Response) => {
+  router.patch('/:id/round-status', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const cid = Number(req.params.id);
     const existing = await db.queryOne<Record<string, unknown>>(`SELECT * FROM campaigns WHERE id = $1`, [cid]);
@@ -532,10 +533,10 @@ export function createCampaignsRouter(db: DbClient) {
     }
 
     res.json({ ok: true, status: nextStatus, isActive: Boolean(nextActive) });
-  });
+  }));
 
   // Create future campaign with dynamic reporting days (linked cleanly to campaign_years & campaign_rounds)
-  router.post('/', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), async (req: Request, res: Response) => {
+  router.post('/', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const {
       code,
@@ -667,10 +668,10 @@ export function createCampaignsRouter(db: DbClient) {
       req,
     });
     res.status(201).json({ id: campaignId });
-  });
+  }));
 
   // Update campaign rules (doses/vial, target divisor, 60-120m scope, wastage formula, status)
-  router.put('/:id', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), async (req: Request, res: Response) => {
+  router.put('/:id', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const cid = Number(req.params.id);
     const existing = await db.queryOne(`SELECT * FROM campaigns WHERE id = $1`, [cid]);
@@ -727,10 +728,10 @@ export function createCampaignsRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Configure reporting days for a campaign (add/update/lock/unlock)
-  router.put('/:id/days', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), async (req: Request, res: Response) => {
+  router.put('/:id/days', requireSettingVisible('campaignSettings'), requirePermission('campaign:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const cid = Number(req.params.id);
     const { days } = req.body ?? {};
@@ -771,10 +772,10 @@ export function createCampaignsRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Get & update campaign targets (scoped by user geography)
-  router.get('/:id/targets', requireSettingVisible('campaignSettings'), requirePermission('campaign:read'), async (req: Request, res: Response) => {
+  router.get('/:id/targets', requireSettingVisible('campaignSettings'), requirePermission('campaign:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const cid = Number(req.params.id);
     const campaign = await db.queryOne<{ target_divisor_days: number }>(
@@ -810,9 +811,9 @@ export function createCampaignsRouter(db: DbClient) {
             : Number((Number(t.total_planned_target) / Math.max(1, Number(campaign.target_divisor_days))).toFixed(2)),
       })),
     });
-  });
+  }));
 
-  router.put('/:id/targets', requireSettingVisible('campaignSettings'), requirePermission('target:manage'), async (req: Request, res: Response) => {
+  router.put('/:id/targets', requireSettingVisible('campaignSettings'), requirePermission('target:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const cid = Number(req.params.id);
     const { items } = req.body ?? {};
@@ -898,7 +899,7 @@ export function createCampaignsRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true, updated: items.length });
-  });
+  }));
 
   return router;
 }

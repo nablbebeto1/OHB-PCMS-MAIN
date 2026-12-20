@@ -17,6 +17,7 @@ import {
   saveBackupScheduleConfig,
   validateBackupPayload,
 } from '../services/backupService.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 
 export { createSnapshotFile };
 
@@ -147,7 +148,7 @@ function loadBackupSnapshotFromDisk(fileName: string, expectedChecksum?: string 
 
 export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
   // 1. Role-Based Settings Visibility (SUPER_ADMIN only)
-  router.get('/settings-visibility', requireSuperAdmin, async (_req: Request, res: Response) => {
+  router.get('/settings-visibility', requireSuperAdmin, asyncHandler(async (_req: Request, res: Response) => {
     const roles = await db.query<{ id: number; code: string; name: string; description: string }>(
       `SELECT id, code, name, description FROM roles ORDER BY id`
     );
@@ -173,9 +174,9 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
       sections: CONFIGURABLE_SETTINGS_SECTIONS,
       matrix,
     });
-  });
+  }));
 
-  router.put('/settings-visibility', requireSuperAdmin, async (req: Request, res: Response) => {
+  router.put('/settings-visibility', requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const { updates } = req.body ?? {};
     if (!Array.isArray(updates) || updates.length === 0) {
@@ -225,10 +226,10 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     });
 
     res.json({ ok: true, applied });
-  });
+  }));
 
   // 2. Complete Data Backup & Restore (Strictly SUPER_ADMIN only)
-  router.get('/backups', requireSuperAdmin, async (_req: Request, res: Response) => {
+  router.get('/backups', requireSuperAdmin, asyncHandler(async (_req: Request, res: Response) => {
     const reconciledCount = await reconcileDiskBackups(db).catch(() => 0);
     const backups = await db.query<Record<string, unknown>>(
       `SELECT br.*, COALESCE(u.full_name, u.username, 'System Scheduler') AS triggered_by_name
@@ -270,9 +271,9 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
       dialect: db.dialect,
       health,
     });
-  });
+  }));
 
-  router.post('/backups/snapshot', requireSuperAdmin, async (req: Request, res: Response) => {
+  router.post('/backups/snapshot', requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     if (process.env.ENABLE_BACKUP?.toLowerCase() === 'false') {
       res.status(400).json({ detail: 'Manual backups are disabled via ENABLE_BACKUP=false.' });
@@ -308,9 +309,9 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     } catch (err) {
       res.status(500).json({ detail: err instanceof Error ? err.message : 'Failed to create verified backup snapshot.' });
     }
-  });
+  }));
 
-  router.put('/backups/schedule', requireSuperAdmin, async (req: Request, res: Response) => {
+  router.put('/backups/schedule', requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const { enabled, intervalHours, retentionCount, runNow } = req.body ?? {};
     const schedule = await saveBackupScheduleConfig(
@@ -341,9 +342,9 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     });
 
     res.json({ ok: true, schedule: await getBackupHealth(db).then((h) => h.schedule), immediateBackup });
-  });
+  }));
 
-  router.post('/backups/:id/validate', requireSuperAdmin, async (req: Request, res: Response) => {
+  router.post('/backups/:id/validate', requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const backup = await db.queryOne<{ id: number; file_name: string; checksum_sha256: string }>(
       `SELECT id, file_name, checksum_sha256 FROM backup_records WHERE id = $1`,
@@ -399,9 +400,9 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
       );
       res.status(400).json({ detail: msg });
     }
-  });
+  }));
 
-  router.get('/backups/:id/preview', requireSuperAdmin, async (req: Request, res: Response) => {
+  router.get('/backups/:id/preview', requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const backup = await db.queryOne<{ id: number; file_name: string; checksum_sha256: string; created_at: string; backup_type: string }>(
       `SELECT id, file_name, checksum_sha256, created_at, backup_type FROM backup_records WHERE id = $1`,
       [Number(req.params.id)]
@@ -428,13 +429,13 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     } catch (err) {
       res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to load backup preview.' });
     }
-  });
+  }));
 
   router.post(
     '/backups/preview-upload',
     requireSuperAdmin,
     restoreUpload.single('file'),
-    async (req: Request, res: Response) => {
+    asyncHandler(async (req: Request, res: Response) => {
       if (!req.file) {
         res.status(400).json({ detail: 'Backup JSON file is required for preview.' });
         return;
@@ -455,10 +456,10 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
         checksumSha256: actualChecksum,
         report,
       });
-    }
+    })
   );
 
-  router.get('/backups/:id/download', requireSuperAdmin, async (req: Request, res: Response) => {
+  router.get('/backups/:id/download', requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const backup = await db.queryOne<{ id: number; file_name: string }>(
       `SELECT id, file_name FROM backup_records WHERE id = $1`,
       [Number(req.params.id)]
@@ -529,9 +530,9 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
     res.sendFile(fullPath);
-  });
+  }));
 
-  router.post('/backups/:id/restore', requireSuperAdmin, async (req: Request, res: Response) => {
+  router.post('/backups/:id/restore', requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const { confirmationText, simulateFailure } = req.body ?? {};
     if (String(confirmationText || '').trim() !== 'RESTORE_CONFIRMED') {
@@ -577,13 +578,13 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     } catch (err) {
       res.status(400).json({ detail: err instanceof Error ? err.message : 'Restore failed.' });
     }
-  });
+  }));
 
   router.post(
     '/backups/restore-upload',
     requireSuperAdmin,
     restoreUpload.single('file'),
-    async (req: Request, res: Response) => {
+    asyncHandler(async (req: Request, res: Response) => {
       const actor = req.authUser!;
       const confirmationText = String(req.body?.confirmationText || '').trim();
       if (confirmationText !== 'RESTORE_CONFIRMED') {
@@ -629,10 +630,10 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
       } catch (err) {
         res.status(400).json({ detail: err instanceof Error ? err.message : 'Backup restore failed.' });
       }
-    }
+    })
   );
 
-  router.delete('/backups/:id', requireSuperAdmin, async (req: Request, res: Response) => {
+  router.delete('/backups/:id', requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const backupId = Number(req.params.id);
     const confirmBody = req.body ?? {};
@@ -674,10 +675,10 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
     });
 
     res.json({ ok: true, deletedId: backupId, fileName: safeName });
-  });
+  }));
 
   // 3a. Pre-execution preview of Reset Submitted Campaign Data (Strictly SUPER_ADMIN only)
-  router.get('/data-reset/preview', requireSuperAdmin, async (req: Request, res: Response) => {
+  router.get('/data-reset/preview', requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const targetCampaignId = req.query.campaignId ? Number(req.query.campaignId) : null;
     if (targetCampaignId) {
       const cExists = await db.queryOne<{ id: number; name: string }>(`SELECT id, name FROM campaigns WHERE id = $1`, [targetCampaignId]);
@@ -769,10 +770,10 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
         'backup_records',
       ],
     });
-  });
+  }));
 
   // 3b. Reset Submitted Campaign Data (Strictly SUPER_ADMIN only)
-  router.post('/data-reset', requireSuperAdmin, async (req: Request, res: Response) => {
+  router.post('/data-reset', requireSuperAdmin, asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const { confirmationText, secondaryConfirmed, campaignId } = req.body ?? {};
     if (String(confirmationText || '').trim() !== 'RESET SUBMITTED DATA') {
@@ -879,5 +880,5 @@ export function registerSystemAdminRoutes(router: Router, db: DbClient): void {
       safetyBackupFile: safetyBackup.fileName,
       deletedCounts,
     });
-  });
+  }));
 }

@@ -692,50 +692,6 @@ CREATE TABLE IF NOT EXISTS email_delivery_logs (
   confirmed_at TEXT
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_targets_woreda
-  ON campaign_targets (campaign_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NULL AND woreda_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_targets_settlement
-  ON campaign_targets (campaign_id, woreda_id, settlement_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_targets_new_unit
-  ON campaign_targets (campaign_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_reports_woreda_day
-  ON daily_reports (campaign_id, campaign_day_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NULL AND woreda_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_reports_settlement_day
-  ON daily_reports (campaign_id, campaign_day_id, settlement_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_reports_new_unit_day
-  ON daily_reports (campaign_id, campaign_day_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_security_areas_old_settlement
-  ON security_affected_areas (campaign_id, settlement_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_security_areas_new_unit
-  ON security_affected_areas (campaign_id, administrative_unit_id, settlement_name_override) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_vaccination_teams_old
-  ON vaccination_teams (campaign_id, campaign_day_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND woreda_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_vaccination_teams_new
-  ON vaccination_teams (campaign_id, campaign_day_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_social_mobilization_old
-  ON social_mobilization_records (campaign_id, campaign_day_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND woreda_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_social_mobilization_new
-  ON social_mobilization_records (campaign_id, campaign_day_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS ix_daily_reports_campaign_day_status
-  ON daily_reports (campaign_id, campaign_day_id, status);
-CREATE INDEX IF NOT EXISTS ix_daily_reports_structure
-  ON daily_reports (campaign_id, structure_code, administrative_unit_id);
-CREATE INDEX IF NOT EXISTS ix_campaign_targets_structure
-  ON campaign_targets (campaign_id, structure_code, administrative_unit_id);
-CREATE INDEX IF NOT EXISTS ix_security_areas_campaign_woreda
-  ON security_affected_areas (campaign_id, woreda_id, accessibility_status);
-CREATE INDEX IF NOT EXISTS ix_surveillance_campaign_type
-  ON surveillance_alerts (campaign_id, alert_type, status);
-CREATE INDEX IF NOT EXISTS ix_operational_alerts_campaign_status
-  ON operational_alerts (campaign_id, status, severity);
-CREATE INDEX IF NOT EXISTS ix_campaigns_year_round
-  ON campaigns (campaign_year, round_number);
-CREATE INDEX IF NOT EXISTS ix_audit_logs_created
-  ON audit_logs (created_at DESC);
-CREATE INDEX IF NOT EXISTS ix_email_logs_created
-  ON email_delivery_logs (created_at DESC);
-CREATE INDEX IF NOT EXISTS ix_email_logs_status_type
-  ON email_delivery_logs (delivery_status, notification_type);
 CREATE TABLE IF NOT EXISTS branding_settings (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   system_name TEXT NOT NULL DEFAULT 'OHB-PCMS',
@@ -887,7 +843,73 @@ CREATE TABLE IF NOT EXISTS excel_sync_changes (
   rolled_back INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+`;
 
+const SCHEMA_INDEXES_SQL = `
+CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_targets_woreda
+  ON campaign_targets (campaign_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NULL AND woreda_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_targets_settlement
+  ON campaign_targets (campaign_id, woreda_id, settlement_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_targets_new_unit
+  ON campaign_targets (campaign_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_reports_woreda_day
+  ON daily_reports (campaign_id, campaign_day_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NULL AND woreda_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_reports_settlement_day
+  ON daily_reports (campaign_id, campaign_day_id, settlement_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_reports_new_unit_day
+  ON daily_reports (campaign_id, campaign_day_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_security_areas_old_settlement
+  ON security_affected_areas (campaign_id, settlement_id) WHERE structure_code = 'OLD_OROMIA' AND settlement_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_security_areas_new_unit
+  ON security_affected_areas (campaign_id, administrative_unit_id, settlement_name_override) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_vaccination_teams_old
+  ON vaccination_teams (campaign_id, campaign_day_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND woreda_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_vaccination_teams_new
+  ON vaccination_teams (campaign_id, campaign_day_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_social_mobilization_old
+  ON social_mobilization_records (campaign_id, campaign_day_id, woreda_id) WHERE structure_code = 'OLD_OROMIA' AND woreda_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_social_mobilization_new
+  ON social_mobilization_records (campaign_id, campaign_day_id, administrative_unit_id) WHERE structure_code = 'NEW_OROMIA' AND administrative_unit_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_daily_reports_campaign_day_status
+  ON daily_reports (campaign_id, campaign_day_id, status);
+CREATE INDEX IF NOT EXISTS ix_daily_reports_campaign_woreda_day
+  ON daily_reports (campaign_id, woreda_id, campaign_day_id);
+CREATE INDEX IF NOT EXISTS ix_daily_reports_structure
+  ON daily_reports (campaign_id, structure_code, administrative_unit_id);
+CREATE INDEX IF NOT EXISTS ix_campaign_targets_structure
+  ON campaign_targets (campaign_id, structure_code, administrative_unit_id);
+CREATE INDEX IF NOT EXISTS ix_campaign_targets_lookup
+  ON campaign_targets (campaign_id, woreda_id, settlement_id);
+CREATE INDEX IF NOT EXISTS ix_zero_dose_daily_report
+  ON zero_dose_records (daily_report_id);
+CREATE INDEX IF NOT EXISTS ix_under_vacc_daily_report
+  ON under_vaccinated_records (daily_report_id);
+CREATE INDEX IF NOT EXISTS ix_surveillance_daily_report
+  ON surveillance_alerts (daily_report_id);
+CREATE INDEX IF NOT EXISTS ix_vaccine_inv_daily_report
+  ON vaccine_inventory (daily_report_id);
+CREATE INDEX IF NOT EXISTS ix_report_approvals_report
+  ON report_approvals (daily_report_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_report_corrections_report
+  ON report_correction_requests (daily_report_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_user_geo_assignments_user
+  ON user_geographical_assignments (user_id);
+CREATE INDEX IF NOT EXISTS ix_user_sessions_user
+  ON user_sessions (user_id);
+CREATE INDEX IF NOT EXISTS ix_security_areas_campaign_woreda
+  ON security_affected_areas (campaign_id, woreda_id, accessibility_status);
+CREATE INDEX IF NOT EXISTS ix_surveillance_campaign_type
+  ON surveillance_alerts (campaign_id, alert_type, status);
+CREATE INDEX IF NOT EXISTS ix_operational_alerts_campaign_status
+  ON operational_alerts (campaign_id, status, severity);
+CREATE INDEX IF NOT EXISTS ix_campaigns_year_round
+  ON campaigns (campaign_year, round_number);
+CREATE INDEX IF NOT EXISTS ix_audit_logs_created
+  ON audit_logs (created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_email_logs_created
+  ON email_delivery_logs (created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_email_logs_status_type
+  ON email_delivery_logs (delivery_status, notification_type);
 CREATE INDEX IF NOT EXISTS ix_email_logs_dedup
   ON email_delivery_logs (dedup_key);
 CREATE INDEX IF NOT EXISTS ix_branding_history_created
@@ -916,19 +938,155 @@ const POSTGRES_SCHEMA_SQL = SQLITE_SCHEMA_SQL
   .replace(/INTEGER NOT NULL REFERENCES/g, 'BIGINT NOT NULL REFERENCES')
   .replace(/INTEGER UNIQUE REFERENCES/g, 'BIGINT UNIQUE REFERENCES')
   .replace(/INTEGER NOT NULL UNIQUE REFERENCES/g, 'BIGINT NOT NULL UNIQUE REFERENCES')
-  .replace(/REAL/g, 'DOUBLE PRECISION')
+  .replace(/\bREAL\b/g, 'DOUBLE PRECISION')
   .replace(/DEFAULT \(datetime\('now'\)\)/g, 'DEFAULT NOW()');
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 const SCHEMA_MIGRATIONS_LIST: Array<{ version: string; name: string }> = [
   { version: '001_initial_pcms', name: 'Baseline OHB-PCMS core schema' },
   { version: '002_branding_visibility_sync', name: 'Branding, role settings visibility, campaign years/rounds & Excel sync' },
   { version: '003_invitations_backup_admin_structures', name: 'Automated user invitations, hardened backup/restore metadata & New/Old Oromia administrative structures' },
   { version: '004_structure_isolation_and_safe_user_delete', name: 'Strict Old vs New Oromia structure isolation across operational tables & safe user deletion history' },
+  { version: '005_pg_ordered_migrations_and_report_indexes', name: 'Ordered table-before-alter-before-index migrations for PostgreSQL/SQLite & reports query indexes' },
 ];
 
+const POSTGRES_ALTER_STATEMENTS: string[] = [
+  `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS campaign_year_id BIGINT REFERENCES campaign_years(id) ON DELETE RESTRICT`,
+  `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS round_label TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS invitation_status TEXT NOT NULL DEFAULT 'ACTIVATED'`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS activated_at TEXT`,
+  `ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS db_dialect TEXT NOT NULL DEFAULT 'postgres'`,
+  `ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS schema_version INTEGER NOT NULL DEFAULT 5`,
+  `ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS app_version TEXT NOT NULL DEFAULT '2.0.0'`,
+  `ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_status TEXT NOT NULL DEFAULT 'VALIDATED'`,
+  `ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS last_validated_at TEXT`,
+  `ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_summary_json TEXT NOT NULL DEFAULT '{}'`,
+  `ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS is_automatic INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE administrative_structures ADD COLUMN IF NOT EXISTS version TEXT NOT NULL DEFAULT '1.0'`,
+  `ALTER TABLE administrative_structures ADD COLUMN IF NOT EXISTS source_checksum TEXT`,
+  `ALTER TABLE administrative_structure_units ADD COLUMN IF NOT EXISTS old_zone_id BIGINT REFERENCES zones(id) ON DELETE SET NULL`,
+  `ALTER TABLE administrative_structure_units ADD COLUMN IF NOT EXISTS old_woreda_id BIGINT REFERENCES woredas(id) ON DELETE SET NULL`,
+  `ALTER TABLE administrative_unit_mappings ADD COLUMN IF NOT EXISTS old_woreda_id BIGINT REFERENCES woredas(id) ON DELETE SET NULL`,
+  `ALTER TABLE email_delivery_logs ADD COLUMN IF NOT EXISTS dedup_key TEXT`,
+
+  `ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'ALL'`,
+  `ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE CASCADE`,
+  `ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS zone_town_city TEXT`,
+  `ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS administration TEXT`,
+
+  `ALTER TABLE campaign_targets ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+  `ALTER TABLE campaign_targets ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE CASCADE`,
+  `ALTER TABLE campaign_targets ALTER COLUMN woreda_id DROP NOT NULL`,
+
+  `ALTER TABLE import_batches ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+  `ALTER TABLE excel_sync_jobs ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+
+  `ALTER TABLE daily_reports ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+  `ALTER TABLE daily_reports ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE RESTRICT`,
+  `ALTER TABLE daily_reports ALTER COLUMN woreda_id DROP NOT NULL`,
+
+  `ALTER TABLE vaccine_transactions ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+  `ALTER TABLE vaccine_transactions ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL`,
+  `ALTER TABLE vaccine_transactions ALTER COLUMN woreda_id DROP NOT NULL`,
+
+  `ALTER TABLE surveillance_alerts ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+  `ALTER TABLE surveillance_alerts ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL`,
+  `ALTER TABLE surveillance_alerts ALTER COLUMN woreda_id DROP NOT NULL`,
+
+  `ALTER TABLE security_affected_areas ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+  `ALTER TABLE security_affected_areas ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL`,
+  `ALTER TABLE security_affected_areas ADD COLUMN IF NOT EXISTS settlement_name_override TEXT`,
+  `ALTER TABLE security_affected_areas ALTER COLUMN woreda_id DROP NOT NULL`,
+  `ALTER TABLE security_affected_areas ALTER COLUMN settlement_id DROP NOT NULL`,
+
+  `ALTER TABLE zero_dose_records ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+  `ALTER TABLE zero_dose_records ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL`,
+  `ALTER TABLE zero_dose_records ALTER COLUMN woreda_id DROP NOT NULL`,
+
+  `ALTER TABLE under_vaccinated_records ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+  `ALTER TABLE under_vaccinated_records ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL`,
+  `ALTER TABLE under_vaccinated_records ALTER COLUMN woreda_id DROP NOT NULL`,
+
+  `ALTER TABLE vaccination_teams ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+  `ALTER TABLE vaccination_teams ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL`,
+  `ALTER TABLE vaccination_teams ALTER COLUMN woreda_id DROP NOT NULL`,
+
+  `ALTER TABLE social_mobilization_records ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+  `ALTER TABLE social_mobilization_records ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL`,
+  `ALTER TABLE social_mobilization_records ALTER COLUMN woreda_id DROP NOT NULL`,
+
+  `ALTER TABLE operational_alerts ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA'`,
+  `ALTER TABLE operational_alerts ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL`,
+
+  `ALTER TABLE report_submissions ADD COLUMN IF NOT EXISTS submitted_by_username TEXT`,
+  `ALTER TABLE report_submissions ADD COLUMN IF NOT EXISTS submitted_by_name TEXT`,
+  `ALTER TABLE report_submissions ALTER COLUMN submitted_by DROP NOT NULL`,
+
+  `ALTER TABLE report_approvals ADD COLUMN IF NOT EXISTS actor_username TEXT`,
+  `ALTER TABLE report_approvals ADD COLUMN IF NOT EXISTS actor_name TEXT`,
+  `ALTER TABLE report_approvals ALTER COLUMN actor_id DROP NOT NULL`,
+
+  `ALTER TABLE report_correction_requests ADD COLUMN IF NOT EXISTS requested_by_username TEXT`,
+  `ALTER TABLE report_correction_requests ADD COLUMN IF NOT EXISTS requested_by_name TEXT`,
+  `ALTER TABLE report_correction_requests ALTER COLUMN requested_by DROP NOT NULL`,
+];
+
+const STALE_PG_PARTIAL_INDEXES = [
+  'uq_campaign_targets_woreda',
+  'uq_campaign_targets_settlement',
+  'uq_daily_reports_woreda_day',
+  'uq_daily_reports_settlement_day',
+];
+
+async function runPostgresSchemaMigrations(db: DbClient): Promise<void> {
+  for (const stmt of POSTGRES_ALTER_STATEMENTS) {
+    try {
+      await db.execRaw(stmt);
+    } catch (err) {
+      const pgErr = err as { code?: string; routine?: string; message?: string };
+      console.error(
+        `[OHB-PCMS Schema] PostgreSQL migration failed (code=${pgErr.code || 'unknown'}, routine=${pgErr.routine || 'unknown'}): ${stmt} -> ${pgErr.message || String(err)}`
+      );
+      throw err;
+    }
+  }
+
+  // Upgrade constraints safely without disturbing existing records
+  await db.execRaw(`
+    DO $$
+    BEGIN
+      ALTER TABLE user_geographical_assignments DROP CONSTRAINT IF EXISTS user_geographical_assignments_scope_level_check;
+      ALTER TABLE user_geographical_assignments ADD CONSTRAINT user_geographical_assignments_scope_level_check
+        CHECK (scope_level IN ('NATIONAL','REGION','ZONE','WOREDA','SETTLEMENT','ADMINISTRATION'));
+      ALTER TABLE security_affected_areas DROP CONSTRAINT IF EXISTS security_affected_areas_campaign_id_settlement_id_key;
+      ALTER TABLE vaccination_teams DROP CONSTRAINT IF EXISTS vaccination_teams_campaign_id_campaign_day_id_woreda_id_key;
+      ALTER TABLE social_mobilization_records DROP CONSTRAINT IF EXISTS social_mobilization_records_campaign_id_campaign_day_id_woreda_id_key;
+      ALTER TABLE report_submissions DROP CONSTRAINT IF EXISTS report_submissions_submitted_by_fkey;
+      ALTER TABLE report_submissions ADD CONSTRAINT report_submissions_submitted_by_fkey FOREIGN KEY (submitted_by) REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE report_approvals DROP CONSTRAINT IF EXISTS report_approvals_actor_id_fkey;
+      ALTER TABLE report_approvals ADD CONSTRAINT report_approvals_actor_id_fkey FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE report_correction_requests DROP CONSTRAINT IF EXISTS report_correction_requests_requested_by_fkey;
+      ALTER TABLE report_correction_requests ADD CONSTRAINT report_correction_requests_requested_by_fkey FOREIGN KEY (requested_by) REFERENCES users(id) ON DELETE SET NULL;
+    EXCEPTION WHEN others THEN
+      RAISE NOTICE 'OHB-PCMS constraint upgrade skipped: % (%)', SQLERRM, SQLSTATE;
+    END $$;
+  `);
+
+  // Drop obsolete pre-v4 partial unique indexes lacking structure_code so Step 3 recreates them cleanly
+  for (const idxName of STALE_PG_PARTIAL_INDEXES) {
+    const existing = await db.queryOne<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1`,
+      [idxName]
+    );
+    if (existing && !existing.indexdef.includes('structure_code')) {
+      await db.execRaw(`DROP INDEX IF EXISTS ${idxName}`);
+    }
+  }
+}
+
 export async function ensureSchema(db: DbClient): Promise<void> {
+  // Step 1: On SQLite, upgrade legacy tables before creating tables/indexes
   if (db.dialect === 'sqlite') {
     const tableCheck = await db.queryOne<{ name: string }>(
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`
@@ -942,23 +1100,27 @@ export async function ensureSchema(db: DbClient): Promise<void> {
 
     let needsMig004 = !hasMig004;
     if (!needsMig004) {
-      for (const tbl of [
-        'user_geographical_assignments',
-        'campaign_targets',
-        'import_batches',
-        'excel_sync_jobs',
-        'daily_reports',
-        'vaccine_transactions',
-        'surveillance_alerts',
-        'security_affected_areas',
-        'zero_dose_records',
-        'under_vaccinated_records',
-        'vaccination_teams',
-        'social_mobilization_records',
-        'operational_alerts',
-      ]) {
+      const checks: Array<[string, string[]]> = [
+        ['user_geographical_assignments', ['structure_code', 'administrative_unit_id', 'zone_town_city', 'administration']],
+        ['campaign_targets', ['structure_code', 'administrative_unit_id']],
+        ['import_batches', ['structure_code']],
+        ['excel_sync_jobs', ['structure_code']],
+        ['daily_reports', ['structure_code', 'administrative_unit_id']],
+        ['vaccine_transactions', ['structure_code', 'administrative_unit_id']],
+        ['surveillance_alerts', ['structure_code', 'administrative_unit_id']],
+        ['security_affected_areas', ['structure_code', 'administrative_unit_id', 'settlement_name_override']],
+        ['zero_dose_records', ['structure_code', 'administrative_unit_id']],
+        ['under_vaccinated_records', ['structure_code', 'administrative_unit_id']],
+        ['vaccination_teams', ['structure_code', 'administrative_unit_id']],
+        ['social_mobilization_records', ['structure_code', 'administrative_unit_id']],
+        ['operational_alerts', ['structure_code', 'administrative_unit_id']],
+        ['report_submissions', ['submitted_by_username', 'submitted_by_name']],
+        ['report_approvals', ['actor_username', 'actor_name']],
+        ['report_correction_requests', ['requested_by_username', 'requested_by_name']],
+      ];
+      for (const [tbl, requiredCols] of checks) {
         const cols = await db.query<{ name: string }>(`PRAGMA table_info(${tbl})`);
-        if (cols.length > 0 && !cols.some((c) => c.name === 'structure_code')) {
+        if (cols.length > 0 && requiredCols.some((reqCol) => !cols.some((c) => c.name === reqCol))) {
           needsMig004 = true;
           break;
         }
@@ -970,108 +1132,17 @@ export async function ensureSchema(db: DbClient): Promise<void> {
     }
   }
 
-  const ddl = db.dialect === 'postgres' ? POSTGRES_SCHEMA_SQL : SQLITE_SCHEMA_SQL;
-  await db.execRaw(ddl);
+  // Step 2: Create all missing tables ONLY (no indexes yet, preventing PG 42703 on pre-existing tables)
+  const tablesDdl = db.dialect === 'postgres' ? POSTGRES_SCHEMA_SQL : SQLITE_SCHEMA_SQL;
+  await db.execRaw(tablesDdl);
 
-  // Non-destructive column & constraint migrations for existing databases
+  // Step 3: Apply all idempotent column & constraint migrations BEFORE creating any indexes
   if (db.dialect === 'postgres') {
-    await db.execRaw(
-      `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS campaign_year_id BIGINT REFERENCES campaign_years(id) ON DELETE RESTRICT;
-       ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS round_label TEXT;
-       ALTER TABLE users ADD COLUMN IF NOT EXISTS invitation_status TEXT NOT NULL DEFAULT 'ACTIVATED';
-       ALTER TABLE users ADD COLUMN IF NOT EXISTS activated_at TEXT;
-       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS db_dialect TEXT NOT NULL DEFAULT 'postgres';
-       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS schema_version INTEGER NOT NULL DEFAULT 4;
-       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS app_version TEXT NOT NULL DEFAULT '2.0.0';
-       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_status TEXT NOT NULL DEFAULT 'VALIDATED';
-       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS last_validated_at TEXT;
-       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS validation_summary_json TEXT NOT NULL DEFAULT '{}';
-       ALTER TABLE backup_records ADD COLUMN IF NOT EXISTS is_automatic INTEGER NOT NULL DEFAULT 0;
-       ALTER TABLE administrative_structures ADD COLUMN IF NOT EXISTS version TEXT NOT NULL DEFAULT '1.0';
-       ALTER TABLE administrative_structures ADD COLUMN IF NOT EXISTS source_checksum TEXT;
-
-       ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'ALL';
-       ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE CASCADE;
-       ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS zone_town_city TEXT;
-       ALTER TABLE user_geographical_assignments ADD COLUMN IF NOT EXISTS administration TEXT;
-
-       ALTER TABLE campaign_targets ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-       ALTER TABLE campaign_targets ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE CASCADE;
-       ALTER TABLE campaign_targets ALTER COLUMN woreda_id DROP NOT NULL;
-
-       ALTER TABLE import_batches ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-       ALTER TABLE excel_sync_jobs ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-
-       ALTER TABLE daily_reports ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-       ALTER TABLE daily_reports ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE RESTRICT;
-       ALTER TABLE daily_reports ALTER COLUMN woreda_id DROP NOT NULL;
-
-       ALTER TABLE vaccine_transactions ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-       ALTER TABLE vaccine_transactions ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
-       ALTER TABLE vaccine_transactions ALTER COLUMN woreda_id DROP NOT NULL;
-
-       ALTER TABLE surveillance_alerts ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-       ALTER TABLE surveillance_alerts ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
-       ALTER TABLE surveillance_alerts ALTER COLUMN woreda_id DROP NOT NULL;
-
-       ALTER TABLE security_affected_areas ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-       ALTER TABLE security_affected_areas ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
-       ALTER TABLE security_affected_areas ADD COLUMN IF NOT EXISTS settlement_name_override TEXT;
-       ALTER TABLE security_affected_areas ALTER COLUMN woreda_id DROP NOT NULL;
-       ALTER TABLE security_affected_areas ALTER COLUMN settlement_id DROP NOT NULL;
-
-       ALTER TABLE zero_dose_records ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-       ALTER TABLE zero_dose_records ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
-       ALTER TABLE zero_dose_records ALTER COLUMN woreda_id DROP NOT NULL;
-
-       ALTER TABLE under_vaccinated_records ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-       ALTER TABLE under_vaccinated_records ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
-       ALTER TABLE under_vaccinated_records ALTER COLUMN woreda_id DROP NOT NULL;
-
-       ALTER TABLE vaccination_teams ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-       ALTER TABLE vaccination_teams ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
-       ALTER TABLE vaccination_teams ALTER COLUMN woreda_id DROP NOT NULL;
-
-       ALTER TABLE social_mobilization_records ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-       ALTER TABLE social_mobilization_records ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
-       ALTER TABLE social_mobilization_records ALTER COLUMN woreda_id DROP NOT NULL;
-
-       ALTER TABLE operational_alerts ADD COLUMN IF NOT EXISTS structure_code TEXT NOT NULL DEFAULT 'OLD_OROMIA';
-       ALTER TABLE operational_alerts ADD COLUMN IF NOT EXISTS administrative_unit_id BIGINT REFERENCES administrative_structure_units(id) ON DELETE SET NULL;
-
-       ALTER TABLE report_submissions ADD COLUMN IF NOT EXISTS submitted_by_username TEXT;
-       ALTER TABLE report_submissions ADD COLUMN IF NOT EXISTS submitted_by_name TEXT;
-       ALTER TABLE report_submissions ALTER COLUMN submitted_by DROP NOT NULL;
-
-       ALTER TABLE report_approvals ADD COLUMN IF NOT EXISTS actor_username TEXT;
-       ALTER TABLE report_approvals ADD COLUMN IF NOT EXISTS actor_name TEXT;
-       ALTER TABLE report_approvals ALTER COLUMN actor_id DROP NOT NULL;
-
-       ALTER TABLE report_correction_requests ADD COLUMN IF NOT EXISTS requested_by_username TEXT;
-       ALTER TABLE report_correction_requests ADD COLUMN IF NOT EXISTS requested_by_name TEXT;
-       ALTER TABLE report_correction_requests ALTER COLUMN requested_by DROP NOT NULL;
-
-       DO $$
-       BEGIN
-         ALTER TABLE user_geographical_assignments DROP CONSTRAINT IF EXISTS user_geographical_assignments_scope_level_check;
-         ALTER TABLE user_geographical_assignments ADD CONSTRAINT user_geographical_assignments_scope_level_check
-           CHECK (scope_level IN ('NATIONAL','REGION','ZONE','WOREDA','SETTLEMENT','ADMINISTRATION'));
-         ALTER TABLE security_affected_areas DROP CONSTRAINT IF EXISTS security_affected_areas_campaign_id_settlement_id_key;
-         ALTER TABLE vaccination_teams DROP CONSTRAINT IF EXISTS vaccination_teams_campaign_id_campaign_day_id_woreda_id_key;
-         ALTER TABLE social_mobilization_records DROP CONSTRAINT IF EXISTS social_mobilization_records_campaign_id_campaign_day_id_woreda_id_key;
-         ALTER TABLE report_submissions DROP CONSTRAINT IF EXISTS report_submissions_submitted_by_fkey;
-         ALTER TABLE report_submissions ADD CONSTRAINT report_submissions_submitted_by_fkey FOREIGN KEY (submitted_by) REFERENCES users(id) ON DELETE SET NULL;
-         ALTER TABLE report_approvals DROP CONSTRAINT IF EXISTS report_approvals_actor_id_fkey;
-         ALTER TABLE report_approvals ADD CONSTRAINT report_approvals_actor_id_fkey FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL;
-         ALTER TABLE report_correction_requests DROP CONSTRAINT IF EXISTS report_correction_requests_requested_by_fkey;
-         ALTER TABLE report_correction_requests ADD CONSTRAINT report_correction_requests_requested_by_fkey FOREIGN KEY (requested_by) REFERENCES users(id) ON DELETE SET NULL;
-       EXCEPTION WHEN others THEN NULL;
-       END $$;`
-    );
+    await runPostgresSchemaMigrations(db);
   } else {
     const ensureSqliteCol = async (table: string, col: string, ddlDef: string) => {
       const cols = await db.query<{ name: string }>(`PRAGMA table_info(${table})`);
-      if (!cols.some((c) => c.name === col)) {
+      if (cols.length > 0 && !cols.some((c) => c.name === col)) {
         await db.execute(`ALTER TABLE ${table} ADD COLUMN ${ddlDef}`);
       }
     };
@@ -1080,7 +1151,7 @@ export async function ensureSchema(db: DbClient): Promise<void> {
     await ensureSqliteCol('users', 'invitation_status', "invitation_status TEXT NOT NULL DEFAULT 'ACTIVATED'");
     await ensureSqliteCol('users', 'activated_at', 'activated_at TEXT');
     await ensureSqliteCol('backup_records', 'db_dialect', "db_dialect TEXT NOT NULL DEFAULT 'sqlite'");
-    await ensureSqliteCol('backup_records', 'schema_version', 'schema_version INTEGER NOT NULL DEFAULT 4');
+    await ensureSqliteCol('backup_records', 'schema_version', 'schema_version INTEGER NOT NULL DEFAULT 5');
     await ensureSqliteCol('backup_records', 'app_version', "app_version TEXT NOT NULL DEFAULT '2.0.0'");
     await ensureSqliteCol('backup_records', 'validation_status', "validation_status TEXT NOT NULL DEFAULT 'VALIDATED'");
     await ensureSqliteCol('backup_records', 'last_validated_at', 'last_validated_at TEXT');
@@ -1088,16 +1159,43 @@ export async function ensureSchema(db: DbClient): Promise<void> {
     await ensureSqliteCol('backup_records', 'is_automatic', 'is_automatic INTEGER NOT NULL DEFAULT 0');
     await ensureSqliteCol('administrative_structures', 'version', "version TEXT NOT NULL DEFAULT '1.0'");
     await ensureSqliteCol('administrative_structures', 'source_checksum', 'source_checksum TEXT');
+    await ensureSqliteCol('administrative_structure_units', 'old_zone_id', 'old_zone_id INTEGER REFERENCES zones(id) ON DELETE SET NULL');
+    await ensureSqliteCol('administrative_structure_units', 'old_woreda_id', 'old_woreda_id INTEGER REFERENCES woredas(id) ON DELETE SET NULL');
+    await ensureSqliteCol('administrative_unit_mappings', 'old_woreda_id', 'old_woreda_id INTEGER REFERENCES woredas(id) ON DELETE SET NULL');
+    await ensureSqliteCol('email_delivery_logs', 'dedup_key', 'dedup_key TEXT');
   }
 
+  // Step 4: Create all indexes (now guaranteed that every referenced column exists)
+  if (db.dialect === 'postgres') {
+    const idxStatements = SCHEMA_INDEXES_SQL
+      .split(';')
+      .map((stmt) => stmt.trim())
+      .filter(Boolean);
+    for (const stmt of idxStatements) {
+      try {
+        await db.execRaw(stmt);
+      } catch (err) {
+        const pgErr = err as { code?: string; routine?: string; message?: string };
+        console.error(
+          `[OHB-PCMS Schema] PostgreSQL index creation failed (code=${pgErr.code || 'unknown'}, routine=${pgErr.routine || 'unknown'}): ${stmt} -> ${pgErr.message || String(err)}`
+        );
+        throw err;
+      }
+    }
+  } else {
+    await db.execRaw(SCHEMA_INDEXES_SQL);
+  }
+
+  // Step 5: Record applied migrations idempotently
   for (const mig of SCHEMA_MIGRATIONS_LIST) {
-    const exists = await db.queryOne<{ version: string }>(
-      `SELECT version FROM schema_migrations WHERE version = $1`,
-      [mig.version]
-    );
-    if (!exists) {
+    if (db.dialect === 'postgres') {
       await db.execute(
-        `INSERT INTO schema_migrations (version, name) VALUES ($1, $2)`,
+        `INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`,
+        [mig.version, mig.name]
+      );
+    } else {
+      await db.execute(
+        `INSERT OR IGNORE INTO schema_migrations (version, name) VALUES ($1, $2)`,
         [mig.version, mig.name]
       );
     }

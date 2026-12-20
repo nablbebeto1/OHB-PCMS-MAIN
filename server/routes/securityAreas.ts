@@ -10,6 +10,7 @@ import {
   requireSettingVisible,
 } from '../middleware/auth.ts';
 import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 
 export function createSecurityAreasRouter(db: DbClient) {
   const router = express.Router();
@@ -18,7 +19,7 @@ export function createSecurityAreasRouter(db: DbClient) {
   router.use(requireSettingVisible('securityAreas'));
 
   // List all security-affected settlements with daily/cumulative vaccination progress
-  router.get('/', requirePermission('security_area:read'), async (req: Request, res: Response) => {
+  router.get('/', requirePermission('security_area:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
@@ -104,10 +105,10 @@ export function createSecurityAreasRouter(db: DbClient) {
         verifiedCoordinatesCount: verifiedCoordCount,
       },
     });
-  });
+  }));
 
   // Update security status, unreached population, officer, and operational remarks
-  router.put('/:id', requirePermission('security_area:manage'), async (req: Request, res: Response) => {
+  router.put('/:id', requirePermission('security_area:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const areaId = Number(req.params.id);
     const existing = await db.queryOne<{ id: number; woreda_id: number }>(
@@ -181,10 +182,10 @@ export function createSecurityAreasRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Register a new security-affected settlement
-  router.post('/', requirePermission('security_area:manage'), async (req: Request, res: Response) => {
+  router.post('/', requirePermission('security_area:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const {
       campaignId,
@@ -267,7 +268,7 @@ export function createSecurityAreasRouter(db: DbClient) {
       req,
     });
     res.status(201).json({ id });
-  });
+  }));
 
   return router;
 }

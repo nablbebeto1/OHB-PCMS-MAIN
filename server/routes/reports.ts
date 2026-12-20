@@ -11,7 +11,20 @@ import {
   requireSettingVisible,
 } from '../middleware/auth.ts';
 import { sendEmailNotification } from '../services/emailService.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
+
+function parsePositiveInt(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const str = String(raw).trim();
+  if (!/^\d+$/.test(str)) return null;
+  const num = Number(str);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+function hasParamValue(raw: unknown): boolean {
+  return raw !== undefined && raw !== null && String(raw).trim() !== '';
+}
 
 export interface ReportMutationInput {
   campaignId: number;
@@ -108,7 +121,10 @@ export function createReportsRouter(db: DbClient) {
               c.target_divisor_days, c.include_60_120m_in_total, c.include_lost_in_wastage,
               c.wastage_alert_threshold_pct,
               cd.day_number, cd.day_label, cd.campaign_date, cd.day_type,
-              w.name AS woreda_name, z.id AS zone_id, z.name AS zone_name, r.name AS region_name,
+              COALESCE(w.name, asu.woreda_name) AS woreda_name,
+              z.id AS zone_id,
+              COALESCE(z.name, asu.zone_town_city) AS zone_name,
+              COALESCE(r.name, 'Oromia') AS region_name,
               s.name AS settlement_name,
               cu.full_name AS created_by_name, su.full_name AS submitted_by_name,
               au.full_name AS approved_by_name,
@@ -117,14 +133,17 @@ export function createReportsRouter(db: DbClient) {
        FROM daily_reports dr
        JOIN campaigns c ON c.id = dr.campaign_id
        JOIN campaign_days cd ON cd.id = dr.campaign_day_id
-       JOIN woredas w ON w.id = dr.woreda_id
-       JOIN zones z ON z.id = w.zone_id
-       JOIN regions r ON r.id = z.region_id
+       LEFT JOIN woredas w ON w.id = dr.woreda_id
+       LEFT JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN regions r ON r.id = z.region_id
+       LEFT JOIN administrative_structure_units asu ON asu.id = dr.administrative_unit_id
        LEFT JOIN settlements s ON s.id = dr.settlement_id
        LEFT JOIN users cu ON cu.id = dr.created_by
        LEFT JOIN users su ON su.id = dr.submitted_by
        LEFT JOIN users au ON au.id = dr.approved_by
-       LEFT JOIN campaign_targets ct ON ct.campaign_id = dr.campaign_id AND ct.woreda_id = dr.woreda_id
+       LEFT JOIN campaign_targets ct ON ct.campaign_id = dr.campaign_id
+         AND ct.woreda_id = dr.woreda_id
+         AND COALESCE(ct.structure_code, 'OLD_OROMIA') = COALESCE(dr.structure_code, 'OLD_OROMIA')
          AND ((dr.settlement_id IS NULL AND ct.settlement_id IS NULL) OR ct.settlement_id = dr.settlement_id)
        WHERE dr.id = $1`,
       [reportId]
@@ -201,12 +220,28 @@ export function createReportsRouter(db: DbClient) {
   }
 
   // List daily reports (filtered by campaign, day, zone, woreda, status, scope)
-  router.get('/', requirePermission('daily_report:read'), async (req: Request, res: Response) => {
+  router.get('/', requirePermission('daily_report:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const campaignId = req.query.campaignId ? Number(req.query.campaignId) : null;
-    const campaignDayId = req.query.campaignDayId ? Number(req.query.campaignDayId) : null;
-    const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
-    const woredaId = req.query.woredaId ? Number(req.query.woredaId) : null;
+    const campaignId = parsePositiveInt(req.query.campaignId);
+    const campaignDayId = parsePositiveInt(req.query.campaignDayId);
+    const zoneId = parsePositiveInt(req.query.zoneId);
+    const woredaId = parsePositiveInt(req.query.woredaId);
+    if (hasParamValue(req.query.campaignId) && campaignId === null) {
+      res.status(400).json({ detail: 'Invalid campaignId parameter. Must be a positive integer.' });
+      return;
+    }
+    if (hasParamValue(req.query.campaignDayId) && campaignDayId === null) {
+      res.status(400).json({ detail: 'Invalid campaignDayId parameter. Must be a positive integer.' });
+      return;
+    }
+    if (hasParamValue(req.query.zoneId) && zoneId === null) {
+      res.status(400).json({ detail: 'Invalid zoneId parameter. Must be a positive integer.' });
+      return;
+    }
+    if (hasParamValue(req.query.woredaId) && woredaId === null) {
+      res.status(400).json({ detail: 'Invalid woredaId parameter. Must be a positive integer.' });
+      return;
+    }
     const status = req.query.status ? String(req.query.status) : null;
     const reportScope = req.query.reportScope ? String(req.query.reportScope) : null;
 
@@ -245,7 +280,9 @@ export function createReportsRouter(db: DbClient) {
               dr.report_scope, dr.status, dr.version_number, dr.is_locked, dr.rejection_reason,
               dr.remarks, dr.submitted_by, dr.submitted_at, dr.approved_by, dr.approved_at, dr.updated_at,
               cd.day_number, cd.day_label, cd.campaign_date,
-              w.name AS woreda_name, z.name AS zone_name, z.id AS zone_id, s.name AS settlement_name,
+              COALESCE(w.name, asu.woreda_name) AS woreda_name,
+              COALESCE(z.name, asu.zone_town_city) AS zone_name,
+              z.id AS zone_id, s.name AS settlement_name,
               c.target_divisor_days, c.include_60_120m_in_total,
               COALESCE(ct.total_planned_target, 0) AS total_planned_target,
               COALESCE(vr.age_0_11m_vaccinated_before, 0) + COALESCE(vr.age_0_11m_not_vaccinated_before, 0) +
@@ -259,10 +296,13 @@ export function createReportsRouter(db: DbClient) {
        FROM daily_reports dr
        JOIN campaigns c ON c.id = dr.campaign_id
        JOIN campaign_days cd ON cd.id = dr.campaign_day_id
-       JOIN woredas w ON w.id = dr.woreda_id
-       JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN woredas w ON w.id = dr.woreda_id
+       LEFT JOIN zones z ON z.id = w.zone_id
+       LEFT JOIN administrative_structure_units asu ON asu.id = dr.administrative_unit_id
        LEFT JOIN settlements s ON s.id = dr.settlement_id
-       LEFT JOIN campaign_targets ct ON ct.campaign_id = dr.campaign_id AND ct.woreda_id = dr.woreda_id
+       LEFT JOIN campaign_targets ct ON ct.campaign_id = dr.campaign_id
+         AND ct.woreda_id = dr.woreda_id
+         AND COALESCE(ct.structure_code, 'OLD_OROMIA') = COALESCE(dr.structure_code, 'OLD_OROMIA')
          AND ((dr.settlement_id IS NULL AND ct.settlement_id IS NULL) OR ct.settlement_id = dr.settlement_id)
        LEFT JOIN vaccination_records vr ON vr.daily_report_id = dr.id
        LEFT JOIN vaccination_teams vt ON vt.daily_report_id = dr.id
@@ -271,7 +311,7 @@ export function createReportsRouter(db: DbClient) {
        LEFT JOIN users su ON su.id = dr.submitted_by
        LEFT JOIN users au ON au.id = dr.approved_by
        WHERE ${where} AND ${scope.sql}
-       ORDER BY cd.day_number DESC, z.name, w.name, dr.id DESC`,
+       ORDER BY cd.day_number DESC, COALESCE(z.name, asu.zone_town_city), COALESCE(w.name, asu.woreda_name), dr.id DESC`,
       [...params, ...scope.params]
     );
 
@@ -289,13 +329,21 @@ export function createReportsRouter(db: DbClient) {
     });
 
     res.json({ reports: enriched });
-  });
+  }));
 
   // Aggregated Summary View (fixes broken Excel Summary sheet across all Days 1..N)
-  router.get('/summary', requirePermission('daily_report:read'), async (req: Request, res: Response) => {
+  router.get('/summary', requirePermission('daily_report:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
+    if (hasParamValue(req.query.campaignId) && parsePositiveInt(req.query.campaignId) === null) {
+      res.status(400).json({ detail: 'Invalid campaignId parameter. Must be a positive integer.' });
+      return;
+    }
+    if (hasParamValue(req.query.zoneId) && parsePositiveInt(req.query.zoneId) === null) {
+      res.status(400).json({ detail: 'Invalid zoneId parameter. Must be a positive integer.' });
+      return;
+    }
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
-    const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
+    const zoneId = parsePositiveInt(req.query.zoneId);
     const campaign = await db.queryOne<{
       id: number;
       target_divisor_days: number;
@@ -368,12 +416,16 @@ export function createReportsRouter(db: DbClient) {
     });
 
     res.json({ summary });
-  });
+  }));
 
   // Get single full report + history + correction requests
-  router.get('/:id', requirePermission('daily_report:read'), async (req: Request, res: Response) => {
+  router.get('/:id', requirePermission('daily_report:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const reportId = Number(req.params.id);
+    const reportId = parsePositiveInt(req.params.id);
+    if (!reportId) {
+      res.status(400).json({ detail: 'Invalid report ID.' });
+      return;
+    }
     const full = await hydrateFullReport(reportId);
     if (!full) {
       res.status(404).json({ detail: 'Daily report not found.' });
@@ -384,7 +436,7 @@ export function createReportsRouter(db: DbClient) {
       return;
     }
     res.json({ report: full });
-  });
+  }));
 
   // Upsert / Save Draft daily report with server-side validation & calculations
   async function saveReportBody(userId: number, existingReportId: number | null, body: ReportMutationInput) {
@@ -688,13 +740,19 @@ export function createReportsRouter(db: DbClient) {
   }
 
   // Create draft daily report
-  router.post('/', requirePermission('daily_report:create'), async (req: Request, res: Response) => {
+  router.post('/', requirePermission('daily_report:create'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const body = req.body as ReportMutationInput;
-    if (!body?.campaignId || !body?.campaignDayId || !body?.woredaId) {
-      res.status(400).json({ detail: 'campaignId, campaignDayId, and woredaId are required.' });
+    const campaignId = parsePositiveInt(body?.campaignId);
+    const campaignDayId = parsePositiveInt(body?.campaignDayId);
+    const woredaId = parsePositiveInt(body?.woredaId);
+    if (!campaignId || !campaignDayId || !woredaId) {
+      res.status(400).json({ detail: 'Valid positive integer campaignId, campaignDayId, and woredaId are required.' });
       return;
     }
+    body.campaignId = campaignId;
+    body.campaignDayId = campaignDayId;
+    body.woredaId = woredaId;
     if (!(await canAccessWoreda(db, user, Number(body.woredaId)))) {
       res.status(403).json({ detail: 'Cannot create a report outside your assigned geographical area.' });
       return;
@@ -724,7 +782,26 @@ export function createReportsRouter(db: DbClient) {
       return;
     }
 
-    const { reportId, warnings } = await saveReportBody(user.id, null, body);
+    let saveResult: { reportId: number; warnings: string[] };
+    try {
+      saveResult = await saveReportBody(user.id, null, body);
+    } catch (err) {
+      const code = err instanceof Error ? err.message : '';
+      if (code === 'CAMPAIGN_NOT_FOUND') {
+        res.status(404).json({ detail: 'Campaign not found.' });
+        return;
+      }
+      if (code === 'CAMPAIGN_DAY_NOT_FOUND') {
+        res.status(404).json({ detail: 'Campaign day not found for this campaign.' });
+        return;
+      }
+      if (code === 'CAMPAIGN_DAY_LOCKED') {
+        res.status(409).json({ detail: 'This campaign day is locked and cannot accept reports.' });
+        return;
+      }
+      throw err;
+    }
+    const { reportId, warnings } = saveResult;
     const full = await hydrateFullReport(reportId);
     await recordAuditLog(db, {
       actorUserId: user.id,
@@ -772,12 +849,16 @@ export function createReportsRouter(db: DbClient) {
     }
 
     res.status(201).json({ report: full, warnings });
-  });
+  }));
 
   // Update draft or returned report (rejects if SUBMITTED/APPROVED/LOCKED)
-  router.put('/:id', requirePermission('daily_report:update'), async (req: Request, res: Response) => {
+  router.put('/:id', requirePermission('daily_report:update'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const reportId = Number(req.params.id);
+    const reportId = parsePositiveInt(req.params.id);
+    if (!reportId) {
+      res.status(400).json({ detail: 'Invalid report ID.' });
+      return;
+    }
     const existing = await db.queryOne<{ id: number; woreda_id: number; status: string; is_locked: number }>(
       `SELECT id, woreda_id, status, is_locked FROM daily_reports WHERE id = $1`,
       [reportId]
@@ -821,12 +902,16 @@ export function createReportsRouter(db: DbClient) {
       req,
     });
     res.json({ report: full, warnings });
-  });
+  }));
 
   // Delete draft report only
-  router.delete('/:id', requirePermission('daily_report:delete'), async (req: Request, res: Response) => {
+  router.delete('/:id', requirePermission('daily_report:delete'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const reportId = Number(req.params.id);
+    const reportId = parsePositiveInt(req.params.id);
+    if (!reportId) {
+      res.status(400).json({ detail: 'Invalid report ID.' });
+      return;
+    }
     const existing = await db.queryOne<{ id: number; woreda_id: number; status: string; is_locked: number }>(
       `SELECT id, woreda_id, status, is_locked FROM daily_reports WHERE id = $1`,
       [reportId]
@@ -855,12 +940,16 @@ export function createReportsRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Submit report for review
-  router.post('/:id/submit', requirePermission('daily_report:submit'), async (req: Request, res: Response) => {
+  router.post('/:id/submit', requirePermission('daily_report:submit'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const reportId = Number(req.params.id);
+    const reportId = parsePositiveInt(req.params.id);
+    if (!reportId) {
+      res.status(400).json({ detail: 'Invalid report ID.' });
+      return;
+    }
     const full = await hydrateFullReport(reportId);
     if (!full) {
       res.status(404).json({ detail: 'Report not found.' });
@@ -922,12 +1011,16 @@ export function createReportsRouter(db: DbClient) {
       req,
     });
     res.json({ report: await hydrateFullReport(reportId) });
-  });
+  }));
 
   // Review / Return with reason
-  router.post('/:id/reject', requirePermission('daily_report:review'), async (req: Request, res: Response) => {
+  router.post('/:id/reject', requirePermission('daily_report:review'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const reportId = Number(req.params.id);
+    const reportId = parsePositiveInt(req.params.id);
+    if (!reportId) {
+      res.status(400).json({ detail: 'Invalid report ID.' });
+      return;
+    }
     const { reason } = req.body ?? {};
     if (!reason || String(reason).trim().length < 5) {
       res.status(400).json({ detail: 'A rejection reason (minimum 5 characters) is required.' });
@@ -995,12 +1088,16 @@ export function createReportsRouter(db: DbClient) {
       req,
     });
     res.json({ report: await hydrateFullReport(reportId) });
-  });
+  }));
 
   // Approve & lock report (strict segregation of duties: submitter != approver)
-  router.post('/:id/approve', requirePermission('daily_report:approve'), async (req: Request, res: Response) => {
+  router.post('/:id/approve', requirePermission('daily_report:approve'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const reportId = Number(req.params.id);
+    const reportId = parsePositiveInt(req.params.id);
+    if (!reportId) {
+      res.status(400).json({ detail: 'Invalid report ID.' });
+      return;
+    }
     const { comment } = req.body ?? {};
     const report = await db.queryOne<{ id: number; woreda_id: number; status: string; submitted_by: number | null }>(
       `SELECT id, woreda_id, status, submitted_by FROM daily_reports WHERE id = $1`,
@@ -1055,12 +1152,16 @@ export function createReportsRouter(db: DbClient) {
       req,
     });
     res.json({ report: await hydrateFullReport(reportId) });
-  });
+  }));
 
   // Request correction on an approved & locked report
-  router.post('/:id/correction-requests', requirePermission('daily_report:correction_request'), async (req: Request, res: Response) => {
+  router.post('/:id/correction-requests', requirePermission('daily_report:correction_request'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const reportId = Number(req.params.id);
+    const reportId = parsePositiveInt(req.params.id);
+    if (!reportId) {
+      res.status(400).json({ detail: 'Invalid report ID.' });
+      return;
+    }
     const { reason, proposedChanges } = req.body ?? {};
     if (!reason || !proposedChanges || typeof proposedChanges !== 'object') {
       res.status(400).json({ detail: 'Reason and proposedChanges object are required.' });
@@ -1127,12 +1228,16 @@ export function createReportsRouter(db: DbClient) {
       req,
     });
     res.status(201).json({ id: reqId });
-  });
+  }));
 
   // Approve or Reject a correction request (unlocks, applies version++, re-locks or returns)
-  router.post('/correction-requests/:reqId/resolve', requirePermission('daily_report:correction_approve'), async (req: Request, res: Response) => {
+  router.post('/correction-requests/:reqId/resolve', requirePermission('daily_report:correction_approve'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
-    const reqId = Number(req.params.reqId);
+    const reqId = parsePositiveInt(req.params.reqId);
+    if (!reqId) {
+      res.status(400).json({ detail: 'Invalid correction request ID.' });
+      return;
+    }
     const { decision, reviewComment } = req.body ?? {};
     if (!['APPROVED', 'REJECTED'].includes(decision)) {
       res.status(400).json({ detail: 'decision must be APPROVED or REJECTED.' });
@@ -1291,7 +1396,7 @@ export function createReportsRouter(db: DbClient) {
       req,
     });
     res.json({ report: afterReport });
-  });
+  }));
 
   return router;
 }

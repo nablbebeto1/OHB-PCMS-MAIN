@@ -233,16 +233,27 @@ export async function initDb(): Promise<DbClient> {
         `[OHB-PCMS DB] Using embedded local SQL store (${resolveSqliteDbPath()}) while DATABASE_URL uses placeholder credentials.`
       );
     } else {
-      const pool = rawUrl
-        ? new Pool({ connectionString: normalizePostgresUrl(rawUrl), connectionTimeoutMillis: 2500 })
-        : new Pool({
+      const poolConfig: pg.PoolConfig = rawUrl
+        ? { connectionString: normalizePostgresUrl(rawUrl) }
+        : {
             host: process.env.PGHOST,
             port: Number(process.env.PGPORT || 5432),
             database: process.env.PGDATABASE || 'ohb_pcms',
             user: process.env.PGUSER || 'ohb_user',
             password: process.env.PGPASSWORD,
-            connectionTimeoutMillis: 2500,
-          });
+          };
+      const pool = new Pool({
+        ...poolConfig,
+        max: Math.max(2, Number(process.env.PG_POOL_MAX || 20)),
+        idleTimeoutMillis: Math.max(5000, Number(process.env.PG_IDLE_TIMEOUT_MS || 30000)),
+        connectionTimeoutMillis: Math.max(2000, Number(process.env.PG_CONNECT_TIMEOUT_MS || 5000)),
+        statement_timeout: Math.max(5000, Number(process.env.PG_STATEMENT_TIMEOUT_MS || 30000)),
+        query_timeout: Math.max(5000, Number(process.env.PG_QUERY_TIMEOUT_MS || 30000)),
+      });
+      pool.on('error', (poolErr) => {
+        const pe = poolErr as { code?: string; message?: string };
+        console.error(`[OHB-PCMS PG Pool] Idle client error (code=${pe.code || 'unknown'}): ${pe.message || 'unknown'}`);
+      });
       try {
         await pool.query('SELECT 1');
         singletonDb = new PostgresDbClient(pool);

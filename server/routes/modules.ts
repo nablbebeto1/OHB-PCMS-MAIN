@@ -9,6 +9,7 @@ import {
   requireSettingVisible,
 } from '../middleware/auth.ts';
 import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 
 export function createZeroDoseRouter(db: DbClient) {
   const router = express.Router();
@@ -17,7 +18,7 @@ export function createZeroDoseRouter(db: DbClient) {
   router.use(requireSettingVisible('zeroDose'));
 
   // List zero-dose & under-vaccinated records + deduplicated follow-up balance
-  router.get('/', requirePermission('zero_dose:read'), async (req: Request, res: Response) => {
+  router.get('/', requirePermission('zero_dose:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const scope = buildWoredaScopeFilter(user, 2, 'w.id', 'z.id', 'z.region_id');
@@ -45,10 +46,10 @@ export function createZeroDoseRouter(db: DbClient) {
     );
 
     res.json({ zeroDose, underVaccinated });
-  });
+  }));
 
   // Add unique child or deduplicated cohort follow-up entry
-  router.post('/', requirePermission('zero_dose:manage'), async (req: Request, res: Response) => {
+  router.post('/', requirePermission('zero_dose:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const {
       recordType,
@@ -120,7 +121,7 @@ export function createZeroDoseRouter(db: DbClient) {
       req,
     });
     res.status(201).json({ id });
-  });
+  }));
 
   return router;
 }
@@ -132,7 +133,7 @@ export function createTeamsAndSocMobRouter(db: DbClient) {
   router.use(requireSettingVisible('teamsAndSocMob'));
 
   // Vaccination Team Management
-  router.get('/teams', requirePermission('teams:read'), async (req: Request, res: Response) => {
+  router.get('/teams', requirePermission('teams:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const campaignDayId = req.query.campaignDayId ? Number(req.query.campaignDayId) : null;
@@ -158,9 +159,9 @@ export function createTeamsAndSocMobRouter(db: DbClient) {
       [...params, ...scope.params]
     );
     res.json({ teams: rows });
-  });
+  }));
 
-  router.post('/teams', requirePermission('teams:manage'), async (req: Request, res: Response) => {
+  router.post('/teams', requirePermission('teams:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const {
       campaignId,
@@ -236,10 +237,10 @@ export function createTeamsAndSocMobRouter(db: DbClient) {
       req,
     });
     res.json({ id });
-  });
+  }));
 
   // Social Mobilization Daily & Cumulative
-  router.get('/social-mobilization', requirePermission('socmob:read'), async (req: Request, res: Response) => {
+  router.get('/social-mobilization', requirePermission('socmob:read'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const campaignId = await resolveActiveCampaignId(db, req.query.campaignId);
     const scope = buildWoredaScopeFilter(user, 2, 'w.id', 'z.id', 'z.region_id');
@@ -270,9 +271,9 @@ export function createTeamsAndSocMobRouter(db: DbClient) {
     );
 
     res.json({ daily, cumulative });
-  });
+  }));
 
-  router.post('/social-mobilization', requirePermission('socmob:manage'), async (req: Request, res: Response) => {
+  router.post('/social-mobilization', requirePermission('socmob:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const {
       campaignId,
@@ -341,7 +342,7 @@ export function createTeamsAndSocMobRouter(db: DbClient) {
       req,
     });
     res.json({ id });
-  });
+  }));
 
   return router;
 }
@@ -360,40 +361,40 @@ export function createAdminRouter(db: DbClient) {
   registerSystemAdminRoutes(router, db);
 
   // Notification Center
-  router.get('/notifications', async (req: Request, res: Response) => {
+  router.get('/notifications', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const notifications = await db.query(
       `SELECT * FROM notifications WHERE recipient_user_id = $1 ORDER BY created_at DESC LIMIT 50`,
       [user.id]
     );
     res.json({ notifications });
-  });
+  }));
 
-  router.post('/notifications/:id/read', async (req: Request, res: Response) => {
+  router.post('/notifications/:id/read', asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     await db.execute(
       `UPDATE notifications SET is_read = 1, read_at = $1 WHERE id = $2 AND recipient_user_id = $3`,
       [new Date().toISOString(), Number(req.params.id), user.id]
     );
     res.json({ ok: true });
-  });
+  }));
 
   // Audit Log
-  router.get('/audit-logs', requireSettingVisible('auditNotifications'), requirePermission('audit:read'), async (req: Request, res: Response) => {
+  router.get('/audit-logs', requireSettingVisible('auditNotifications'), requirePermission('audit:read'), asyncHandler(async (req: Request, res: Response) => {
     const actionFilter = req.query.action ? String(req.query.action) : null;
     const logs = actionFilter
       ? await db.query(`SELECT * FROM audit_logs WHERE action = $1 ORDER BY created_at DESC LIMIT 200`, [actionFilter])
       : await db.query(`SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 200`);
     res.json({ logs });
-  });
+  }));
 
   // System Settings
-  router.get('/settings', requireSettingVisible('campaignSettings'), requirePermission('campaign:read'), async (_req: Request, res: Response) => {
+  router.get('/settings', requireSettingVisible('campaignSettings'), requirePermission('campaign:read'), asyncHandler(async (_req: Request, res: Response) => {
     const settings = await db.query(`SELECT * FROM system_settings ORDER BY key`);
     res.json({ settings });
-  });
+  }));
 
-  router.put('/settings', requireSettingVisible('campaignSettings'), requirePermission('settings:manage'), async (req: Request, res: Response) => {
+  router.put('/settings', requireSettingVisible('campaignSettings'), requirePermission('settings:manage'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const { updates } = req.body ?? {};
     if (!Array.isArray(updates)) {
@@ -433,7 +434,7 @@ export function createAdminRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   return router;
 }

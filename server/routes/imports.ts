@@ -22,6 +22,7 @@ import { REPORT_CATALOG, handleStructuredExport } from './exportReports.ts';
 import { computeWastageRatePct } from './reports.ts';
 import { sendEmailNotification } from '../services/emailService.ts';
 import { resolveActiveCampaignId } from '../utils/newOromiaScope.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 
 const maxUploadMb = Math.max(1, Number(process.env.MAX_UPLOAD_SIZE_MB || 25));
 const uploadDir = path.resolve(process.cwd(), process.env.UPLOAD_DIR || './uploads');
@@ -80,7 +81,7 @@ export function createImportsRouter(db: DbClient) {
   router.use(requireSettingVisible('importExport'));
 
   // Step 9: Import History
-  router.get('/history', requirePermission('import_export:read'), async (_req: Request, res: Response) => {
+  router.get('/history', requirePermission('import_export:read'), asyncHandler(async (_req: Request, res: Response) => {
     const batches = await db.query(
       `SELECT ib.*, u.full_name AS uploaded_by_name, ru.full_name AS rolled_back_by_name, c.name AS campaign_name
        FROM import_batches ib
@@ -97,10 +98,10 @@ export function createImportsRouter(db: DbClient) {
         mapping: JSON.parse(String(b.mapping_json || '{}')),
       })),
     });
-  });
+  }));
 
   // Steps 1–3: File Upload -> Worksheet/Section Identification -> Data Preview
-  router.post('/upload', requirePermission('import_export:import'), upload.single('file'), async (req: Request, res: Response) => {
+  router.post('/upload', requirePermission('import_export:import'), upload.single('file'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const file = req.file;
     let campaignId: number;
@@ -247,10 +248,10 @@ export function createImportsRouter(db: DbClient) {
         remarksCol: 'column_AR',
       },
     });
-  });
+  }));
 
   // Steps 4–7: Column Mapping -> Validation -> Duplicate Detection -> Error Reporting
-  router.post('/:batchId/validate', requirePermission('import_export:import'), async (req: Request, res: Response) => {
+  router.post('/:batchId/validate', requirePermission('import_export:import'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const batchId = Number(req.params.batchId);
     const staged = stagedUploads.get(batchId);
@@ -406,10 +407,10 @@ export function createImportsRouter(db: DbClient) {
       duplicates,
       validPreview: validPreview.slice(0, 40),
     });
-  });
+  }));
 
   // Step 8: Authorized Import Confirmation (never silently discards invalid rows — requires skipInvalid flag or clean rows)
-  router.post('/:batchId/confirm', requirePermission('import_export:import'), async (req: Request, res: Response) => {
+  router.post('/:batchId/confirm', requirePermission('import_export:import'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const batchId = Number(req.params.batchId);
     const staged = stagedUploads.get(batchId);
@@ -682,10 +683,10 @@ export function createImportsRouter(db: DbClient) {
     }).catch(() => undefined);
 
     res.json({ ok: true, importedCount });
-  });
+  }));
 
   // Step 10: Rollback Import Batch (deletes non-locked records created by batch)
-  router.post('/:batchId/rollback', requirePermission('import_export:rollback'), async (req: Request, res: Response) => {
+  router.post('/:batchId/rollback', requirePermission('import_export:rollback'), asyncHandler(async (req: Request, res: Response) => {
     const user = req.authUser!;
     const batchId = Number(req.params.batchId);
     const batch = await db.queryOne<{ id: number; status: string; import_type: string }>(
@@ -737,7 +738,7 @@ export function createImportsRouter(db: DbClient) {
       req,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // List 10 structured report definitions
   router.get('/export-catalog', requirePermission('import_export:export'), (_req: Request, res: Response) => {
@@ -745,13 +746,13 @@ export function createImportsRouter(db: DbClient) {
   });
 
   // Export any of the 10 OHB-PCMS reports in XLSX, CSV, or PDF
-  router.get('/export', requirePermission('import_export:export'), async (req: Request, res: Response, next) => {
+  router.get('/export', requirePermission('import_export:export'), asyncHandler(async (req: Request, res: Response, next) => {
     try {
       await handleStructuredExport(db, req, res);
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   return router;
 }

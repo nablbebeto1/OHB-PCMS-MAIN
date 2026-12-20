@@ -780,6 +780,43 @@ export function createUsersRouter(db: DbClient) {
       });
     }
 
+    const roleCodeFilter = String(req.query.roleCode || '').trim().toUpperCase();
+    if (roleCodeFilter) {
+      enriched = enriched.filter((u) => u.role_code.toUpperCase() === roleCodeFilter);
+    }
+
+    const statusFilter = String(req.query.status || '').trim().toUpperCase();
+    if (statusFilter === 'ACTIVE') {
+      enriched = enriched.filter((u) => u.is_active);
+    } else if (statusFilter === 'INACTIVE') {
+      enriched = enriched.filter((u) => !u.is_active);
+    }
+
+    const invStatusFilter = String(req.query.invitationStatus || '').trim().toUpperCase();
+    if (invStatusFilter) {
+      enriched = enriched.filter((u) => String(u.invitation_status || '').toUpperCase() === invStatusFilter);
+    }
+
+    const total = enriched.length;
+    const rawPage = req.query.page;
+    const rawLimit = req.query.limit;
+    if (rawPage !== undefined || rawLimit !== undefined) {
+      const page = rawPage !== undefined ? parsePositiveIntId(rawPage) : 1;
+      const limit = rawLimit !== undefined ? parsePositiveIntId(rawLimit) : 25;
+      if (!page || !limit || limit > 200) {
+        res.status(400).json({ detail: 'Invalid pagination parameters. page must be >= 1 and limit must be between 1 and 200.' });
+        return;
+      }
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const start = (page - 1) * limit;
+      const paged = enriched.slice(start, start + limit);
+      res.json({
+        users: paged,
+        pagination: { page, limit, total, totalPages },
+      });
+      return;
+    }
+
     res.json({ users: enriched });
   }));
 
@@ -965,6 +1002,112 @@ export function createUsersRouter(db: DbClient) {
       emailSent: emailRes.ok,
       emailError: emailRes.errorMessage,
       expiresAt,
+    });
+  }));
+
+  // Get single user details, assigned geography, role permissions, and latest invitation summary
+  router.get('/:id', requirePermission('user:read'), asyncHandler(async (req: Request, res: Response) => {
+    const actor = req.authUser!;
+    const targetId = parsePositiveIntId(req.params.id);
+    if (!targetId) {
+      res.status(400).json({ detail: 'Invalid user ID.' });
+      return;
+    }
+
+    const target = await getTargetUserSnapshot(db, targetId);
+    if (!target) {
+      res.status(404).json({ detail: 'User not found.' });
+      return;
+    }
+
+    // Allow self-read; otherwise enforce RBAC/geo visibility (same scope rules as user list)
+    if (target.id !== actor.id && !isNationalOrSuper(actor)) {
+      if (target.role_code === 'SUPER_ADMIN') {
+        res.status(403).json({ detail: 'Access denied.' });
+        return;
+      }
+      const myRegions = actor.assignments.some((a) => a.scope_level === 'REGION');
+      if (!myRegions) {
+        const myZones = new Set(actor.assignments.map((a) => normalizeLookupToken(a.zone_town_city || a.zone_name)).filter(Boolean));
+        const myAdmins = new Set(
+          actor.assignments.filter((a) => a.scope_level === 'ADMINISTRATION').map((a) => normalizeLookupToken(a.administration)).filter(Boolean)
+        );
+        const myUnits = new Set(actor.assignments.map((a) => a.administrative_unit_id).filter(Boolean));
+        const myWoredas = new Set(actor.assignments.map((a) => a.woreda_id).filter(Boolean));
+        const overlaps = target.assignments.some(
+          (a) =>
+            (a.zone_town_city && myZones.has(normalizeLookupToken(a.zone_town_city))) ||
+            (a.administration && myAdmins.has(normalizeLookupToken(a.administration))) ||
+            (a.administrative_unit_id && myUnits.has(a.administrative_unit_id)) ||
+            (a.woreda_id && myWoredas.has(a.woreda_id))
+        );
+        if (!overlaps) {
+          res.status(403).json({ detail: 'Access denied: target user is outside your assigned geographical jurisdiction.' });
+          return;
+        }
+      }
+    }
+
+    const permRows = await db.query<{ code: string; resource: string; action: string; description: string }>(
+      `SELECT p.code, p.resource, p.action, p.description
+       FROM role_permissions rp
+       JOIN permissions p ON p.id = rp.permission_id
+       WHERE rp.role_id = $1
+       ORDER BY p.resource, p.code`,
+      [target.role_id]
+    );
+
+    const latestInv = await db.queryOne<{
+      id: number;
+      status: string;
+      expires_at: string;
+      sent_at: string | null;
+      activated_at: string | null;
+      revoked_at: string | null;
+      attempt_count: number;
+      last_error: string | null;
+      created_at: string;
+    }>(
+      `SELECT id, status, expires_at, sent_at, activated_at, revoked_at, attempt_count, last_error, created_at
+       FROM user_invitations
+       WHERE user_id = $1
+       ORDER BY id DESC
+       LIMIT 1`,
+      [targetId]
+    );
+
+    const meta = await db.queryOne<{ last_login_at: string | null; created_at: string; updated_at: string | null }>(
+      `SELECT last_login_at, created_at, updated_at FROM users WHERE id = $1`,
+      [targetId]
+    );
+
+    const effectiveInvitationStatus = computeEffectiveInvitationStatus(target, latestInv);
+    res.json({
+      user: {
+        id: target.id,
+        username: target.username,
+        email: target.email,
+        full_name: target.full_name,
+        phone_number: target.phone_number,
+        role_id: target.role_id,
+        role_code: target.role_code,
+        role_name: target.role_name,
+        is_active: Boolean(target.is_active),
+        invitation_status: effectiveInvitationStatus,
+        activated_at: target.activated_at,
+        last_login_at: meta?.last_login_at ?? null,
+        created_at: meta?.created_at ?? null,
+        updated_at: meta?.updated_at ?? null,
+        assignments: target.assignments,
+        permissions: permRows.map((p) => p.code),
+        permissionDetails: permRows,
+        invitation: latestInv
+          ? {
+              ...latestInv,
+              status: effectiveInvitationStatus,
+            }
+          : null,
+      },
     });
   }));
 

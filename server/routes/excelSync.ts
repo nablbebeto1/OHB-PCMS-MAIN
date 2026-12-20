@@ -23,6 +23,7 @@ import {
   validateSyncJob,
   type ValidationIssue,
 } from '../services/excelSyncService.ts';
+import { asyncHandler } from '../utils/asyncHandler.ts';
 
 const maxUploadMb = Math.max(5, Math.min(50, Number(process.env.MAX_UPLOAD_SIZE_MB || 25)));
 
@@ -43,7 +44,7 @@ export function createExcelSyncRouter(db: DbClient) {
     res.json({ datasets: Object.values(DATASET_DEFINITIONS) });
   });
 
-  router.get('/templates/:datasetType', async (req: Request, res: Response) => {
+  router.get('/templates/:datasetType', asyncHandler(async (req: Request, res: Response) => {
     const datasetType = String(req.params.datasetType || '').trim() as DatasetType;
     if (!DATASET_DEFINITIONS[datasetType]) {
       res.status(400).json({ detail: 'Unknown dataset template requested.' });
@@ -54,9 +55,9 @@ export function createExcelSyncRouter(db: DbClient) {
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
     res.send(buf);
-  });
+  }));
 
-  router.get('/jobs', async (_req: Request, res: Response) => {
+  router.get('/jobs', asyncHandler(async (_req: Request, res: Response) => {
     const jobs = await db.query<Record<string, unknown>>(
       `SELECT j.*,
               c.name AS campaign_name,
@@ -83,9 +84,9 @@ export function createExcelSyncRouter(db: DbClient) {
         validation_summary: JSON.parse(String(j.validation_summary_json || '{}')),
       })),
     });
-  });
+  }));
 
-  router.get('/jobs/:id', async (req: Request, res: Response) => {
+  router.get('/jobs/:id', asyncHandler(async (req: Request, res: Response) => {
     const id = Number(req.params.id);
     const job = await db.queryOne<Record<string, unknown>>(
       `SELECT j.*,
@@ -117,9 +118,9 @@ export function createExcelSyncRouter(db: DbClient) {
         failed_records: JSON.parse(String(job.failed_records_json || '[]')),
       },
     });
-  });
+  }));
 
-  router.post('/upload', syncUpload.single('file'), async (req: Request, res: Response) => {
+  router.post('/upload', syncUpload.single('file'), asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const file = req.file;
     let campaignId: number;
@@ -204,9 +205,9 @@ export function createExcelSyncRouter(db: DbClient) {
     } catch (err) {
       res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to parse uploaded spreadsheet.' });
     }
-  });
+  }));
 
-  router.post('/jobs/:id/validate', async (req: Request, res: Response) => {
+  router.post('/jobs/:id/validate', asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const jobId = Number(req.params.id);
     const {
@@ -247,9 +248,9 @@ export function createExcelSyncRouter(db: DbClient) {
     } catch (err) {
       res.status(400).json({ detail: err instanceof Error ? err.message : 'Validation failed.' });
     }
-  });
+  }));
 
-  router.post('/jobs/:id/confirm', async (req: Request, res: Response) => {
+  router.post('/jobs/:id/confirm', asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const jobId = Number(req.params.id);
     const { allowPartialWithErrors, conflictMode, targetReportStatus } = req.body ?? {};
@@ -288,9 +289,9 @@ export function createExcelSyncRouter(db: DbClient) {
 
       res.status(409).json({ detail: err instanceof Error ? err.message : 'Synchronization failed.' });
     }
-  });
+  }));
 
-  router.post('/jobs/:id/rollback', async (req: Request, res: Response) => {
+  router.post('/jobs/:id/rollback', asyncHandler(async (req: Request, res: Response) => {
     const actor = req.authUser!;
     const jobId = Number(req.params.id);
     try {
@@ -308,9 +309,9 @@ export function createExcelSyncRouter(db: DbClient) {
     } catch (err) {
       res.status(409).json({ detail: err instanceof Error ? err.message : 'Rollback failed.' });
     }
-  });
+  }));
 
-  router.get('/jobs/:id/download/:kind', async (req: Request, res: Response) => {
+  router.get('/jobs/:id/download/:kind', asyncHandler(async (req: Request, res: Response) => {
     const jobId = Number(req.params.id);
     const kind = String(req.params.kind || '').toLowerCase();
     const job = await db.queryOne<Record<string, unknown>>(
@@ -401,7 +402,7 @@ export function createExcelSyncRouter(db: DbClient) {
     }
 
     res.status(400).json({ detail: 'Unsupported download kind. Use summary, errors, failed, or original.' });
-  });
+  }));
 
   return router;
 }
